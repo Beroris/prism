@@ -2108,7 +2108,9 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             let fill = if p.high_contrast { p.accent } else { mix(p.accent, away, 0.1 * lit + 0.14 * press) };
             fill_rr(pm, x, y, w, h, radius, fill);
             if p.high_contrast {
-                stroke_rr(pm, x, y, w, h, radius, 1.0, p.text);
+                // The colours stay exact, so the border shows hover and press: it doubles.
+                let thin = s.scale.max(1.0).round();
+                stroke_rr(pm, x, y, w, h, radius, if hovered || pressed { 2.0 * thin } else { thin }, p.text);
             }
             s.draw_text_centered(pm, label, STRONG, r, p.on_accent);
         }
