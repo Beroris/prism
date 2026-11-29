@@ -20,15 +20,38 @@ const FACE: &str = "Segoe UI";
 
 /// Geist, the interface typeface, built into the exe. It's scaled up 3% so it sits as large as
 /// Inter did. See `assets/fonts/Geist-LICENSE.txt`.
-const GEIST: &[u8] = include_bytes!("../../../assets/fonts/GeistVariable.ttf");
+///
+/// GDI can't pick a weight from a variable font: asked for 500 or 600, it smears the Regular
+/// outlines wider. So three real weights are cut from `GeistVariable.ttf`, each a face of its
+/// own: `fonttools varLib.instancer GeistVariable.ttf wght=500 --update-name-table --static`.
+const GEIST: [(&[u8], &str); 3] = [
+    (include_bytes!("../../../assets/fonts/Geist-Regular.ttf"), "Geist"),
+    (include_bytes!("../../../assets/fonts/Geist-Medium.ttf"), "Geist Medium"),
+    (include_bytes!("../../../assets/fonts/Geist-SemiBold.ttf"), "Geist SemiBold"),
+];
 const GEIST_FACE: &str = "Geist";
 
 /// Makes Geist available to this process only: nothing is installed on the system.
 fn load_geist() -> bool {
     use windows::Win32::Graphics::Gdi::AddFontMemResourceEx;
-    let mut count = 0u32;
-    let handle = unsafe { AddFontMemResourceEx(GEIST.as_ptr() as *const _, GEIST.len() as u32, None, &mut count) };
-    !handle.is_invalid() && count > 0
+    GEIST.iter().all(|(data, _)| {
+        let mut count = 0u32;
+        let handle = unsafe { AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count) };
+        !handle.is_invalid() && count > 0
+    })
+}
+
+/// The face and weight to ask GDI for. Geist's heavier weights are faces of their own, asked for
+/// at their own weight so GDI doesn't embolden them again. 700 and up get SemiBold too.
+fn face_for(face: &'static str, weight: u32) -> (&'static str, u32) {
+    if face != GEIST_FACE {
+        return (face, weight);
+    }
+    match weight {
+        0..=449 => (GEIST[0].1, 400),
+        450..=549 => (GEIST[1].1, 500),
+        _ => (GEIST[2].1, 600),
+    }
 }
 
 /// The face GDI really gives for `wanted`: the same name if it has it, or its fallback.
@@ -86,7 +109,8 @@ impl GdiText {
 
     fn font(&self, px: u32, weight: u32) -> HFONT {
         *self.fonts.borrow_mut().entry((px, weight)).or_insert_with(|| {
-            let face = wide(self.face);
+            let (face, weight) = face_for(self.face, weight);
+            let face = wide(face);
             unsafe {
                 CreateFontW(
                     -(px as i32),
