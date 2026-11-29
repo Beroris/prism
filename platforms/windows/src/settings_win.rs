@@ -617,10 +617,12 @@ struct Row {
     ctl: Option<Ctl>,
     toggles: bool,
     icon: Option<Tool>,
-    /// Key caps drawn before the control, ending at `caps_right`: groups such as "Win+Shift+S",
+    /// Key caps drawn before the control, ending at `caps_right` and centred `caps_dy` below the
+    /// row's top: groups such as "Win+Shift+S",
     /// with "or" between them. Faint while `caps_on` is false.
     caps: Vec<String>,
     caps_right: i32,
+    caps_dy: i32,
     caps_on: bool,
 }
 
@@ -994,13 +996,14 @@ impl Layout<'_> {
     fn row(&mut self, label: &str, desc: &str, tone: Tone, control: Option<(Ctl, Kind, i32, i32)>, toggles: bool) {
         let (x, w) = (self.row_x(), self.row_w());
         let pad = self.px(ROW_PAD);
-        let control_w = control.as_ref().map(|c| c.2).unwrap_or(0);
+        let (control_w, control_h) = control.as_ref().map_or((0, 0), |c| (c.2, c.3));
         let caps = std::mem::take(&mut self.caps);
         let caps_w = if caps.is_empty() { 0 } else { caps_width(self.s, &caps) + self.px(20.0) };
         let text_w = w - 2 * pad - control_w - caps_w - if control.is_some() { self.px(28.0) } else { 0 };
         // On a small, crowded screen a wide control leaves the words no room: it goes under them.
         let stack = control.is_some() && text_w < self.px(180.0);
-        let text_w = if stack { w - 2 * pad - caps_w } else { text_w };
+        // Stacked, the caps go on the control's line, before it, and the words take the width.
+        let text_w = if stack { w - 2 * pad } else { text_w };
         let desc_lines = if desc.is_empty() { Vec::new() } else { self.s.wrap(desc, SMALL, text_w) };
         let reserved = std::mem::take(&mut self.reserve).iter().map(|d| self.s.wrap(d, SMALL, text_w).len()).max().unwrap_or(0);
         let lines = desc_lines.len().max(reserved) as i32;
@@ -1013,11 +1016,15 @@ impl Layout<'_> {
         let ctl = control.as_ref().map(|c| c.0);
         let caps_on = !matches!(control, Some((_, Kind::Toggle(false), _, _)));
         if let Some((ctl, kind, cw, ch)) = control {
-            let r = if stack { IRect::new(x + pad, below, cw, ch) } else { IRect::new(x + w - pad - cw, self.y + (h - ch) / 2, cw, ch) };
+            let r = if stack { IRect::new(x + pad + caps_w, below, cw, ch) } else { IRect::new(x + w - pad - cw, self.y + (h - ch) / 2, cw, ch) };
             self.scene.controls.push(Control { ctl, rect: r, kind });
         }
-        let caps_right = x + w - pad - control_w - self.px(20.0);
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_on });
+        let (caps_right, caps_dy) = if stack {
+            (x + pad + caps_w - self.px(20.0), below - self.y + control_h / 2)
+        } else {
+            (x + w - pad - control_w - self.px(20.0), h / 2)
+        };
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_dy, caps_on });
         self.y += h + self.px(1.0);
     }
 
@@ -1051,7 +1058,7 @@ impl Layout<'_> {
         }
         let h = top + ch + extra_h + self.px(14.0) - self.y;
         let rect = IRect::new(x, self.y, w, h);
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_on: true });
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_dy: 0, caps_on: true });
         self.y += h + self.px(1.0);
         IRect::new(x + pad, top + ch, w - 2 * pad, extra_h)
     }
@@ -1147,6 +1154,7 @@ fn shortcuts_page(l: &mut Layout) {
             icon: Some(*tool),
             caps: Vec::new(),
             caps_right: 0,
+            caps_dy: 0,
             caps_on: true,
         });
     }
@@ -1996,7 +2004,7 @@ fn draw_row(s: &mut State, pm: &mut PixmapMut, row: &Row, header: i32, height: i
     }
     s.draw_text(pm, &row.label, LABEL, label_x, label_y, p.text);
     if !row.caps.is_empty() {
-        draw_cap_groups(s, pm, &row.caps, row.caps_right + (label_x - row.label_x), r.y + r.h / 2, if row.caps_on { 1.0 } else { 0.4 });
+        draw_cap_groups(s, pm, &row.caps, row.caps_right + (label_x - row.label_x), r.y + row.caps_dy, if row.caps_on { 1.0 } else { 0.4 });
     }
     let line_h = s.line_h(SMALL);
     for (i, text) in row.desc.iter().enumerate() {
@@ -2094,7 +2102,9 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             let lit = s.anims.follow(Key::Hover(c.ctl), if hovered { 1.0 } else { 0.0 }, QUICK_FADE);
             let press = s.anims.follow(Key::Pressed(c.ctl), if pressed { 1.0 } else { 0.0 }, PRESS);
             let radius = control_radius(s, c);
-            let fill = mix(mix(p.accent, rgb(0xFF, 0xFF, 0xFF), 0.1 * lit), rgb(0, 0, 0), 0.14 * press);
+            // Hover and press move the fill away from its text colour, so the label only gains contrast.
+            let away = if p.on_accent.r > 128 { rgb(0, 0, 0) } else { rgb(0xFF, 0xFF, 0xFF) };
+            let fill = mix(p.accent, away, 0.1 * lit + 0.14 * press);
             fill_rr(pm, x, y, w, h, radius, fill);
             if p.high_contrast {
                 stroke_rr(pm, x, y, w, h, radius, 1.0, p.text);
@@ -3460,7 +3470,7 @@ fn on_mouse_down(s: &mut State, x: i32, y: i32) {
                     let _ = SetFocus(Some(s.hwnd));
                 }
             }
-            // A page clicked keeps the focus, so Up and Down step on through the pages.
+            // A page clicked keeps the focus, so Tab goes on from it. Up and Down still scroll.
             if !matches!(ctl, Ctl::Minimize | Ctl::Close) {
                 s.focus = Some(ctl);
             }
