@@ -78,6 +78,17 @@ pub enum ToolbarPlace {
     Right,
 }
 
+/// The colour Prism picks out the chosen thing in: switches, the chosen tool, the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    /// The accent colour set in Windows.
+    #[default]
+    Windows,
+    /// Prism's own violet, from its icon.
+    Violet,
+}
+
 /// How much freehand strokes, from Draw and the highlighter, are smoothed as they're drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -221,6 +232,7 @@ pub struct Settings {
     /// Look for a new version on start and once a day, download it in the background and offer
     /// to install it.
     pub check_updates: bool,
+    pub accent: Accent,
 }
 
 fn seen() -> bool {
@@ -258,6 +270,7 @@ impl Default for Settings {
             win_s_search: true,
             onboarded: false,
             check_updates: true,
+            accent: Accent::Windows,
         }
     }
 }

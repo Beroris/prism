@@ -233,3 +233,52 @@ mod tests {
         assert_eq!(with_letter("V", 'S', false), "V");
     }
 }
+
+/// The accent colour set in Windows, in the shade Windows itself uses on a dark or light
+/// background: a lighter step on dark, a deeper one on light, so it reads either way.
+pub fn windows_accent(dark: bool) -> Option<prism_core::Rgba> {
+    // Seven shades, lightest first, four bytes each (R, G, B, unused); the fourth is the colour
+    // as chosen.
+    if let Some((_, palette)) = read_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent","AccentPalette") {
+        let shade = |i: usize| palette.get(i * 4..i * 4 + 3).map(|c| prism_core::Rgba::rgb(c[0], c[1], c[2]));
+        if dark {
+            if let Some(c) = shade(1) {
+                return Some(c);
+            }
+        } else if let Some(deepest) = shade(6) {
+            // On white, the first shade deep enough to see (3:1), as a pale accent's first dark
+            // step can still be faint.
+            return Some([4, 5].into_iter().filter_map(shade).find(|c| contrast_on_white(*c) >= 3.0).unwrap_or(deepest));
+        }
+    }
+    // Older builds: just the colour, as 0xAABBGGRR.
+    let (_, v) = read_value(r"Software\Microsoft\Windows\DWM","AccentColor")?;
+    let v = u32::from_le_bytes(v.get(..4)?.try_into().ok()?);
+    Some(prism_core::Rgba::rgb(v as u8, (v >> 8) as u8, (v >> 16) as u8))
+}
+
+/// Prism's accent for a dark or light background, as the setting asks.
+pub fn accent(choice: prism_core::settings::Accent, dark: bool) -> prism_core::Rgba {
+    use prism_core::settings::Accent;
+    let violet = if dark { prism_core::Rgba::rgb(0x8B, 0x5C, 0xF6) } else { prism_core::Rgba::rgb(0x7C, 0x3A, 0xED) };
+    match choice {
+        Accent::Violet => violet,
+        Accent::Windows => windows_accent(dark).unwrap_or(violet),
+    }
+}
+
+/// Black or white, whichever reads better on `c`: a pale Windows accent needs dark text.
+pub fn on_accent(c: prism_core::Rgba) -> prism_core::Rgba {
+    let l = 0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32;
+    if l > 165.0 { prism_core::Rgba::rgb(0x18, 0x18, 0x1B) } else { prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF) }
+}
+
+/// WCAG contrast of `c` against white.
+fn contrast_on_white(c: prism_core::Rgba) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let l = 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+    1.05 / (l + 0.05)
+}
