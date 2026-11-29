@@ -20,6 +20,7 @@ use prism_core::render::Canvas;
 use prism_core::steady::Steady;
 use prism_core::{Doc, IRect, Image, Pt, Rgba};
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use tiny_skia::PixmapMut;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
@@ -90,6 +91,8 @@ pub struct Options {
     pub live: bool,
     /// A region, in screen coordinates, to start with already chosen: the last one, again.
     pub preset: Option<IRect>,
+    /// The colour the chosen tool and the window under the pointer are picked out in.
+    pub accent: Rgba,
 }
 
 const CLASS: &str = "PrismOverlay";
@@ -227,6 +230,72 @@ pub struct Overlay {
     capture_cursor: bool,
     /// Live, the pixels around the pointer for the magnifier, `MAG_CELLS` square.
     sample: Image,
+    accent: Rgba,
+    motion: Motion,
+}
+
+/// The overlay's few animations. None of them holds anything up: what a click picks, or which
+/// button it presses, is worked out from where things really are, not where they're drawn.
+struct Motion {
+    /// Windows' animation effects are on. Off, everything jumps.
+    on: bool,
+    /// The outline of the window under the pointer as drawn: left, top, right, bottom. It glides
+    /// after `hover_window`, which is where it really is.
+    hover: Option<[f32; 4]>,
+    /// When the toolbar first showed, so it fades in once per capture.
+    toolbar_at: Option<Instant>,
+    /// The button whose tooltip is up, and since when.
+    tip: Option<(Btn, Instant)>,
+    /// The button waiting for its tooltip.
+    tip_wait: Option<Btn>,
+    /// Until when the next button's tooltip shows straight away: one was just up.
+    tip_warm: Option<Instant>,
+    /// The last frame's time, while anything moves.
+    last: Option<Instant>,
+    /// A frame is on its way.
+    queued: bool,
+}
+
+impl Motion {
+    fn new(on: bool) -> Motion {
+        Motion { on, hover: None, toolbar_at: None, tip: None, tip_wait: None, tip_warm: None, last: None, queued: false }
+    }
+}
+
+/// How fast the outline glides to a new window: the gap shrinks by e each 28 ms, so it's
+/// there in about 100 ms. No overshoot, and a new window mid-glide just turns it.
+const HOVER_TAU: f32 = 0.028;
+const TOOLBAR_FADE: f32 = 0.09;
+/// How far the toolbar rises into place as it fades in, at 100%.
+const TOOLBAR_RISE: f32 = 4.0;
+const TIP_FADE: f32 = 0.08;
+const TIP_DELAY_MS: u32 = 400;
+/// After a tooltip goes, the next button's shows straight away for this long.
+const TIP_WARM: Duration = Duration::from_millis(500);
+const ANIM_TIMER: usize = 2;
+const TIP_TIMER: usize = 3;
+/// Asks for the next animation frame.
+const WM_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
+
+/// Fast at first and settling gently: most of the change in the first third.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// How far along a fade of `length` seconds that started at `at` is.
+fn progress(at: Instant, length: f32) -> f32 {
+    ease_out(at.elapsed().as_secs_f32() / length)
+}
+
+/// Whether Windows' "Animation effects" is on.
+fn motion_allowed() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
 }
 
 thread_local! {
@@ -353,6 +422,8 @@ pub fn open(main: HWND, opts: Options) -> bool {
             unseen,
             capture_cursor: opts.capture_cursor,
             sample: Image::new(0, 0),
+            accent: opts.accent,
+            motion: Motion::new(motion_allowed()),
         });
         ov.update_hover();
         ov.sample_under_cursor();
@@ -364,6 +435,7 @@ pub fn open(main: HWND, opts: Options) -> bool {
                 ov.set_tool(tool);
             }
         }
+        ov.sync_motion();
         // Compose the whole first frame before showing, so nothing flashes.
         ov.compose(ov.bounds);
         ov.last_bounds = ov.chrome_bounds();
@@ -375,6 +447,8 @@ pub fn open(main: HWND, opts: Options) -> bool {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         crate::util::force_foreground(hwnd);
+        // Opened with a region already chosen, its toolbar fades in from here.
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
         crate::util::log(&format!("overlay: grab {:?}, visible {:?}, live {live}", t_grab, t0.elapsed()));
     }
     true
@@ -462,9 +536,156 @@ impl Overlay {
         match &self.drag {
             Drag::NewSel { moved: true, .. } => self.live_sel(),
             // A click that may yet become a drag: keep showing what was there.
-            Drag::NewSel { moved: false, .. } => self.hover_window.or(self.sel).or(self.reselect_from),
-            _ => self.sel.or(self.hover_window),
+            Drag::NewSel { moved: false, .. } => self.hover_drawn().or(self.sel).or(self.reselect_from),
+            _ => self.sel.or(self.hover_drawn()),
         }
+    }
+
+    /// The outline of the window under the pointer as drawn this frame, on its way to
+    /// `hover_window`. Only for drawing: a click takes `hover_window`.
+    fn hover_drawn(&self) -> Option<IRect> {
+        let target = self.hover_window?;
+        match self.motion.hover {
+            Some([l, t, r, b]) => Some(IRect::from_ltrb(l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32)),
+            None => Some(target),
+        }
+    }
+
+    /// Bring the animations up to date with what's on screen now, and ask for frames while
+    /// anything moves. Called before each frame is worked out.
+    fn sync_motion(&mut self) {
+        let now = Instant::now();
+        // The hover outline: it appears where it belongs, then glides when it changes windows.
+        match self.hover_window {
+            None => self.motion.hover = None,
+            Some(target) => {
+                let to = [target.x as f32, target.y as f32, target.right() as f32, target.bottom() as f32];
+                match self.motion.hover {
+                    Some(at) if self.motion.on && at != to => {}
+                    _ => self.motion.hover = Some(to),
+                }
+            }
+        }
+        // The toolbar fades in the first time it shows in a capture, and never again.
+        if self.motion.toolbar_at.is_none() && self.toolbar().is_some() {
+            self.motion.toolbar_at = Some(now);
+        }
+        // Tooltips wait a moment, unless one was just up, then fade in. They go at once.
+        let want = self.toolbar().and(self.hover_btn).filter(|_| !self.palette_open);
+        if self.motion.tip.map(|(b, _)| b) != want {
+            if self.motion.tip.is_some() {
+                self.motion.tip_warm = Some(now + TIP_WARM);
+            }
+            self.motion.tip = None;
+            match want {
+                Some(btn) if self.motion.tip_warm.is_some_and(|until| now < until) => self.motion.tip = Some((btn, now)),
+                Some(btn) => {
+                    if self.motion.tip_wait != Some(btn) && !self.hwnd.is_invalid() {
+                        self.motion.tip_wait = Some(btn);
+                        unsafe {
+                            SetTimer(Some(self.hwnd), TIP_TIMER, TIP_DELAY_MS, None);
+                        }
+                    }
+                }
+                None => {}
+            }
+            if want.is_none() || self.motion.tip.is_some() {
+                self.motion.tip_wait = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+                }
+            }
+        }
+        // A plain window asks for the next frame once it has painted this one, so frames never
+        // queue up ahead of painting. A layered one shows each frame as it's made.
+        if self.layered && self.moving() {
+            self.request_frame();
+        }
+    }
+
+    /// The tooltip's delay is over.
+    fn tip_due(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+        }
+        if let Some(btn) = self.motion.tip_wait.take() {
+            if self.hover_btn == Some(btn) && !self.palette_open {
+                self.motion.tip = Some((btn, Instant::now()));
+                self.refresh();
+            }
+        }
+    }
+
+    /// Whether anything is still on its way.
+    fn moving(&self) -> bool {
+        if !self.motion.on {
+            return false;
+        }
+        let gliding = match (self.motion.hover, self.hover_window) {
+            (Some(at), Some(t)) => {
+                let to = [t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32];
+                at.iter().zip(to).any(|(a, b)| (a - b).abs() >= 0.5)
+            }
+            _ => false,
+        };
+        let fading = |at: Option<Instant>, length: f32| at.is_some_and(|at| at.elapsed().as_secs_f32() < length);
+        gliding || fading(self.motion.toolbar_at, TOOLBAR_FADE) || fading(self.motion.tip.map(|(_, at)| at), TIP_FADE)
+    }
+
+    /// Move the glide on by the time since the last frame.
+    fn step_motion(&mut self) {
+        let now = Instant::now();
+        // The first frame of a glide moves as one at 120 Hz would; a late one catches up.
+        let dt = self.motion.last.map_or(1.0 / 120.0, |at| (now - at).as_secs_f32()).clamp(0.0005, 0.05);
+        self.motion.last = Some(now);
+        if let (Some(at), Some(t)) = (self.motion.hover.as_mut(), self.hover_window) {
+            let to = [t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32];
+            let k = 1.0 - (-dt / HOVER_TAU).exp();
+            for (a, b) in at.iter_mut().zip(to) {
+                *a += (b - *a) * k;
+                if (b - *a).abs() < 0.5 {
+                    *a = b;
+                }
+            }
+        }
+    }
+
+    /// Ask for one more frame, in step with the screen. Input waiting goes first: then the
+    /// frame comes from a timer, which Windows hands out only once input is dealt with.
+    fn request_frame(&mut self) {
+        if self.motion.queued || self.hwnd.is_invalid() {
+            return;
+        }
+        self.motion.queued = true;
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetQueueStatus, PostMessageW, QS_INPUT};
+            if (GetQueueStatus(QS_INPUT) >> 16) != 0 {
+                SetTimer(Some(self.hwnd), ANIM_TIMER, 1, None);
+            } else {
+                let _ = PostMessageW(Some(self.hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// The next animation frame: wait for the screen to show the last one, then draw.
+    fn on_frame(&mut self) {
+        self.motion.queued = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
+        }
+        if !self.moving() {
+            // Done: draw where everything ended up, in case the last frame fell just short.
+            self.motion.last = None;
+            self.refresh();
+            return;
+        }
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        }
+        self.step_motion();
+        // A layered window shows the frame now. A plain one paints when input is dealt with
+        // and asks for the next frame from there.
+        self.refresh();
     }
 
     fn update_hover(&mut self) {
@@ -544,9 +765,11 @@ impl Overlay {
     }
 
     fn size_label(&self) -> Option<(IRect, String)> {
-        let sel = self.live_sel().or(if self.drag_is_none() { self.hover_window } else { None })?;
+        let truth = self.live_sel().or(if self.drag_is_none() { self.hover_window } else { None })?;
         let s = self.scale();
-        let label = format!("{} × {}", sel.w, sel.h);
+        let label = format!("{} × {}", truth.w, truth.h);
+        // It goes with the outline as drawn, so it travels along when the outline glides.
+        let sel = if self.live_sel().is_none() { self.hover_drawn().unwrap_or(truth) } else { truth };
         let (w, h) = ui::pill_size(&self.text, &label, s);
         let gap = (6.0 * s) as i32;
         let y = if sel.y - gap - h >= self.monitor_of(sel.x, sel.y).y { sel.y - gap - h } else { sel.y + gap };
@@ -602,6 +825,7 @@ impl Overlay {
 
     /// Repaint whatever changed since the last frame.
     fn refresh(&mut self) {
+        self.sync_motion();
         let now = self.chrome_bounds();
         let dirty = now.union(&self.last_bounds);
         self.last_bounds = now;
@@ -905,7 +1129,7 @@ impl Overlay {
     fn draw_chrome(&self, pm: &mut PixmapMut) {
         let s = self.scale();
         if let Some(b) = self.bright() {
-            ui::selection_frame(pm, b, self.frame_kind(), s);
+            ui::selection_frame(pm, b, self.frame_kind(), s, self.accent);
         }
         if let (Some(i), Some(_)) = (self.selected_shape, self.sel) {
             let shape = match &self.drag {
@@ -913,7 +1137,7 @@ impl Overlay {
                 _ => self.doc.shapes().get(i).map(|s| (**s).clone()),
             };
             if let Some(shape) = shape {
-                ui::dashed_rect(pm, shape.bounds().inflate(3.0).to_irect(), ui::ACCENT, s);
+                ui::dashed_rect(pm, shape.bounds().inflate(3.0).to_irect(), self.accent, s);
             }
         }
         if let Some(e) = &self.editing {
@@ -951,6 +1175,50 @@ impl Overlay {
     }
 
     fn draw_toolbar(&self, pm: &mut PixmapMut, tb: &ui::ToolbarLayout, s: f32) {
+        // Just shown: it fades in, moving the last few pixels in from the side away from the
+        // region. It takes clicks where it ends up from the first frame.
+        let shown = match self.motion.toolbar_at {
+            Some(at) if self.motion.on => progress(at, TOOLBAR_FADE),
+            _ => 1.0,
+        };
+        if shown < 1.0 {
+            let away = (TOOLBAR_RISE * s * (1.0 - shown)).round() as i32;
+            let shift = match tb.opens {
+                ui::Side::Above => (0, -away),
+                ui::Side::Below => (0, away),
+                ui::Side::Left => (-away, 0),
+                ui::Side::Right => (away, 0),
+            };
+            let area = tb.panel.inflate((12.0 * s) as i32);
+            ui::faded(pm, area, shown, shift, |layer, dx, dy| self.draw_toolbar_body(layer, &tb.offset(dx, dy), s));
+        } else {
+            self.draw_toolbar_body(pm, tb, s);
+        }
+        if let Some(p) = self.palette_layout(tb) {
+            ui::panel(pm, p.panel, 9.0 * s, s);
+            for (c, r) in &p.swatches {
+                ui::swatch(pm, *r, *c, *c == self.style.color, s);
+            }
+            ui::fill_toggle(pm, p.fill, self.style.fill, self.style.color, s);
+        }
+        if let Some((r, tip)) = self.tooltip(tb) {
+            let shown = match self.motion.tip {
+                Some((_, at)) if self.motion.on => progress(at, TIP_FADE),
+                _ => 1.0,
+            };
+            if shown < 1.0 {
+                let area = r.inflate((2.0 * s) as i32 + 1);
+                ui::faded(pm, area, shown, (0, 0), |layer, dx, dy| {
+                    ui::pill(layer, &self.text, &tip, r.x + dx, r.y + dy, s);
+                });
+            } else {
+                ui::pill(pm, &self.text, &tip, r.x, r.y, s);
+            }
+        }
+    }
+
+    /// The toolbar's panel and buttons.
+    fn draw_toolbar_body(&self, pm: &mut PixmapMut, tb: &ui::ToolbarLayout, s: f32) {
         ui::panel(pm, tb.panel, 9.0 * s, s);
         for sep in &tb.separators {
             ui::fill_rect(pm, *sep, ui::PANEL_BORDER);
@@ -969,7 +1237,7 @@ impl Overlay {
             };
             let inner = r.inflate(-(2.0 * s) as i32);
             if active {
-                ui::fill_rrect(pm, inner, 6.0 * s, ui::ACTIVE);
+                ui::fill_rrect(pm, inner, 6.0 * s, ui::active(self.accent));
             } else if self.hover_btn == Some(*btn) && enabled {
                 ui::fill_rrect(pm, inner, 6.0 * s, ui::HOVER);
             }
@@ -984,21 +1252,12 @@ impl Overlay {
             };
             ui::icon(pm, &self.text, *btn, *r, color, s, extra);
         }
-        if let Some(p) = self.palette_layout(tb) {
-            ui::panel(pm, p.panel, 9.0 * s, s);
-            for (c, r) in &p.swatches {
-                ui::swatch(pm, *r, *c, *c == self.style.color, s);
-            }
-            ui::fill_toggle(pm, p.fill, self.style.fill, self.style.color, s);
-        }
-        if let Some((r, tip)) = self.tooltip(tb) {
-            ui::pill(pm, &self.text, &tip, r.x, r.y, s);
-        }
     }
 
     /// The hovered button's tooltip and where it goes: just off the toolbar, away from the region.
     fn tooltip(&self, tb: &ui::ToolbarLayout) -> Option<(IRect, String)> {
-        let btn = self.hover_btn.filter(|_| !self.palette_open)?;
+        // Only once its delay is over.
+        let btn = self.hover_btn.filter(|_| !self.palette_open).filter(|b| self.motion.tip.is_some_and(|(t, _)| t == *b))?;
         let (_, r) = tb.buttons.iter().find(|(b, _)| *b == btn)?;
         let s = self.scale();
         let tip = if btn == Btn::Width { format!("Size {}  scroll wheel", self.style.width as i32) } else { btn.tooltip(&self.tool_keys) };
@@ -1048,7 +1307,7 @@ impl Overlay {
             }
         }
         // Crosshair band and the centre cell.
-        let tint = Rgba { r: 0x4C, g: 0x8D, b: 0xFF, a: 0x38 };
+        let tint = Rgba { a: 0x38, ..self.accent };
         ui::fill_rect(pm, IRect::new(area.x, area.y + half * cell, grid, cell), tint);
         ui::fill_rect(pm, IRect::new(area.x + half * cell, area.y, cell, grid), tint);
         let c = IRect::new(area.x + half * cell, area.y + half * cell, cell, cell);
@@ -1080,6 +1339,9 @@ impl Overlay {
             self.compose(r);
             let _ = BitBlt(dc, r.x, r.y, r.w, r.h, Some(self.back.dc), r.x, r.y, SRCCOPY);
             let _ = EndPaint(self.hwnd, &ps);
+        }
+        if self.moving() {
+            self.request_frame();
         }
     }
 
@@ -1861,6 +2123,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ov.refresh();
                 LRESULT(0)
             }
+            WM_FRAME => {
+                ov.on_frame();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == ANIM_TIMER => {
+                ov.on_frame();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIP_TIMER => {
+                ov.tip_due();
+                LRESULT(0)
+            }
             WM_CAPTURECHANGED => {
                 // Lost the mouse mid-drag (e.g. a system dialog): drop the drag cleanly.
                 if !ov.drag_is_none() && HWND(lp.0 as *mut _) != hwnd {
@@ -1929,6 +2203,9 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
         sample: Image::new(0, 0),
         text: GdiText::new(),
         last_bounds: IRect::default(),
+        accent: crate::system::accent(Default::default(), true),
+        // Still: the picture is of where everything ends up.
+        motion: Motion::new(false),
     };
     let (cx, cy) = (w as i32 / 2, h as i32 / 2);
     match script {
@@ -2082,7 +2359,17 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
             }
         }
     }
+    ov.sync_motion();
+    // A hovered button shows its tooltip, as it would once the delay is over.
+    if let Some(btn) = ov.hover_btn {
+        ov.motion.tip = Instant::now().checked_sub(Duration::from_secs(1)).map(|at| (btn, at));
+    }
+    let composing = std::time::Instant::now();
     ov.compose(ov.bounds);
+    // How long a whole-screen frame takes to draw, for checking paint cost.
+    if let Some(path) = std::env::var_os("PRISM_COMPOSE_LOG") {
+        let _ = std::fs::write(path, format!("compose {:?}\n", composing.elapsed()));
+    }
     let len = w as usize * h as usize * 4;
     unsafe {
         let _ = GdiFlush();
