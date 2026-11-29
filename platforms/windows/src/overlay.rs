@@ -263,7 +263,7 @@ impl Motion {
 }
 
 /// How fast the outline glides to a new window: the gap shrinks by e each 18 ms, so it's
-/// there in about 60 ms. No overshoot, and a new window mid-glide just turns it.
+/// most of the way in about 60 ms. No overshoot, and a new window mid-glide just turns it.
 const HOVER_TAU: f32 = 0.018;
 const TOOLBAR_FADE: f32 = 0.09;
 /// How far the toolbar rises into place as it fades in, at 100%.
@@ -562,10 +562,11 @@ impl Overlay {
                 let to = [target.x as f32, target.y as f32, target.right() as f32, target.bottom() as f32];
                 match self.motion.hover {
                     // Each glide frame repaints the area round both outlines. Over a quarter of
-                    // the screen that costs more than a 300 Hz frame allows, so a big change jumps.
+                    // one screen that costs more than a 300 Hz frame allows, so a big change jumps.
                     Some(at) if self.motion.on && at != to && {
                         let span = |i: usize| at[i].max(to[i]) - at[i - 2].min(to[i - 2]);
-                        span(2) * span(3) <= self.bounds.w as f32 * self.bounds.h as f32 / 4.0
+                        let screen = self.monitor_of(self.mouse.0, self.mouse.1);
+                        span(2) * span(3) <= screen.w as f32 * screen.h as f32 / 4.0
                     } => {}
                     _ => self.motion.hover = Some(to),
                 }

@@ -3328,8 +3328,9 @@ fn on_settings_key(s: &mut State, vk: u16, shift: bool, ctrl: bool, line: f32) -
                 step_choice(s, ctl, by);
             }
         }
-        // In the column of pages, Up and Down move between them.
-        v if (v == VK_UP.0 || v == VK_DOWN.0) && s.focus == Some(Ctl::Tab) && s.welcome.is_none() => {
+        // In the column of pages, reached by keyboard, Up and Down move between them. After a
+        // click they scroll the page, as anyone reading on would expect.
+        v if (v == VK_UP.0 || v == VK_DOWN.0) && s.focus == Some(Ctl::Tab) && s.focus_ring && s.welcome.is_none() => {
             s.focus_ring = true;
             step_choice(s, Ctl::Tab, if v == VK_UP.0 { -1 } else { 1 });
         }
