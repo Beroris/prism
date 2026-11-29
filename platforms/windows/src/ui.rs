@@ -14,8 +14,11 @@ use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect
 pub const PANEL: Rgba = Rgba { r: 0x1C, g: 0x1C, b: 0x21, a: 0xF2 };
 pub const PANEL_BORDER: Rgba = Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x1A };
 pub const HOVER: Rgba = Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x16 };
-pub const ACTIVE: Rgba = Rgba { r: 0x4C, g: 0x8D, b: 0xFF, a: 0x40 };
-pub const ACCENT: Rgba = Rgba::rgb(0x4C, 0x8D, 0xFF);
+/// The chosen tool's tint: the accent, faint enough that a white icon reads on it whatever the
+/// accent is, even a pale one.
+pub fn active(accent: Rgba) -> Rgba {
+    Rgba { a: 0x40, ..accent }
+}
 pub const FG: Rgba = Rgba::rgb(0xEE, 0xEE, 0xF2);
 pub const FG_DIM: Rgba = Rgba::rgb(0xA1, 0xA1, 0xAA);
 pub const FG_DISABLED: Rgba = Rgba { r: 0xEE, g: 0xEE, b: 0xF2, a: 0x55 };
@@ -78,13 +81,13 @@ pub enum Frame {
 }
 
 /// The selection's frame: a thin white line with a soft shadow, and bracket corners.
-pub fn selection_frame(pm: &mut PixmapMut, r: IRect, kind: Frame, scale: f32) {
+pub fn selection_frame(pm: &mut PixmapMut, r: IRect, kind: Frame, scale: f32, accent: Rgba) {
     let line = scale.max(1.0).round() as i32;
     if kind == Frame::Hover {
         let w = (2.0 * scale).max(2.0).round() as i32;
         let f = grow_on_canvas(pm, r, w);
         stroke_rect_px(pm, grow_on_canvas(pm, f, 1), 1.0, Rgba { r: 0, g: 0, b: 0, a: 0x40 });
-        stroke_rect_px(pm, f, w as f32, ACCENT);
+        stroke_rect_px(pm, f, w as f32, accent);
         return;
     }
     if kind == Frame::Dragging && r.w as f32 > 90.0 * scale && r.h as f32 > 90.0 * scale {
@@ -214,6 +217,31 @@ pub struct ToolbarLayout {
     pub buttons: Vec<(Btn, IRect)>,
     pub separators: Vec<IRect>,
     pub opens: Side,
+}
+
+impl ToolbarLayout {
+    /// The same toolbar moved by (dx, dy).
+    pub fn offset(&self, dx: i32, dy: i32) -> ToolbarLayout {
+        ToolbarLayout {
+            panel: self.panel.offset(dx, dy),
+            buttons: self.buttons.iter().map(|(b, r)| (*b, r.offset(dx, dy))).collect(),
+            separators: self.separators.iter().map(|r| r.offset(dx, dy)).collect(),
+            opens: self.opens,
+        }
+    }
+}
+
+/// Draw something see-through: `draw` paints into a scratch canvas the size of `area`, given the
+/// (dx, dy) that moves screen coordinates onto it, and the result goes over `pm` at `area`, moved
+/// by `shift`, at `opacity`. For the few things that fade in, which are all small.
+pub fn faded(pm: &mut PixmapMut, area: IRect, opacity: f32, shift: (i32, i32), draw: impl FnOnce(&mut PixmapMut, i32, i32)) {
+    if opacity <= 0.0 || area.is_empty() {
+        return;
+    }
+    let Some(mut layer) = tiny_skia::Pixmap::new(area.w as u32, area.h as u32) else { return };
+    draw(&mut layer.as_mut(), -area.x, -area.y);
+    let paint = tiny_skia::PixmapPaint { opacity: opacity.min(1.0), quality: tiny_skia::FilterQuality::Nearest, ..Default::default() };
+    pm.draw_pixmap(area.x + shift.0, area.y + shift.1, layer.as_ref(), &paint, Transform::identity(), None);
 }
 
 pub fn layout_toolbar(sel: IRect, monitor: IRect, scale: f32, place: ToolbarPlace) -> ToolbarLayout {
