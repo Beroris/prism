@@ -246,9 +246,9 @@ pub fn windows_accent(dark: bool) -> Option<prism_core::Rgba> {
                 return Some(c);
             }
         } else if let Some(deepest) = shade(6) {
-            // On white, the first shade deep enough to see (3:1), as a pale accent's first dark
-            // step can still be faint.
-            return Some([4, 5].into_iter().filter_map(shade).find(|c| contrast_on_white(*c) >= 3.0).unwrap_or(deepest));
+            // On white, the first shade deep enough for small text (4.5:1): the accent colours
+            // notes and hints as well as fills, and a pale accent's first dark step is faint.
+            return Some([4, 5].into_iter().filter_map(shade).find(|c| contrast_on_white(*c) >= 4.5).unwrap_or(deepest));
         }
     }
     // Older builds: just the colour, as 0xAABBGGRR.
@@ -267,18 +267,25 @@ pub fn accent(choice: prism_core::settings::Accent, dark: bool) -> prism_core::R
     }
 }
 
-/// Black or white, whichever reads better on `c`: a pale Windows accent needs dark text.
+/// Near black or white, whichever has more contrast on `c`: a pale Windows accent needs dark text.
 pub fn on_accent(c: prism_core::Rgba) -> prism_core::Rgba {
-    let l = 0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32;
-    if l > 165.0 { prism_core::Rgba::rgb(0x18, 0x18, 0x1B) } else { prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF) }
+    let dark = prism_core::Rgba::rgb(0x18, 0x18, 0x1B);
+    let l = luminance(c);
+    let on_white = 1.05 / (l + 0.05);
+    let on_dark = (l + 0.05) / (luminance(dark) + 0.05);
+    if on_dark > on_white { dark } else { prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF) }
 }
 
-/// WCAG contrast of `c` against white.
-fn contrast_on_white(c: prism_core::Rgba) -> f32 {
+/// WCAG relative luminance.
+fn luminance(c: prism_core::Rgba) -> f32 {
     let lin = |v: u8| {
         let v = v as f32 / 255.0;
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
-    let l = 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
-    1.05 / (l + 0.05)
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast of `c` against white.
+fn contrast_on_white(c: prism_core::Rgba) -> f32 {
+    1.05 / (luminance(c) + 0.05)
 }

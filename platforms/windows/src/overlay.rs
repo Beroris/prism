@@ -262,9 +262,9 @@ impl Motion {
     }
 }
 
-/// How fast the outline glides to a new window: the gap shrinks by e each 28 ms, so it's
-/// there in about 100 ms. No overshoot, and a new window mid-glide just turns it.
-const HOVER_TAU: f32 = 0.028;
+/// How fast the outline glides to a new window: the gap shrinks by e each 18 ms, so it's
+/// there in about 60 ms. No overshoot, and a new window mid-glide just turns it.
+const HOVER_TAU: f32 = 0.018;
 const TOOLBAR_FADE: f32 = 0.09;
 /// How far the toolbar rises into place as it fades in, at 100%.
 const TOOLBAR_RISE: f32 = 4.0;
@@ -561,7 +561,12 @@ impl Overlay {
             Some(target) => {
                 let to = [target.x as f32, target.y as f32, target.right() as f32, target.bottom() as f32];
                 match self.motion.hover {
-                    Some(at) if self.motion.on && at != to => {}
+                    // Each glide frame repaints the area round both outlines. Over a quarter of
+                    // the screen that costs more than a 300 Hz frame allows, so a big change jumps.
+                    Some(at) if self.motion.on && at != to && {
+                        let span = |i: usize| at[i].max(to[i]) - at[i - 2].min(to[i - 2]);
+                        span(2) * span(3) <= self.bounds.w as f32 * self.bounds.h as f32 / 4.0
+                    } => {}
                     _ => self.motion.hover = Some(to),
                 }
             }
@@ -578,7 +583,10 @@ impl Overlay {
             }
             self.motion.tip = None;
             match want {
-                Some(btn) if self.motion.tip_warm.is_some_and(|until| now < until) => self.motion.tip = Some((btn, now)),
+                // Straight after another, a tooltip shows in full: it was faded in once already.
+                Some(btn) if self.motion.tip_warm.is_some_and(|until| now < until) => {
+                    self.motion.tip = Some((btn, now.checked_sub(std::time::Duration::from_secs_f32(TIP_FADE)).unwrap_or(now)))
+                }
                 Some(btn) => {
                     if self.motion.tip_wait != Some(btn) && !self.hwnd.is_invalid() {
                         self.motion.tip_wait = Some(btn);
@@ -1474,6 +1482,10 @@ impl Overlay {
 
     fn on_mouse_down(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // A click lands the gliding outline on the window it picks, so what's lit is what's taken.
+        if let Some(t) = self.hover_window {
+            self.motion.hover = Some([t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32]);
+        }
         let p = Pt::new(x as f32, y as f32);
         unsafe {
             SetCapture(self.hwnd);

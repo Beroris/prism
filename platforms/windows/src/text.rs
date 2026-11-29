@@ -73,7 +73,8 @@ pub fn ui_face() -> &'static str {
     static FOUND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
         const NEW: &str = "Segoe UI Variable Text";
-        if load_geist() && resolves_to(GEIST_FACE) {
+        // All three weights, or none: a missing one would quietly fall back to another font.
+        if load_geist() && GEIST.iter().all(|(_, name)| resolves_to(name)) {
             GEIST_FACE
         } else if resolves_to(NEW) {
             NEW

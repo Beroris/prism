@@ -1,6 +1,6 @@
-//! The settings window: one page that scrolls under a header with
-//! tabs that follow it, sections of glass cards, rows that light up under the pointer, and
-//! controls that move. Everything is drawn here with tiny-skia, so it's sharp at any scale and
+//! The settings window: a column of pages on the left, and the chosen page beside it,
+//! scrolling under a strip with the window's buttons. Rows are flat and light up under the
+//! pointer. Everything is drawn here with tiny-skia, so it's sharp at any scale and
 //! can animate. Only the two text boxes are Windows' own, and only while one is being typed in.
 //!
 //! Changes save as they're made, through `app::update_settings`, which puts each one into
@@ -395,8 +395,8 @@ enum Key {
     Page,
 }
 
-/// How a value heads for its target. Both curves start fast and slow down as they arrive, so
-/// a change is seen at once and settles softly, and both can be sent somewhere new halfway.
+/// How a value heads for its target. Both slow down as they arrive and settle without passing
+/// it, and both can be sent somewhere new halfway.
 #[derive(Clone, Copy)]
 enum Motion {
     /// For opacity and colour: closes a share of the gap every instant (an exponential
@@ -404,7 +404,8 @@ enum Motion {
     /// is about 95% there after three of them. Hover lights quickly and lets go a little slower.
     Ease { up: f32, down: f32 },
     /// For things that move: a critically damped spring at `omega` radians a second. It keeps
-    /// its speed when sent somewhere new, and never overshoots from rest.
+    /// its speed when sent somewhere new, never passes its target, and from rest eases in over
+    /// the first frames rather than jumping, as a hand-moved thing would.
     Glide { omega: f32 },
 }
 
@@ -479,7 +480,11 @@ impl Anims {
                 Motion::Glide { omega } => {
                     // The exact step of x'' = -ω²x - 2ωx', with x the distance still to go, so
                     // a long frame lands where a run of short ones would.
-                    let (x, v) = (-gap, anim.velocity);
+                    // Moving toward the target faster than ω times the distance left would carry it
+                    // past and back, as when a glide is sent somewhere nearer mid-flight. Capping
+                    // that speed keeps every path one-way.
+                    let x = -gap;
+                    let v = if anim.velocity * x < 0.0 && anim.velocity.abs() > omega * x.abs() { -omega * x } else { anim.velocity };
                     let decay = (-omega * dt).exp();
                     let k = v + omega * x;
                     anim.value = anim.target + (x + k * dt) * decay;
@@ -636,7 +641,6 @@ struct Heading {
 #[derive(Default)]
 struct Scene {
     height: i32,
-    cards: Vec<IRect>,
     headings: Vec<Heading>,
     rows: Vec<Row>,
     controls: Vec<Control>,
@@ -933,7 +937,6 @@ struct Layout<'a> {
     y: i32,
     x: i32,
     w: i32,
-    card_top: i32,
     /// Other descriptions the next row may show: it makes room for the longest.
     reserve: Vec<String>,
     /// Key caps for the next row.
@@ -949,12 +952,6 @@ impl Layout<'_> {
     fn section(&mut self, title: &'static str) {
         self.scene.headings.push(Heading { text: title, x: self.x, y: self.y });
         self.y += self.px(30.0);
-        self.card_top = self.y;
-    }
-
-    /// A group of rows with no heading over it.
-    fn card(&mut self) {
-        self.card_top = self.y;
     }
 
     /// The page's name at its top.
@@ -971,7 +968,6 @@ impl Layout<'_> {
     }
 
     fn end_section(&mut self) {
-        let _ = self.card_top;
         self.y += self.px(SECTION_GAP);
     }
 
@@ -1063,7 +1059,7 @@ fn layout(s: &State) -> Scene {
     }
     let (width, _) = s.size();
     let x = s.px(NAV_W) + s.px(MARGIN);
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), card_top: 0, reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), reserve: Vec::new(), caps: Vec::new() };
     l.title(TABS[s.page]);
     match s.page {
         0 => general_page(&mut l),
@@ -1085,9 +1081,9 @@ fn general_page(l: &mut Layout) {
 
     l.section("Appearance");
     let accent = usize::from(s.settings.accent == prism_core::settings::Accent::Violet);
-    let accent_desc = |i: usize| if i == 0 { "The colour you chose in Windows, under Personalization." } else { "Prism's own violet, from its icon." };
-    l.reserve = (0..2).map(|i| accent_desc(i).to_string()).collect();
-    l.segments("Accent colour", accent_desc(accent), Ctl::Accent, vec![Seg::Text("Windows"), Seg::Text("Violet")], accent, 72.0);
+    let accent_desc = |i: usize| if i == 0 { "The colour you chose in Windows, under Personalization.".to_string() } else { format!("{}'s own violet, from its icon.", crate::util::APP_NAME) };
+    l.reserve = (0..2).map(|i| accent_desc(i)).collect();
+    l.segments("Accent colour", &accent_desc(accent), Ctl::Accent, vec![Seg::Text("Windows"), Seg::Text("Violet")], accent, 72.0);
     l.end_section();
 
     // Import, last: it's a one-off, offered first in the welcome.
@@ -1120,11 +1116,15 @@ fn shortcuts_page(l: &mut Layout) {
     });
     let (gx, gw) = (l.row_x(), l.row_w());
     let gap = s.px(4.0);
-    let cell_w = (gw - gap * (TOOL_COLUMNS - 1)) / TOOL_COLUMNS;
-    let cell_h = s.px(44.0);
     let key = s.px(28.0);
+    // As many columns as fit the longest name beside its key: fewer on a small, crowded screen.
+    let widest = Tool::ALL.iter().map(|t| s.measure(t.label(), LABEL).0).max().unwrap_or(0);
+    let need = s.px(ROW_PAD) * 2 + s.px(28.0) + widest + s.px(12.0) + key;
+    let columns = (1..=TOOL_COLUMNS).rev().find(|n| (gw - gap * (n - 1)) / n >= need).unwrap_or(1);
+    let cell_w = (gw - gap * (columns - 1)) / columns;
+    let cell_h = s.px(44.0);
     for (i, tool) in Tool::ALL.iter().enumerate() {
-        let (col, row) = (i as i32 % TOOL_COLUMNS, i as i32 / TOOL_COLUMNS);
+        let (col, row) = (i as i32 % columns, i as i32 / columns);
         let rect = IRect::new(gx + col * (cell_w + gap), l.y + row * (cell_h + s.px(1.0)), cell_w, cell_h);
         let pad = s.px(ROW_PAD);
         l.scene.controls.push(Control {
@@ -1146,7 +1146,7 @@ fn shortcuts_page(l: &mut Layout) {
             caps_on: true,
         });
     }
-    let rows = (Tool::ALL.len() as i32 + TOOL_COLUMNS - 1) / TOOL_COLUMNS;
+    let rows = (Tool::ALL.len() as i32 + columns - 1) / columns;
     l.y += rows * (cell_h + s.px(1.0));
     l.end_section();
     match (&s.tool_note, s.tool_listening) {
@@ -1536,14 +1536,13 @@ fn capture_keys(s: &State) -> (String, Vec<String>) {
 }
 
 fn welcome_layout(s: &State, page: usize) -> Scene {
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), card_top: 0, reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), reserve: Vec::new(), caps: Vec::new() };
     let title_gap = 6.0;
     let step = welcome_steps(s).get(page).copied().unwrap_or(Step::Done);
     match step {
         Step::Welcome => {
             l.text(&format!("Welcome to {}", crate::util::APP_NAME), TITLE, Tone::Text, title_gap);
             l.text("Capture the screen, mark it up right where you took it, and copy or save it with one key.", BODY, Tone::Subtle, 22.0);
-            l.card();
             l.row("Choose what to capture", "Drag over a region, or click a window. F takes the whole screen.", Tone::Subtle, None, false);
             l.row("Mark it up in place", "Arrows, boxes, text, numbered steps and blur, from the toolbar beside it.", Tone::Subtle, None, false);
             l.row("Kept on this PC", "No account and nothing sent anywhere. Captures go only where you copy or save them.", Tone::Subtle, None, false);
@@ -1553,7 +1552,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
             l.text("Coming from another app?", TITLE, Tone::Text, title_gap);
             let found = found_names(s);
             l.text(&format!("Bring your shortcuts and choices over from {found}, or skip this. You can import later from Settings too."), BODY, Tone::Subtle, 22.0);
-            l.card();
             import_rows(&mut l);
             l.end_section();
         }
@@ -1566,7 +1564,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
                 l.scene.big_caps = Some((keys, others, l.y));
                 l.y += h + s.px(22.0);
             }
-            l.card();
             snipping_row(&mut l);
             shortcut_row(&mut l, 0);
             l.end_section();
@@ -1575,7 +1572,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
         Step::Capturing => {
             l.text("How you like to capture", TITLE, Tone::Text, title_gap);
             l.text("Change any of these later in Settings.", BODY, Tone::Subtle, 18.0);
-            l.card();
             enter_row(&mut l);
             l.toggle(LIVE_LABEL, LIVE_DESC, Tone::Subtle, Ctl::LiveCapture, s.settings.live_capture);
             toolbar_row(&mut l);
@@ -1592,7 +1588,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
                 l.scene.big_caps = Some((keys, others, l.y));
                 l.y += h + s.px(26.0);
             }
-            l.card();
             l.row("Once you've chosen a region", "Draw on it if you like, then press Enter to copy or save it, as you chose. Esc closes without capturing.", Tone::Subtle, None, false);
             l.end_section();
         }
@@ -2372,6 +2367,7 @@ fn draw_scrollbar(s: &mut State, pm: &mut PixmapMut) {
 
 thread_local! {
     static BAR_AWAKE: Cell<bool> = const { Cell::new(false) };
+    static NAV_LOGO: std::cell::RefCell<Option<(i32, tiny_skia::Pixmap)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn bar_awake(_s: &State) -> bool {
@@ -2458,15 +2454,26 @@ fn draw_nav(s: &mut State, pm: &mut PixmapMut) {
 
     let mark = s.px(22.0);
     let (mx, my) = (s.px(NAV_INSET + 10.0), s.px(30.0));
-    let mut logo = render_turned(mark as u32, 0.0);
-    logo.data_mut().chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
-    pm.draw_pixmap(mx, my, logo.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    // The mark is the same each frame: drawn once per size, then reused.
+    NAV_LOGO.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(size, _)| *size != mark) {
+            let mut logo = render_turned(mark as u32, 0.0);
+            logo.data_mut().chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            *cache = Some((mark, logo));
+        }
+        if let Some((_, logo)) = cache.as_ref() {
+            pm.draw_pixmap(mx, my, logo.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    });
     let name_font = Font { px: 14.0, weight: 600 };
     s.draw_text(pm, crate::util::APP_NAME, name_font, mx + mark + s.px(9.0), my + (mark - s.line_h(name_font)) / 2, p.text);
 
     let items = nav_rects(s);
     let step = items.get(1).map_or(0, |r| r.y - items[0].y) as f32;
-    let at = s.anims.follow(Key::Slide(Ctl::Tab), s.page as f32, GLIDE);
+    let glide = s.anims.follow(Key::Slide(Ctl::Tab), s.page as f32, GLIDE);
+    // High contrast swaps the label's colour at once, so its fill moves at once too.
+    let at = if p.high_contrast { s.page as f32 } else { glide };
     let first = items[0];
     let (fx, fy, fw, fh) = (first.x as f32, first.y as f32 + at * step, first.w as f32, first.h as f32);
     let radius = s.px(RADIUS) as f32;
@@ -2483,7 +2490,8 @@ fn draw_nav(s: &mut State, pm: &mut PixmapMut) {
         } else {
             mix(p.subtle, p.text, lit * 0.7)
         };
-        let font = if i == s.page { Font { px: 13.0, weight: 500 } } else { BODY };
+        // One weight for every page, so a label doesn't change width as the fill arrives.
+        let font = BODY;
         s.draw_text(pm, TABS[i], font, r.x + s.px(10.0), r.y + (r.h - s.line_h(font)) / 2, color);
     }
     if s.focus == Some(Ctl::Tab) && s.focus_ring {
@@ -2519,8 +2527,9 @@ fn go_page(s: &mut State, page: usize) {
     if s.focus != Some(Ctl::Tab) {
         s.focus = None;
     }
-    s.scene_stale = true;
-    render(s);
+    // Only the layout: the frame that shows it comes with the page's fade.
+    s.scene = layout(s);
+    s.scene_stale = false;
     s.scroll_to = s.page_scroll[page].clamp(0.0, s.max_scroll());
     s.scroll = s.scroll_to;
     let still = s.anims.still;
@@ -3444,7 +3453,8 @@ fn on_mouse_down(s: &mut State, x: i32, y: i32) {
                     let _ = SetFocus(Some(s.hwnd));
                 }
             }
-            if !matches!(ctl, Ctl::Minimize | Ctl::Close | Ctl::Tab) {
+            // A page clicked keeps the focus, so Up and Down step on through the pages.
+            if !matches!(ctl, Ctl::Minimize | Ctl::Close) {
                 s.focus = Some(ctl);
             }
             unsafe {
@@ -3552,6 +3562,11 @@ fn apply_palette(s: &mut State) {
 }
 
 fn apply_scale(s: &mut State, dpi: u32) {
+    // Scroll positions are in pixels: keep each page at the same place in its content.
+    let ratio = dpi as f32 / 96.0 / s.scale;
+    s.scroll *= ratio;
+    s.scroll_to *= ratio;
+    s.page_scroll.iter_mut().for_each(|y| *y *= ratio);
     s.scale = dpi as f32 / 96.0;
     unsafe {
         if !s.edit_font.is_invalid() {
@@ -3944,7 +3959,13 @@ pub fn eats_key(message: &MSG) -> bool {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
-            move_focus(s, shift);
+            if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && s.welcome.is_none() {
+                // Ctrl+Tab changes page here too, as it does everywhere else in the window.
+                let page = (s.page + if shift { TABS.len() - 1 } else { 1 }) % TABS.len();
+                go_page(s, page);
+            } else {
+                move_focus(s, shift);
+            }
             true
         }
         k if k == VK_RETURN.0 => {
@@ -4179,9 +4200,6 @@ pub fn preview(what: &str, out: &Path) -> i32 {
     }
     if let Some(dump) = std::env::var_os("PRISM_DUMP") {
         let mut text = format!("scroll {} max {} height {}\n", s.scroll, s.max_scroll(), s.scene.height);
-        for c in &s.scene.cards {
-            text += &format!("card {c:?}\n");
-        }
         for r in &s.scene.rows {
             text += &format!("row {:?} {}\n", r.rect, r.label);
         }
@@ -4279,5 +4297,25 @@ mod tests {
         anims.tick();
         let after = anims.value(Key::Slide(Ctl::Tab));
         assert!((after - before).abs() < 0.2, "{before} to {after} in one 300 Hz frame");
+    }
+
+    #[test]
+    fn a_glide_sent_nearer_mid_flight_never_passes_it() {
+        // General to Saving, changed to Shortcuts 24 ms in: the fill stops at Shortcuts.
+        let mut anims = Anims::default();
+        anims.follow(Key::Slide(Ctl::Tab), 0.0, GLIDE);
+        anims.follow(Key::Slide(Ctl::Tab), 3.0, GLIDE);
+        for _ in 0..3 {
+            anims.last = Some(Instant::now() - Duration::from_millis(8));
+            anims.tick();
+        }
+        anims.follow(Key::Slide(Ctl::Tab), 1.0, GLIDE);
+        for _ in 0..60 {
+            anims.last = Some(Instant::now() - Duration::from_millis(4));
+            anims.tick();
+            let at = anims.value(Key::Slide(Ctl::Tab));
+            assert!(at <= 1.0 + 1e-4, "went past to {at}");
+        }
+        assert_eq!(anims.value(Key::Slide(Ctl::Tab)), 1.0);
     }
 }
