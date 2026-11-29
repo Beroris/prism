@@ -1485,7 +1485,12 @@ impl Overlay {
     /// window at once, and what's lit must be what's taken.
     fn land_outline(&mut self) {
         if let Some(t) = self.hover_window {
-            self.motion.hover = Some([t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32]);
+            let to = [t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32];
+            if self.motion.hover.is_some_and(|at| at != to) {
+                self.motion.hover = Some(to);
+                // Repaint round both places, or a paint already waiting covers only the old one.
+                self.refresh();
+            }
         }
     }
 
