@@ -2104,7 +2104,8 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             let radius = control_radius(s, c);
             // Hover and press move the fill away from its text colour, so the label only gains contrast.
             let away = if p.on_accent.r > 128 { rgb(0, 0, 0) } else { rgb(0xFF, 0xFF, 0xFF) };
-            let fill = mix(p.accent, away, 0.1 * lit + 0.14 * press);
+            // High contrast keeps the system's own highlight pair exactly.
+            let fill = if p.high_contrast { p.accent } else { mix(p.accent, away, 0.1 * lit + 0.14 * press) };
             fill_rr(pm, x, y, w, h, radius, fill);
             if p.high_contrast {
                 stroke_rr(pm, x, y, w, h, radius, 1.0, p.text);

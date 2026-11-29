@@ -1481,16 +1481,13 @@ impl Overlay {
 
     // ---------- input ----------
 
-    /// Ends the outline's glide on the window it's heading for. A click or a key can take that
-    /// window at once, and what's lit must be what's taken.
+    /// Ends the outline's glide on the window it's heading for: a click takes that window at
+    /// once, and what's lit must be what's taken. The click's own repaint shows it. Keys don't
+    /// land it: one that captures closes the overlay straight away, and a repaint first would
+    /// only slow that down.
     fn land_outline(&mut self) {
         if let Some(t) = self.hover_window {
-            let to = [t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32];
-            if self.motion.hover.is_some_and(|at| at != to) {
-                self.motion.hover = Some(to);
-                // Repaint round both places, or a paint already waiting covers only the old one.
-                self.refresh();
-            }
+            self.motion.hover = Some([t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32]);
         }
     }
 
@@ -1813,7 +1810,6 @@ impl Overlay {
     }
 
     fn on_key(&mut self, vk: u16) -> bool {
-        self.land_outline();
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
         if self.editing.is_some() {
