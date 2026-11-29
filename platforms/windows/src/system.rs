@@ -262,9 +262,25 @@ pub fn accent(choice: prism_core::settings::Accent, dark: bool) -> prism_core::R
     use prism_core::settings::Accent;
     let violet = if dark { prism_core::Rgba::rgb(0x8B, 0x5C, 0xF6) } else { prism_core::Rgba::rgb(0x7C, 0x3A, 0xED) };
     match choice {
-        Accent::Violet => violet,
-        Accent::Windows => windows_accent(dark).unwrap_or(violet),
+        Accent::Violet => readable(violet, dark),
+        Accent::Windows => readable(windows_accent(dark).unwrap_or(violet), dark),
     }
+}
+
+/// `c`, lightened on dark or deepened on light until small text in it reads on Prism's
+/// background (4.5:1). The accent colours notes and hints as well as fills.
+fn readable(c: prism_core::Rgba, dark: bool) -> prism_core::Rgba {
+    let (bg, toward) = if dark { (prism_core::Rgba::rgb(0x1B, 0x1B, 0x1D), 255.0) } else { (prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF), 0.0) };
+    let contrast = |a: prism_core::Rgba| {
+        let (x, y) = (luminance(a), luminance(bg));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    let step = |v: u8, k: f32| (v as f32 + (toward - v as f32) * k).round() as u8;
+    (0..=20)
+        .map(|i| i as f32 / 20.0)
+        .map(|k| prism_core::Rgba::rgb(step(c.r, k), step(c.g, k), step(c.b, k)))
+        .find(|m| contrast(*m) >= 4.5)
+        .unwrap_or(c)
 }
 
 /// Near black or white, whichever has more contrast on `c`: a pale Windows accent needs dark text.

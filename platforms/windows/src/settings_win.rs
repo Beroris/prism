@@ -998,18 +998,22 @@ impl Layout<'_> {
         let caps = std::mem::take(&mut self.caps);
         let caps_w = if caps.is_empty() { 0 } else { caps_width(self.s, &caps) + self.px(20.0) };
         let text_w = w - 2 * pad - control_w - caps_w - if control.is_some() { self.px(28.0) } else { 0 };
+        // On a small, crowded screen a wide control leaves the words no room: it goes under them.
+        let stack = control.is_some() && text_w < self.px(180.0);
+        let text_w = if stack { w - 2 * pad - caps_w } else { text_w };
         let desc_lines = if desc.is_empty() { Vec::new() } else { self.s.wrap(desc, SMALL, text_w) };
         let reserved = std::mem::take(&mut self.reserve).iter().map(|d| self.s.wrap(d, SMALL, text_w).len()).max().unwrap_or(0);
         let lines = desc_lines.len().max(reserved) as i32;
         let mut h = if lines == 0 { self.px(46.0) } else { self.px(31.0) + self.s.line_h(SMALL) * lines + self.px(12.0) };
+        let below = self.y + h - self.px(2.0);
         if let Some((_, _, _, ch)) = &control {
-            h = h.max(ch + self.px(24.0));
+            h = if stack { h + ch + self.px(12.0) } else { h.max(ch + self.px(24.0)) };
         }
         let rect = IRect::new(x, self.y, w, h);
         let ctl = control.as_ref().map(|c| c.0);
         let caps_on = !matches!(control, Some((_, Kind::Toggle(false), _, _)));
         if let Some((ctl, kind, cw, ch)) = control {
-            let r = IRect::new(x + w - pad - cw, self.y + (h - ch) / 2, cw, ch);
+            let r = if stack { IRect::new(x + pad, below, cw, ch) } else { IRect::new(x + w - pad - cw, self.y + (h - ch) / 2, cw, ch) };
             self.scene.controls.push(Control { ctl, rect: r, kind });
         }
         let caps_right = x + w - pad - control_w - self.px(20.0);
@@ -2031,7 +2035,9 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             fill_rr(pm, x, y, w, h, radius, p.ink(if p.dark { 0.045 } else { 0.04 }));
             stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), p.line(if p.high_contrast { 1.0 } else { 0.06 }));
             let inset = s.px(SEG_INSET) as f32;
-            let at = s.anims.follow(Key::Slide(c.ctl), *selected as f32, GLIDE);
+            let glide = s.anims.follow(Key::Slide(c.ctl), *selected as f32, GLIDE);
+            // High contrast swaps the label colours at once, so the fill moves at once too.
+            let at = if p.high_contrast { *selected as f32 } else { glide };
             let (pill_x, pill_h) = (x + inset + at * *seg_w as f32, h - 2.0 * inset);
             let pill_r = (radius - inset).max(2.0);
             // The chosen part: a raised face, lighter on dark and white on light.
@@ -4113,6 +4119,15 @@ pub fn preview(what: &str, out: &Path) -> i32 {
     let Some(s) = state(hwnd) else { return 3 };
     if extras.contains(&"light") {
         s.palette = LIGHT.with_accent(s.settings.accent);
+    }
+    // "narrow": as squeezed as on a 1280 pixel screen at 200%.
+    if extras.contains(&"narrow") {
+        let (_, h) = s.size();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, s.px(624.0), h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        resize_canvas(s);
+        s.scene_stale = true;
     }
     // Other apps to import from, before choosing a welcome page, as they add one: "import" is
     // Greenshot and Lightshot, as examples, and "found" is what's really on this computer.

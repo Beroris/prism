@@ -1481,12 +1481,17 @@ impl Overlay {
 
     // ---------- input ----------
 
-    fn on_mouse_down(&mut self, x: i32, y: i32) {
-        self.mouse = (x, y);
-        // A click lands the gliding outline on the window it picks, so what's lit is what's taken.
+    /// Ends the outline's glide on the window it's heading for. A click or a key can take that
+    /// window at once, and what's lit must be what's taken.
+    fn land_outline(&mut self) {
         if let Some(t) = self.hover_window {
             self.motion.hover = Some([t.x as f32, t.y as f32, t.right() as f32, t.bottom() as f32]);
         }
+    }
+
+    fn on_mouse_down(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        self.land_outline();
         let p = Pt::new(x as f32, y as f32);
         unsafe {
             SetCapture(self.hwnd);
@@ -1803,6 +1808,7 @@ impl Overlay {
     }
 
     fn on_key(&mut self, vk: u16) -> bool {
+        self.land_outline();
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
         if self.editing.is_some() {
