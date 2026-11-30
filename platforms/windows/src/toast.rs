@@ -32,8 +32,25 @@ pub enum Click {
     Open(PathBuf),
     /// Install the downloaded update.
     Install,
+    /// Ask where to save a capture that couldn't be saved where it was meant to go. The popup
+    /// holds the capture itself, so it lasts exactly as long as the offer does.
+    SaveElsewhere(std::rc::Rc<Image>, Option<IRect>),
     /// Just close.
     Dismiss,
+}
+
+impl Click {
+    /// What a click does, in a few words, for a screen reader. `None` when it does nothing.
+    fn says(&self) -> Option<&'static str> {
+        match self {
+            Click::None => None,
+            Click::Reveal(_) => Some("Show in folder"),
+            Click::Open(_) => Some("Open"),
+            Click::Install => Some("Install now"),
+            Click::SaveElsewhere(..) => Some("Choose where to save"),
+            Click::Dismiss => Some("Later"),
+        }
+    }
 }
 
 struct Live {
@@ -50,6 +67,8 @@ struct Live {
     buttons: Vec<(IRect, Click)>,
     /// How long it stays when not pointed at.
     life: u32,
+    /// What it says, for a screen reader: the title and the line under it.
+    says: String,
 }
 
 impl Drop for Live {
@@ -71,6 +90,8 @@ const CLASS: &str = "PrismToast";
 const LIFE_TIMER: usize = 1;
 const FADE_TIMER: usize = 2;
 const LIFE_MS: u32 = 3200;
+/// For a popup that needs an answer, such as a capture that couldn't be saved.
+pub const ATTENTION_MS: u32 = 20_000;
 
 fn register() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -104,14 +125,14 @@ fn box_down(img: &Image, factor: u32) -> Image {
                 let row = ((y * factor + dy).min(img.h - 1) * img.w) as usize;
                 for dx in 0..factor {
                     let i = (row + (x * factor + dx).min(img.w - 1) as usize) * 4;
-                    for c in 0..4 {
-                        s[c] += img.data[i + c] as u32;
+                    for (sum, value) in s.iter_mut().zip(&img.data[i..i + 4]) {
+                        *sum += *value as u32;
                     }
                 }
             }
             let o = ((y * w + x) * 4) as usize;
-            for c in 0..4 {
-                out.data[o + c] = (s[c] / n) as u8;
+            for (pixel, sum) in out.data[o..o + 4].iter_mut().zip(s) {
+                *pixel = (sum / n) as u8;
             }
         }
     }
@@ -174,6 +195,12 @@ fn place(position: PopupPosition, work: IRect, size: (i32, i32), margin: i32, in
 /// Show a toast in the chosen corner of the monitor containing `near` (screen coordinates), or
 /// of the cursor's monitor.
 pub fn show(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>, click: Click) {
+    show_for(title, body, thumb, near, click, LIFE_MS);
+}
+
+/// [`show`], staying for `life` milliseconds when not pointed at.
+pub fn show_for(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>, click: Click, life: u32) {
+    let says = if body.trim().is_empty() { title.to_string() } else { format!("{title}. {}", body.lines().next().unwrap_or("")) };
     close();
     register();
     let anchor = near.map(|r| POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 }).unwrap_or_else(crate::util::cursor_pos);
@@ -229,7 +256,7 @@ pub fn show(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>,
     // tiny-skia drew in "BGRA via swapped colours", so the buffer is already what Windows wants.
     let work = IRect::new(work.left, work.top, work.right - work.left, work.bottom - work.top);
     let (x, y) = place(POSITION.with(|p| p.get()), work, (w, h), margin, (16.0 * s) as i32);
-    open_window(&pm, POINT { x, y }, (w, h), click, Vec::new(), LIFE_MS);
+    open_window(&pm, POINT { x, y }, (w, h), click, Vec::new(), life, says);
 }
 
 /// How long the offer to install an update stays when not pointed at.
@@ -250,11 +277,15 @@ pub fn show_update(version: &str) {
     let Some((pm, margin, buttons)) = draw_update(version, s) else { return };
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let (x, y) = place(POSITION.with(|p| p.get()), work, (w, h), margin, (16.0 * s).round() as i32);
-    open_window(&pm, POINT { x, y }, (w, h), Click::None, buttons, OFFER_MS);
+    let says = format!("{} {version} is ready. Install it now? It takes a few seconds.", crate::util::APP_NAME);
+    open_window(&pm, POINT { x, y }, (w, h), Click::None, buttons, OFFER_MS, says);
 }
 
+/// A drawn popup: its picture, the shadow margin around the card, and where its buttons are.
+type Drawn = (Pixmap, i32, Vec<(IRect, Click)>);
+
 /// The update offer at `s` times its size, with its shadow margin and its buttons.
-fn draw_update(version: &str, s: f32) -> Option<(Pixmap, i32, Vec<(IRect, Click)>)> {
+fn draw_update(version: &str, s: f32) -> Option<Drawn> {
     let text = GdiText::new();
     let px = |v: f32| (v * s).round() as i32;
     let (margin, pad, icon) = (px(14.0), px(14.0), px(40.0));
@@ -317,13 +348,14 @@ pub fn preview_update(out: &std::path::Path, scale: f32) -> i32 {
 
 /// Puts a drawn toast on the screen. `buttons` are where a click does something, in the window;
 /// with none, a click anywhere does `click`.
-fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, buttons: Vec<(IRect, Click)>, life: u32) {
+fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, buttons: Vec<(IRect, Click)>, life: u32, says: String) {
     unsafe {
         let class = wide(CLASS);
+        let title = wide(&says);
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR(class.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(title.as_ptr()),
             WS_POPUP,
             pos.x,
             pos.y,
@@ -357,11 +389,47 @@ fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, button
         };
         std::ptr::copy_nonoverlapping(pm.data().as_ptr(), bits as *mut u8, pm.data().len());
         let old = SelectObject(dc, bmp.into());
-        let live = Live { hwnd, dc, bmp, old, pos, size: SIZE { cx: w, cy: h }, alpha: 255, fading: false, click, buttons, life };
+        let live = Live { hwnd, dc, bmp, old, pos, size: SIZE { cx: w, cy: h }, alpha: 255, fading: false, click, buttons, life, says };
         present(&live);
+        let tree = accessible(&live);
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), LIFE_TIMER, life, None);
+        // A popup never takes the focus, so a screen reader is told what it says.
+        let says = tree.name.clone();
+        crate::a11y::publish(hwnd, tree);
+        crate::a11y::announce(hwnd, &says);
+    }
+}
+
+/// The popup for a screen reader: what it says, and a button for each thing a click does.
+fn accessible(l: &Live) -> crate::a11y::Tree {
+    use crate::a11y::{Node, Role, Tree};
+    let on_screen = |r: IRect| r.offset(l.pos.x, l.pos.y);
+    let whole = IRect::new(0, 0, l.size.cx, l.size.cy);
+    let mut nodes = Vec::new();
+    if l.buttons.is_empty() {
+        if let Some(does) = l.click.says() {
+            nodes.push(Node::new(0, Role::Button, does, on_screen(whole)));
+        }
+    } else {
+        for (i, (r, click)) in l.buttons.iter().enumerate() {
+            if let Some(does) = click.says() {
+                nodes.push(Node::new(i as i32, Role::Button, does, on_screen(*r)));
+            }
+        }
+    }
+    Tree { name: l.says.clone(), help: String::new(), nodes, keyboard: false, focus: None }
+}
+
+/// Do what clicking `click` does. The popup is already closed.
+fn act(click: Click) {
+    match click {
+        Click::Reveal(p) => crate::util::reveal_in_explorer(&p),
+        Click::Open(p) => crate::util::shell_open(&p),
+        Click::Install => crate::update::install(),
+        Click::SaveElsewhere(img, near) => crate::app::save_elsewhere(img, near),
+        Click::None | Click::Dismiss => {}
     }
 }
 
@@ -386,6 +454,7 @@ fn present(l: &Live) {
 pub fn close() {
     let live = LIVE.with(|l| l.borrow_mut().take());
     if let Some(l) = live {
+        crate::a11y::forget(l.hwnd);
         unsafe {
             let _ = DestroyWindow(l.hwnd);
         }
@@ -393,8 +462,35 @@ pub fn close() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match crate::crash::guard(|| unsafe { handle_message(hwnd, msg, wp, lp) }) {
+        Some(result) => result,
+        None => {
+            close();
+            crate::crash::report("A popup");
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_GETOBJECT => {
+                crate::a11y::on_get_object(hwnd, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+            }
+            crate::a11y::WM_A11Y_ACT => {
+                // A screen reader pressed one of the buttons: the same as a click on it.
+                let click = LIVE.with(|l| {
+                    let l = l.borrow();
+                    let l = l.as_ref().filter(|l| l.hwnd == hwnd)?;
+                    if l.buttons.is_empty() { Some(l.click.clone()) } else { l.buttons.get(lp.0 as usize).map(|(_, c)| c.clone()) }
+                });
+                if let Some(click) = click.filter(|_| wp.0 as u32 == crate::a11y::ACT_INVOKE) {
+                    close();
+                    act(click);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == LIFE_TIMER => {
                 let _ = KillTimer(Some(hwnd), LIFE_TIMER);
                 LIVE.with(|l| {
@@ -421,13 +517,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEMOVE => {
                 // Hovering keeps it up, and cancels a fade in progress.
                 LIVE.with(|l| {
-                    if let Some(l) = l.borrow_mut().as_mut() {
-                        if l.fading {
-                            l.fading = false;
-                            l.alpha = 255;
-                            let _ = KillTimer(Some(hwnd), FADE_TIMER);
-                            present(l);
-                        }
+                    if let Some(l) = l.borrow_mut().as_mut()
+                        && l.fading
+                    {
+                        l.fading = false;
+                        l.alpha = 255;
+                        let _ = KillTimer(Some(hwnd), FADE_TIMER);
+                        present(l);
                     }
                 });
                 let life = LIVE.with(|l| l.borrow().as_ref().map_or(LIFE_MS, |l| l.life));
@@ -438,12 +534,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let at = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
                 let Some(click) = LIVE.with(|l| l.borrow().as_ref().and_then(|l| clicked(l, at))) else { return LRESULT(0) };
                 close();
-                match Some(click) {
-                    Some(Click::Reveal(p)) => crate::util::reveal_in_explorer(&p),
-                    Some(Click::Open(p)) => crate::util::shell_open(&p),
-                    Some(Click::Install) => crate::update::install(),
-                    _ => {}
-                }
+                act(click);
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -458,6 +549,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_RBUTTONUP => {
                 close();
                 LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
+                // The window has gone, however it went. `close` has already done all this; a
+                // popup that something else told to close gets it done here.
+                crate::a11y::forget(hwnd);
+                let gone = LIVE.with(|l| l.try_borrow_mut().ok().and_then(|mut l| if l.as_ref().is_some_and(|l| l.hwnd == hwnd) { l.take() } else { None }));
+                drop(gone);
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }

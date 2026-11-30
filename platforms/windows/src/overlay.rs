@@ -19,7 +19,7 @@ use prism_core::image::copy_rect;
 use prism_core::render::Canvas;
 use prism_core::steady::Steady;
 use prism_core::{Doc, IRect, Image, Pt, Rgba};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use tiny_skia::PixmapMut;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -35,7 +35,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT, IDC_CROSS,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, RegisterClassExW,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
     SW_SHOW, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, HWND_TOPMOST,
     SWP_NOMOVE, SWP_NOSIZE, WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
@@ -59,7 +59,9 @@ pub enum Outcome {
     Cancel,
     Copy(Image),
     Save(Image),
-    SaveAs(Image),
+    /// Save where the user chose in the Save As dialog, which the overlay shows itself, still
+    /// open, so cancelling it goes back to the capture rather than losing it.
+    SaveTo(Image, std::path::PathBuf),
     CopyAndSave(Image),
     Ocr(Image),
     Color(Rgba),
@@ -232,6 +234,8 @@ pub struct Overlay {
     sample: Image,
     accent: Rgba,
     motion: Motion,
+    /// The Save As dialog is up, or about to be.
+    saving_as: bool,
 }
 
 /// The overlay's few animations. None of them holds anything up: what a click picks, or which
@@ -276,6 +280,43 @@ const ANIM_TIMER: usize = 2;
 const TIP_TIMER: usize = 3;
 /// Asks for the next animation frame.
 const WM_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
+/// Asks for the Save As dialog, once the key press that wanted it has been dealt with.
+const WM_SAVE_AS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x32;
+
+// What the overlay shows a screen reader, by id (see `Overlay::accessible`).
+const NODE_REGION: i32 = 1;
+const NODE_TOOLBAR: i32 = 2;
+const NODE_PALETTE: i32 = 3;
+const NODE_FILL: i32 = 4;
+const NODE_BUTTON: i32 = 100;
+const NODE_SWATCH: i32 = 200;
+/// The palette's colours as they come, by name, in `Rgba::DEFAULT_PALETTE` order.
+const COLOR_NAMES: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Black", "White"];
+
+/// A toolbar button's id for a screen reader: the same button, the same id.
+fn button_node(btn: Btn) -> i32 {
+    NODE_BUTTON
+        + match btn {
+            Btn::Tool(tool) => Tool::ALL.iter().position(|t| *t == tool).unwrap_or(0) as i32,
+            Btn::Color => 40,
+            Btn::Width => 41,
+            Btn::Undo => 42,
+            Btn::Redo => 43,
+            Btn::Ocr => 44,
+            Btn::Save => 45,
+            Btn::Copy => 46,
+            Btn::Close => 47,
+        }
+}
+/// `SetWindowDisplayAffinity` can leave a window out of screen captures from this build of
+/// Windows on: 10 version 2004. Before it the call still succeeds, but blacks the window out in
+/// captures instead of leaving it out, so there the overlay is hidden for the moment of capture.
+const EXCLUDE_FROM_CAPTURE_SINCE: u32 = 19041;
+
+/// Whether the overlay can be left out of screen captures on a Windows of this build.
+fn can_exclude_from_capture(build: u32) -> bool {
+    build >= EXCLUDE_FROM_CAPTURE_SINCE
+}
 
 /// Fast at first and settling gently: most of the change in the first third.
 fn ease_out(t: f32) -> f32 {
@@ -300,6 +341,48 @@ fn motion_allowed() -> bool {
 
 thread_local! {
     static OPEN: RefCell<Option<SendHwnd>> = const { RefCell::new(None) };
+    /// How many calls into the overlay's window procedure are under way, one inside another.
+    static CALLS: Cell<u32> = const { Cell::new(0) };
+    /// Overlays whose windows have gone, waiting to be freed: see [`Inside`].
+    static GONE: RefCell<Vec<*mut Overlay>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One call into the overlay's window procedure, from its start to its end.
+///
+/// Windows calls the procedure from inside itself: closing the window, hiding it or bringing it
+/// forward all send it messages there and then, while the call that asked is still using the
+/// overlay. So an overlay isn't freed the moment its window goes. It's set aside, and freed
+/// when the last call still inside the procedure has returned and nothing can be using it.
+struct Inside;
+
+impl Inside {
+    fn enter() -> Inside {
+        CALLS.set(CALLS.get() + 1);
+        Inside
+    }
+
+    /// The window of the overlay at `gone` has been destroyed. It's freed once no call is left
+    /// inside the procedure, which may be as this one returns.
+    fn free_later(gone: *mut Overlay) {
+        GONE.with(|waiting| waiting.borrow_mut().push(gone));
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        let left = CALLS.get().saturating_sub(1);
+        CALLS.set(left);
+        if left == 0 {
+            // Taken out first, so that nothing is borrowed while an overlay is being dropped.
+            let gone = GONE.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
+            for overlay in gone {
+                // Made by `Box::into_raw` when the window opened, and handed over, once, when
+                // the window was destroyed. Guarded like the rest of the procedure: this runs
+                // as Windows is being returned to, where a panic would end Prism.
+                let _ = crate::crash::guard(|| drop(unsafe { Box::from_raw(overlay) }));
+            }
+        }
+    }
 }
 
 /// The overlay window, if one is open.
@@ -370,7 +453,7 @@ pub fn open(main: HWND, opts: Options) -> bool {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable as *const _ as *const _, 4);
         // Live, the screen is captured with the overlay still up: keep it out of the capture.
         // Windows before 10 version 2004 can't, so there it's hidden for the moment of capture.
-        let unseen = live && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+        let unseen = live && can_exclude_from_capture(crate::system::windows_build()) && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
         let Some(back) = make_back(w as i32, h as i32) else {
             let _ = DestroyWindow(hwnd);
             return false;
@@ -424,6 +507,7 @@ pub fn open(main: HWND, opts: Options) -> bool {
             sample: Image::new(0, 0),
             accent: opts.accent,
             motion: Motion::new(motion_allowed()),
+            saving_as: false,
         });
         ov.update_hover();
         ov.sample_under_cursor();
@@ -588,15 +672,14 @@ impl Overlay {
                 Some(btn) if self.motion.tip_warm.is_some_and(|until| now < until) => {
                     self.motion.tip = Some((btn, now.checked_sub(std::time::Duration::from_secs_f32(TIP_FADE)).unwrap_or(now)))
                 }
-                Some(btn) => {
-                    if self.motion.tip_wait != Some(btn) && !self.hwnd.is_invalid() {
-                        self.motion.tip_wait = Some(btn);
-                        unsafe {
-                            SetTimer(Some(self.hwnd), TIP_TIMER, TIP_DELAY_MS, None);
-                        }
+                Some(btn) if self.motion.tip_wait != Some(btn) && !self.hwnd.is_invalid() => {
+                    self.motion.tip_wait = Some(btn);
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIP_TIMER, TIP_DELAY_MS, None);
                     }
                 }
-                None => {}
+                // Already waiting for this button's, or there's no button under the pointer.
+                _ => {}
             }
             if want.is_none() || self.motion.tip.is_some() {
                 self.motion.tip_wait = None;
@@ -617,11 +700,11 @@ impl Overlay {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
         }
-        if let Some(btn) = self.motion.tip_wait.take() {
-            if self.hover_btn == Some(btn) && !self.palette_open {
-                self.motion.tip = Some((btn, Instant::now()));
-                self.refresh();
-            }
+        if let Some(btn) = self.motion.tip_wait.take()
+            && self.hover_btn == Some(btn) && !self.palette_open
+        {
+            self.motion.tip = Some((btn, Instant::now()));
+            self.refresh();
         }
     }
 
@@ -839,6 +922,104 @@ impl Overlay {
         let dirty = now.union(&self.last_bounds);
         self.last_bounds = now;
         self.invalidate(dirty);
+        self.publish_accessible();
+    }
+
+    /// What the capture is showing, for a screen reader (see `a11y`): the region, and the
+    /// toolbar's buttons once there's a region for them to act on.
+    fn accessible(&self) -> crate::a11y::Tree {
+        use crate::a11y::{Node, Role, Tree};
+        use prism_core::settings::{EnterAction, FinishKey};
+        let on_screen = |r: IRect| r.offset(self.origin.0, self.origin.1);
+        let mut nodes = Vec::new();
+        if let Some(sel) = self.sel {
+            nodes.push(Node::new(NODE_REGION, Role::Text, format!("Region, {} by {} pixels", sel.w, sel.h), on_screen(sel)));
+        }
+        if let Some(tb) = self.toolbar() {
+            nodes.push(Node::new(NODE_TOOLBAR, Role::Group, "Toolbar", on_screen(tb.panel)));
+            for (btn, r) in &tb.buttons {
+                let (name, key, more) = btn.says(&self.tool_keys);
+                let node = match btn {
+                    Btn::Tool(tool) => Node::new(button_node(*btn), Role::Choice(*tool == self.tool), name, on_screen(*r)).keys(key).help(more),
+                    Btn::Color => Node::new(button_node(*btn), Role::Button, name, on_screen(*r)).help("Opens the colours. Keys 1 to 8 pick one too."),
+                    Btn::Width => Node::new(button_node(*btn), Role::Button, format!("Size {}", self.style.width as i32), on_screen(*r))
+                        .help("Moves to the next size. The scroll wheel changes it too."),
+                    Btn::Undo => Node::new(button_node(*btn), Role::Button, name, on_screen(*r)).keys(key).enabled(self.doc.can_undo() || self.editing.is_some()),
+                    Btn::Redo => Node::new(button_node(*btn), Role::Button, name, on_screen(*r)).keys(key).enabled(self.doc.can_redo()),
+                    _ => Node::new(button_node(*btn), Role::Button, name, on_screen(*r)).keys(key),
+                };
+                nodes.push(node.inside(NODE_TOOLBAR));
+            }
+            if let Some(palette) = self.palette_layout(&tb) {
+                nodes.push(Node::new(NODE_PALETTE, Role::Group, "Colours", on_screen(palette.panel)));
+                for (i, (color, r)) in palette.swatches.iter().enumerate() {
+                    let name = match Rgba::DEFAULT_PALETTE.iter().position(|c| c == color) {
+                        Some(known) => COLOR_NAMES[known].to_string(),
+                        None => color.to_hex(),
+                    };
+                    let node = Node::new(NODE_SWATCH + i as i32, Role::Choice(*color == self.style.color), name, on_screen(*r));
+                    nodes.push(node.inside(NODE_PALETTE).keys((i + 1).to_string()));
+                }
+                nodes.push(Node::new(NODE_FILL, Role::Switch(self.style.fill), "Fill rectangles and ellipses", on_screen(palette.fill)).inside(NODE_PALETTE));
+            }
+        }
+        let does = match (self.mode, self.enter) {
+            (Mode::Text, _) => "copies the text in it",
+            (_, EnterAction::Copy) => "copies it",
+            (_, EnterAction::Save) => "saves it",
+            (_, EnterAction::CopyAndSave) => "copies and saves it",
+        };
+        let help = match (self.sel.is_some(), self.finish_key) {
+            (false, _) => "Drag over a region, or click a window. F takes the whole screen. Esc closes.".to_string(),
+            (true, FinishKey::Enter) => format!("Enter {does}. Esc closes without capturing."),
+            (true, FinishKey::Escape) => format!("Esc {does}. The toolbar's Close button closes without capturing."),
+            (true, FinishKey::Both) => format!("Enter or Esc {does}. The toolbar's Close button closes without capturing."),
+        };
+        let name = if self.mode == Mode::Text { "Prism: copy text from the screen" } else { "Prism capture" };
+        // Its keys work whatever the pointer is over, so the focus isn't on any one button.
+        Tree { name: name.to_string(), help, nodes, keyboard: false, focus: None }
+    }
+
+    /// Tell screen readers what the capture shows now, if any has asked.
+    fn publish_accessible(&self) {
+        if crate::a11y::listening(self.hwnd) {
+            crate::a11y::publish(self.hwnd, self.accessible());
+        }
+    }
+
+    /// A screen reader pressed the node `id`: the same as clicking it.
+    fn accessible_act(&mut self, action: u32, id: i32) {
+        if action == crate::a11y::ACT_SYNC {
+            return self.publish_accessible();
+        }
+        // The Save As dialog has the floor, and the toolbar isn't taking clicks either.
+        if action != crate::a11y::ACT_INVOKE || self.saving_as {
+            return;
+        }
+        // Found in the toolbar as it is now, so a button that has gone since does nothing.
+        let Some(tb) = self.toolbar() else { return };
+        if let Some((btn, _)) = tb.buttons.iter().find(|(btn, _)| button_node(*btn) == id).copied() {
+            let enabled = match btn {
+                Btn::Undo => self.doc.can_undo() || self.editing.is_some(),
+                Btn::Redo => self.doc.can_redo(),
+                _ => true,
+            };
+            if enabled {
+                // May close the overlay: nothing of it is used after this.
+                self.press(btn);
+            }
+            return;
+        }
+        let Some(palette) = self.palette_layout(&tb) else { return };
+        if id == NODE_FILL {
+            self.style.fill = !self.style.fill;
+        } else if let Some((color, _)) = usize::try_from(id - NODE_SWATCH).ok().and_then(|i| palette.swatches.get(i)) {
+            self.set_color(*color);
+            self.palette_open = false;
+        } else {
+            return;
+        }
+        self.refresh();
     }
 
     fn invalidate(&mut self, r: IRect) {
@@ -1007,16 +1188,16 @@ impl Overlay {
             Drag::Draw { steady, .. } => Some(steady.settled()),
             _ => None,
         };
-        if let (Some(settled), Shape::Pen { pts, style }) = (settled, &shape) {
-            if let Some(k) = self.bake(sel, pts, settled, *style) {
-                self.scratch.data.copy_from_slice(&self.baked.image.data);
-                let tail = Shape::Pen { pts: stroke_from(pts, k), style: *style };
-                if let Some(mut c) = Canvas::new(&mut self.scratch.data, w, h, (sel.x, sel.y)) {
-                    c.draw(&tail, &self.text);
-                }
-                self.scratch_live = true;
-                return;
+        if let (Some(settled), Shape::Pen { pts, style }) = (settled, &shape)
+            && let Some(k) = self.bake(sel, pts, settled, *style)
+        {
+            self.scratch.data.copy_from_slice(&self.baked.image.data);
+            let tail = Shape::Pen { pts: stroke_from(pts, k), style: *style };
+            if let Some(mut c) = Canvas::new(&mut self.scratch.data, w, h, (sel.x, sel.y)) {
+                c.draw(&tail, &self.text);
             }
+            self.scratch_live = true;
+            return;
         }
         copy_rect(&self.committed.data, self.committed.w, sel, &mut self.scratch.data, self.scratch.w, 0, 0);
         if let Some(mut c) = Canvas::new(&mut self.scratch.data, w, h, (sel.x, sel.y)) {
@@ -1365,13 +1546,35 @@ impl Overlay {
     fn finish(&mut self, outcome: Outcome) {
         let screen_rect = self.sel.map(|s| s.offset(self.origin.0, self.origin.1));
         let done = Finished { outcome, tool: self.tool, style: self.style, screen_rect };
+        // Everything needed is read out first. Hiding the window and destroying it both call
+        // back into its window procedure, which takes the overlay for itself: nothing of `self`
+        // is touched from here on. The overlay itself is freed only once this call, and every
+        // other one into the procedure, has returned (see `Inside`).
+        let (hwnd, main) = (self.hwnd, self.main);
         // Close first: the work happens after the overlay is gone.
         unsafe {
-            let _ = ShowWindow(self.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
         }
-        self.main.post_boxed(crate::app::WM_OVERLAY_DONE, 0, done);
+        crate::app::overlay_done(main, done);
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Ctrl+Shift+S: choose where to save. The dialog opens from a posted message rather than
+    /// from inside this key press, so nothing of the overlay is in use while it's up.
+    fn ask_save_as(&mut self) {
+        if self.sel.is_none() {
+            self.freeze();
+            self.sel = self.hover_window;
+        }
+        if self.sel.is_some() && !self.saving_as {
+            self.saving_as = true;
+            self.palette_open = false;
+            self.refresh();
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_SAVE_AS, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -1456,13 +1659,13 @@ impl Overlay {
     fn start_text(&mut self, p: Pt) {
         // Clicking an existing text shape edits it.
         let tol = 3.0 * self.scale();
-        if let Some(i) = self.doc.hit(p, tol) {
-            if let Shape::Text { pos, text, style, .. } = &*self.doc.shapes()[i] {
-                self.editing = Some(TextEdit { pos: *pos, text: text.clone(), style: *style, index: Some(i) });
-                self.rebuild(Some(i));
-                self.after_text_change();
-                return;
-            }
+        if let Some(i) = self.doc.hit(p, tol)
+            && let Shape::Text { pos, text, style, .. } = &*self.doc.shapes()[i]
+        {
+            self.editing = Some(TextEdit { pos: *pos, text: text.clone(), style: *style, index: Some(i) });
+            self.rebuild(Some(i));
+            self.after_text_change();
+            return;
         }
         // Place the click at the middle of the first line, which is where people aim.
         let (_, lh) = self.text.measure("", doc::text_px(self.style.width), false);
@@ -1880,13 +2083,7 @@ impl Overlay {
             }
             v if ctrl && v == b'S' as u16 => {
                 if shift {
-                    if self.sel.is_none() {
-                        self.freeze();
-                        self.sel = self.hover_window;
-                    }
-                    if let Some(img) = self.result_image() {
-                        self.finish(Outcome::SaveAs(img));
-                    }
+                    self.ask_save_as();
                 } else {
                     self.act(Btn::Save);
                 }
@@ -1985,10 +2182,10 @@ impl Overlay {
 
     fn cursor(&self) -> PCWSTR {
         let (x, y) = self.mouse;
-        if let Some(tb) = self.toolbar() {
-            if tb.panel.contains(x, y) || self.palette_layout(&tb).is_some_and(|p| p.panel.contains(x, y)) {
-                return IDC_HAND;
-            }
+        if let Some(tb) = self.toolbar()
+            && (tb.panel.contains(x, y) || self.palette_layout(&tb).is_some_and(|p| p.panel.contains(x, y)))
+        {
+            return IDC_HAND;
         }
         match &self.drag {
             Drag::MoveSel { .. } | Drag::MoveShape { .. } => return IDC_SIZEALL,
@@ -2032,6 +2229,54 @@ fn lparam_xy(lp: LPARAM) -> (i32, i32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Dropped as this returns, by whichever way: an overlay whose window went during this call
+    // is freed then, if this is the outermost call.
+    let _inside = Inside::enter();
+    match crate::crash::guard(|| unsafe { handle_message(hwnd, msg, wp, lp) }) {
+        Some(result) => result,
+        None => {
+            // Something in here panicked. Take the overlay off the screen, so the desktop isn't
+            // left covered; the tray app and its shortcuts carry on.
+            unsafe {
+                let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                let _ = DestroyWindow(hwnd);
+            }
+            crate::crash::report("The capture");
+            LRESULT(0)
+        }
+    }
+}
+
+/// The Save As dialog, with the overlay still open behind it. Nothing of the overlay is borrowed
+/// while the dialog is up: it runs its own message loop, which calls back into `wndproc` to
+/// paint and tick, and those calls need the overlay for themselves. Cancelling goes back to the
+/// capture, as it was; choosing a place finishes it.
+unsafe fn save_as(hwnd: HWND) {
+    unsafe {
+        let overlay = || (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Overlay).as_mut();
+        let Some((w, h)) = overlay().and_then(|ov| ov.sel).map(|sel| (sel.w.max(0) as u32, sel.h.max(0) as u32)) else { return };
+        let (dir, name) = crate::app::save_as_suggestion(w, h);
+        let chosen = crate::system::save_dialog(Some(hwnd), &dir, &name);
+        // The overlay may have gone while the dialog was up, if Prism was quit: look again.
+        let Some(ov) = overlay() else { return };
+        ov.saving_as = false;
+        match ov.result_image().zip(chosen) {
+            // The last thing done with the overlay: finishing closes its window.
+            Some((img, path)) => ov.finish(Outcome::SaveTo(img, path)),
+            None => {
+                // Coming back to the front sends this window messages of its own, and they're
+                // handled then and there with the overlay to themselves. So it's let go of
+                // before, and looked up again after: it may even have closed meanwhile.
+                crate::util::force_foreground(hwnd);
+                if let Some(ov) = overlay() {
+                    ov.refresh();
+                }
+            }
+        }
+    }
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Overlay;
         if ptr.is_null() {
@@ -2040,11 +2285,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if msg == WM_NCDESTROY {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             OPEN.with(|o| *o.borrow_mut() = None);
-            drop(Box::from_raw(ptr));
+            crate::a11y::forget(hwnd);
+            // Not freed here: whatever closed the window may still be in the middle of using it.
+            Inside::free_later(ptr);
             return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        if msg == WM_SAVE_AS {
+            save_as(hwnd);
+            return LRESULT(0);
+        }
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_GETOBJECT {
+            // Answered from what was last published, without touching the overlay.
+            return crate::a11y::on_get_object(hwnd, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp));
         }
         let ov = &mut *ptr;
         match msg {
+            crate::a11y::WM_A11Y_ACT => {
+                ov.accessible_act(wp.0 as u32, lp.0 as i32);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 ov.paint();
                 LRESULT(0)
@@ -2170,15 +2429,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// Render the overlay offscreen in a scripted state and return the frame. Used by
-/// `--selftest-render` to check the look without taking over the screen.
-pub fn render_offscreen(script: &str) -> Option<Image> {
-    let vs = capture::virtual_screen();
-    let base = capture::grab(vs, false)?;
+/// An overlay over the picture `base` that no window shows: for pictures of it, and for tests.
+fn offscreen(base: Image, origin: (i32, i32)) -> Option<Overlay> {
     let (w, h) = (base.w, base.h);
     let back = make_back(w as i32, h as i32)?;
-    let origin = (vs.x, vs.y);
-    let mut ov = Overlay {
+    Some(Overlay {
         hwnd: HWND::default(),
         main: SendHwnd(0),
         mode: Mode::Capture,
@@ -2226,7 +2481,18 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
         accent: crate::system::accent(Default::default(), true),
         // Still: the picture is of where everything ends up.
         motion: Motion::new(false),
-    };
+        saving_as: false,
+    })
+}
+
+/// Render the overlay offscreen in a scripted state and return the frame. Used by
+/// `--selftest-render` to check the look without taking over the screen.
+pub fn render_offscreen(script: &str) -> Option<Image> {
+    let vs = capture::virtual_screen();
+    let base = capture::grab(vs, false)?;
+    let (w, h) = (base.w, base.h);
+    let origin = (vs.x, vs.y);
+    let mut ov = offscreen(base, origin)?;
     let (cx, cy) = (w as i32 / 2, h as i32 / 2);
     match script {
         "hover" => ov.update_hover(),
@@ -2417,4 +2683,199 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
         }
     }
     Image::from_bgra(w, h, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::a11y::{ACT_INVOKE, Role, Tree};
+
+    /// An overlay over a blank picture, with nothing on any screen.
+    fn overlay() -> Overlay {
+        let mut ov = offscreen(Image::new(1600, 900), (-200, 50)).expect("an overlay");
+        // As with the scripted pictures: asking for a repaint only draws offscreen.
+        ov.layered = true;
+        ov
+    }
+
+    fn chosen(ov: &mut Overlay) {
+        ov.sel = Some(IRect::new(400, 200, 640, 360));
+    }
+
+    #[test]
+    fn an_overlay_is_freed_only_when_nothing_is_still_inside_it() {
+        let waiting = || GONE.with(|gone| gone.borrow().len());
+        let outer = Inside::enter();
+        let inner = Inside::enter();
+        // Its window goes while two calls are under way, as when a key press finishes a capture:
+        // the key's call, and inside it the one that destroys the window.
+        Inside::free_later(Box::into_raw(Box::new(overlay())));
+        drop(inner);
+        assert_eq!(waiting(), 1, "the outer call may still be using it");
+        drop(outer);
+        assert_eq!((waiting(), CALLS.get()), (0, 0));
+        // One that goes with only its own call under way is freed as that call returns.
+        let only = Inside::enter();
+        Inside::free_later(Box::into_raw(Box::new(overlay())));
+        assert_eq!(waiting(), 1);
+        drop(only);
+        assert_eq!(waiting(), 0);
+    }
+
+    fn node(tree: &Tree, id: i32) -> &crate::a11y::Node {
+        tree.nodes.iter().find(|node| node.id == id).unwrap_or_else(|| panic!("no node {id}"))
+    }
+
+    #[test]
+    fn before_a_region_is_chosen_it_says_how_to_choose_one() {
+        let ov = overlay();
+        let tree = ov.accessible();
+        assert_eq!(tree.name, "Prism capture");
+        assert!(tree.help.starts_with("Drag over a region"), "{}", tree.help);
+        assert!(tree.nodes.is_empty(), "there's no toolbar until there's a region");
+    }
+
+    #[test]
+    fn a_chosen_region_reads_out_its_size_and_every_button() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        let tree = ov.accessible();
+        let region = node(&tree, NODE_REGION);
+        assert_eq!(region.name, "Region, 640 by 360 pixels");
+        // Where it is on the screen, not in the overlay.
+        assert_eq!((region.rect.x, region.rect.y), (400 - 200, 200 + 50));
+
+        let toolbar = ov.toolbar().expect("a toolbar");
+        let mut ids = std::collections::HashSet::new();
+        for part in &tree.nodes {
+            assert!(ids.insert(part.id), "two nodes share the id {}", part.id);
+            assert!(!part.name.trim().is_empty(), "node {} has no name", part.id);
+        }
+        for (btn, _) in &toolbar.buttons {
+            let said = node(&tree, button_node(*btn));
+            assert_eq!(said.parent, Some(NODE_TOOLBAR), "{}", said.name);
+            match btn {
+                Btn::Tool(tool) => assert_eq!(said.role, Role::Choice(*tool == Tool::Select), "{}", said.name),
+                _ => assert_eq!(said.role, Role::Button, "{}", said.name),
+            }
+        }
+        // Nothing has been drawn, so there's nothing to take back.
+        assert!(!node(&tree, button_node(Btn::Undo)).enabled);
+        assert!(!node(&tree, button_node(Btn::Redo)).enabled);
+        assert!(node(&tree, button_node(Btn::Copy)).enabled);
+        assert!(tree.help.contains("copies it"), "{}", tree.help);
+    }
+
+    #[test]
+    fn what_finishing_does_is_said_as_it_is_set() {
+        use prism_core::settings::{EnterAction, FinishKey};
+        let mut ov = overlay();
+        chosen(&mut ov);
+        ov.enter = EnterAction::Save;
+        ov.finish_key = FinishKey::Escape;
+        let help = ov.accessible().help;
+        assert!(help.starts_with("Esc saves it."), "{help}");
+        assert!(help.contains("Close button closes without capturing"), "{help}");
+        ov.mode = Mode::Text;
+        ov.finish_key = FinishKey::Enter;
+        let tree = ov.accessible();
+        assert_eq!(tree.name, "Prism: copy text from the screen");
+        assert!(tree.help.starts_with("Enter copies the text in it."), "{}", tree.help);
+    }
+
+    #[test]
+    fn pressing_a_tool_picks_it() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Tool(Tool::Arrow)));
+        assert_eq!(ov.tool, Tool::Arrow);
+        let tree = ov.accessible();
+        assert_eq!(node(&tree, button_node(Btn::Tool(Tool::Arrow))).role, Role::Choice(true));
+        assert_eq!(node(&tree, button_node(Btn::Tool(Tool::Select))).role, Role::Choice(false));
+    }
+
+    #[test]
+    fn the_colours_open_read_out_and_choose() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        assert!(ov.accessible().nodes.iter().all(|part| part.id != NODE_PALETTE));
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Color));
+        assert!(ov.palette_open);
+        let tree = ov.accessible();
+        assert_eq!(node(&tree, NODE_PALETTE).name, "Colours");
+        let swatches: Vec<_> = tree.nodes.iter().filter(|part| part.id >= NODE_SWATCH).collect();
+        assert_eq!(swatches.len(), ov.palette.len());
+        assert_eq!(swatches.iter().filter(|part| part.role == Role::Choice(true)).count(), 1, "one colour is the one in use");
+        for (i, swatch) in swatches.iter().enumerate() {
+            assert_eq!(swatch.keys, (i + 1).to_string());
+            assert_eq!(swatch.parent, Some(NODE_PALETTE));
+        }
+
+        // The switch under them.
+        assert_eq!(node(&tree, NODE_FILL).role, Role::Switch(false));
+        ov.accessible_act(ACT_INVOKE, NODE_FILL);
+        assert!(ov.style.fill);
+        assert_eq!(node(&ov.accessible(), NODE_FILL).role, Role::Switch(true));
+
+        // Choosing a colour takes it and puts the colours away.
+        let other = ov.palette.iter().position(|color| *color != ov.style.color).expect("another colour");
+        let wanted = ov.palette[other];
+        ov.accessible_act(ACT_INVOKE, NODE_SWATCH + other as i32);
+        assert!(ov.style.color == wanted);
+        assert!(!ov.palette_open);
+    }
+
+    #[test]
+    fn undo_and_redo_say_when_they_can_be_used_and_do_nothing_when_they_cannot() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        // Pressed while there's nothing to undo: nothing happens.
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Undo));
+        assert!(ov.doc.is_empty());
+
+        let style = Style { color: Rgba::RED, width: 4.0, fill: false };
+        ov.commit_shape(Shape::Line { a: Pt::new(450.0, 250.0), b: Pt::new(600.0, 300.0), style });
+        let tree = ov.accessible();
+        assert!(node(&tree, button_node(Btn::Undo)).enabled);
+        assert!(!node(&tree, button_node(Btn::Redo)).enabled);
+
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Undo));
+        assert!(ov.doc.is_empty());
+        let tree = ov.accessible();
+        assert!(!node(&tree, button_node(Btn::Undo)).enabled);
+        assert!(node(&tree, button_node(Btn::Redo)).enabled);
+
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Redo));
+        assert!(!ov.doc.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_pressed_while_save_as_is_open_or_for_a_button_that_is_not_there() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        ov.saving_as = true;
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Tool(Tool::Arrow)));
+        assert_eq!(ov.tool, Tool::Select);
+        ov.saving_as = false;
+        // The colours are shut, so there's no swatch to press.
+        let before = ov.style.color;
+        ov.accessible_act(ACT_INVOKE, NODE_SWATCH + 2);
+        assert!(ov.style.color == before);
+        ov.accessible_act(ACT_INVOKE, 9999);
+        // With no region there's no toolbar either.
+        ov.sel = None;
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Tool(Tool::Arrow)));
+        assert_eq!(ov.tool, Tool::Select);
+    }
+
+    #[test]
+    fn the_size_button_says_the_size_and_moves_to_the_next() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        let was = ov.style.width;
+        assert_eq!(node(&ov.accessible(), button_node(Btn::Width)).name, format!("Size {}", was as i32));
+        ov.accessible_act(ACT_INVOKE, button_node(Btn::Width));
+        assert!(ov.style.width != was);
+        assert_eq!(node(&ov.accessible(), button_node(Btn::Width)).name, format!("Size {}", ov.style.width as i32));
+    }
 }

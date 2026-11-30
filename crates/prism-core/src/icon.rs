@@ -45,13 +45,13 @@ pub fn render_dragged(size: u32, dragged: f32) -> Pixmap {
         pm.fill_path(&p, &paint(fade(inset, inset + side, top, bottom)), FillRule::Winding, to_px, None);
     }
     // A faint edge all round, and a brighter one that fades out by half way down.
-    if !small {
-        if let Some(p) = rounded_rect(inset + 2.0, inset + 2.0, side - 4.0, side - 4.0, radius - 2.0) {
-            let hairline = Stroke { width: 4.0, ..Stroke::default() };
-            pm.stroke_path(&p, &paint(Shader::SolidColor(white(0.07))), &hairline, to_px, None);
-            let lit = fade(inset + 2.0, inset + 2.0 + (side - 4.0) / 2.0, white(0.16), white(0.0));
-            pm.stroke_path(&p, &paint(lit), &hairline, to_px, None);
-        }
+    if !small
+        && let Some(p) = rounded_rect(inset + 2.0, inset + 2.0, side - 4.0, side - 4.0, radius - 2.0)
+    {
+        let hairline = Stroke { width: 4.0, ..Stroke::default() };
+        pm.stroke_path(&p, &paint(Shader::SolidColor(white(0.07))), &hairline, to_px, None);
+        let lit = fade(inset + 2.0, inset + 2.0 + (side - 4.0) / 2.0, white(0.16), white(0.0));
+        pm.stroke_path(&p, &paint(lit), &hairline, to_px, None);
     }
 
     // The mark, scaled about the middle of the square.

@@ -56,13 +56,16 @@ pub fn sanitize_file_name(name: &str) -> String {
     if trimmed.is_empty() { "Screenshot".to_string() } else { trimmed.to_string() }
 }
 
-/// The first of `name.ext`, `name (2).ext`, `name (3).ext`… for which `exists` is false.
-pub fn unique_name(name: &str, ext: &str, exists: impl Fn(&str) -> bool) -> String {
-    let first = format!("{name}.{ext}");
-    if !exists(&first) {
-        return first;
-    }
-    (2..10_000).map(|n| format!("{name} ({n}).{ext}")).find(|c| !exists(c)).unwrap_or(first)
+/// How many names [`candidates`] offers before giving up.
+pub const MAX_CANDIDATES: usize = 9_999;
+
+/// The names a new file may take, in the order to try them: `name.ext`, `name (2).ext`,
+/// `name (3).ext`… The host claims the first one it can create, so two captures finishing at
+/// once never get the same name. The list ends, so a folder where every name is taken is
+/// reported instead of an existing file being written over.
+pub fn candidates(name: &str, ext: &str) -> impl Iterator<Item = String> {
+    let (name, ext) = (name.to_string(), ext.to_string());
+    (1..=MAX_CANDIDATES).map(move |n| if n == 1 { format!("{name}.{ext}") } else { format!("{name} ({n}).{ext}") })
 }
 
 #[cfg(test)]
@@ -90,9 +93,13 @@ mod tests {
     }
 
     #[test]
-    fn unique_suffix() {
+    fn candidates_count_up_and_end() {
         let taken = ["a.png", "a (2).png"];
-        assert_eq!(unique_name("a", "png", |n| taken.contains(&n)), "a (3).png");
-        assert_eq!(unique_name("b", "png", |n| taken.contains(&n)), "b.png");
+        assert_eq!(candidates("a", "png").find(|n| !taken.contains(&n.as_str())).as_deref(), Some("a (3).png"));
+        assert_eq!(candidates("b", "png").next().as_deref(), Some("b.png"));
+        // Every name taken: nothing is offered, rather than a name that's in use.
+        assert_eq!(candidates("a", "png").count(), MAX_CANDIDATES);
+        assert_eq!(candidates("a", "png").last().as_deref(), Some("a (9999).png"));
+        assert_eq!(candidates("a", "png").find(|_| false), None);
     }
 }

@@ -12,7 +12,7 @@
 //!
 //! Nothing animates, and no timer runs, unless something on screen is moving.
 
-use crate::app::{self, Applied};
+use crate::app::{self, Applied, Saved};
 use crate::hotkey::{self, Held};
 use crate::text::{GdiText, ui_face};
 use crate::ui::{self, Btn, IconExtra};
@@ -22,9 +22,10 @@ use prism_core::icon::{render_dragged, rounded_rect};
 use prism_core::render::{blend_mask, paint_color};
 use prism_core::settings::{EnterAction, FinishKey, Hotkeys, Loaded, PopupPosition, QuickFinish, Settings, Smoothing, ToolbarPlace};
 use prism_core::{IRect, Rgba, naming};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, PixmapMut, PixmapPaint, Stroke, Transform};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -105,6 +106,7 @@ const TOOL_LISTENING: &str = "Press a letter for this tool. Esc cancels and Back
 const SNIPPING_ON: &str = "These capture a region with Prism instead of opening Snipping Tool.";
 const SNIPPING_OFF: &str = "Snipping Tool has these. Turn this on and they capture a region with Prism instead.";
 const SNIPPING_FAILED: &str = "Couldn't take Win+Shift+S from Snipping Tool, so only Print Screen opens Prism. Try turning this off and on again.";
+const SNIPPING_NOT_NOTED: &str = "Windows' own shortcut settings were left alone: Prism couldn't save a note of how they were set, to put them back later. Once its settings file can be written, turn this off and on again.";
 const SNIPPING_WAITING: &str = "These capture a region with Prism. Over apps running as administrator, Win+Shift+S opens Snipping Tool until you sign out and back in once.";
 const SEARCH_ON: &str = "Windows turns Win+S off along with Win+Shift+S, so Prism opens Search for it.";
 const SEARCH_OFF: &str = "Win+S does nothing. Search still opens from the taskbar, or with Win+Q.";
@@ -718,6 +720,8 @@ struct State {
     /// Read from the registry once, as it isn't part of the settings file.
     autostart: bool,
     snipping_failed: bool,
+    /// The keys weren't taken because the note of how Windows had them couldn't be saved.
+    snipping_unnoted: bool,
     scene: Scene,
     scene_stale: bool,
     anims: Anims,
@@ -783,9 +787,47 @@ thread_local! {
     static CURRENT_WELCOME: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
-fn state(hwnd: HWND) -> Option<&'static mut State> {
-    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
-    unsafe { pointer.as_mut() }
+/// A window's state, as the window holds it. Windows calls the window procedure again while it's
+/// already in the middle of a message: when a handler destroys the window, moves the focus,
+/// opens a menu or a folder dialog. So the state is shared and counted, and borrowed one user at
+/// a time. Whoever is working on it keeps it alive even if the window goes meanwhile, and a call
+/// that arrives while it's in use is turned away (see [`with_state`]) instead of being handed a
+/// second `&mut` to the same thing.
+type Shared = Rc<RefCell<State>>;
+
+/// The state of the window `hwnd`, if it has one, held for as long as the caller keeps it.
+fn shared(hwnd: HWND) -> Option<Shared> {
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<State>;
+    if raw.is_null() {
+        return None;
+    }
+    // The pointer is the window's own count, made by `Rc::into_raw` in `build` and given up in
+    // WM_DESTROY, which clears it first. Both happen on this thread, so it's live here.
+    unsafe {
+        Rc::increment_strong_count(raw);
+        Some(Rc::from_raw(raw))
+    }
+}
+
+/// Run `work` on the window's state. `None` if the window has none, or if it's in use further
+/// up the stack, in which case nothing is done.
+fn with_state<R>(hwnd: HWND, work: impl FnOnce(&mut State) -> R) -> Option<R> {
+    let shared = shared(hwnd)?;
+    let mut state = shared.try_borrow_mut().ok()?;
+    Some(work(&mut state))
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // Closing while listening still gives Prism its shortcuts back.
+        if self.recording.is_some() && !self.preview {
+            app::pause_shortcuts(false);
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.edit_font.0));
+            let _ = DeleteObject(HGDIOBJ(self.edit_brush.0));
+        }
+    }
 }
 
 impl State {
@@ -1093,7 +1135,7 @@ fn general_page(l: &mut Layout) {
     l.section("Appearance");
     let accent = usize::from(s.settings.accent == prism_core::settings::Accent::Violet);
     let accent_desc = |i: usize| if i == 0 { "The colour you chose in Windows, under Personalization.".to_string() } else { format!("{}'s own violet, from its icon.", crate::util::APP_NAME) };
-    l.reserve = (0..2).map(|i| accent_desc(i)).collect();
+    l.reserve = (0..2).map(&accent_desc).collect();
     l.segments("Accent colour", &accent_desc(accent), Ctl::Accent, vec![Seg::Text("Windows"), Seg::Text("Violet")], accent, 72.0);
     l.end_section();
 
@@ -1392,6 +1434,7 @@ fn import_or_undo(s: &mut State) {
         format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
     });
     s.snipping_failed = s.settings.replace_snipping && !applied.snipping_ok;
+    s.snipping_unnoted = s.settings.replace_snipping && applied.snipping_unnoted;
     s.restage();
 }
 
@@ -1402,9 +1445,13 @@ thread_local! {
 
 /// The update has moved on: Settings shows it.
 pub fn refresh() {
-    if let Some(hwnd) = CURRENT.with(|c| c.get()) {
-        if let Some(s) = state(hwnd) {
-            s.restage();
+    if let Some(hwnd) = CURRENT.with(|c| c.get())
+        && with_state(hwnd, |s| s.restage()).is_none()
+    {
+        // Settings is in the middle of something, such as the click that asked for the update.
+        // It hears about it once that's done.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_RESTAGE, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -1415,6 +1462,7 @@ fn snipping_row(l: &mut Layout) {
     let s = l.s;
     let waiting = !s.preview && s.settings.replace_snipping && app::snip_key_waiting();
     let (snip, snip_tone) = match (&s.print_screen_problem, s.snipping_failed, s.settings.replace_snipping) {
+        (_, true, true) if s.snipping_unnoted => (SNIPPING_NOT_NOTED.to_string(), Tone::Warning),
         (Some(problem), _, true) => (problem.clone(), Tone::Warning),
         (_, true, true) => (SNIPPING_FAILED.to_string(), Tone::Warning),
         (_, _, true) if waiting => (SNIPPING_WAITING.to_string(), Tone::Subtle),
@@ -1468,9 +1516,9 @@ const LIVE_DESC: &str = "Videos and animations keep playing, and the screen is c
 
 // --- The welcome ------------------------------------------------------------------------------
 //
-// Orbit's Setup look: a rail on the left with the logo and the steps, one page at a time on the
-// right, and Back and Next at the foot. It's Settings underneath, so its switches, choices and
-// shortcut fields are the same ones, and save the same way.
+// A rail on the left with the logo and the steps, one page at a time on the right, and Back and
+// Next at the foot. It's Settings underneath, so its switches, choices and shortcut fields are
+// the same ones, and save the same way.
 
 /// The welcome's pages, in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1858,6 +1906,9 @@ fn fill_rr(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) 
     }
 }
 
+// A rectangle, its corners, its line and its colour: each is one thing, and reads better
+// spelled out where it's drawn than wrapped up to be passed in.
+#[allow(clippy::too_many_arguments)]
 fn stroke_rr(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgba) {
     if c.a == 0 {
         return;
@@ -1881,13 +1932,18 @@ fn line(pm: &mut PixmapMut, a: (f32, f32), b: (f32, f32), width: f32, c: Rgba) {
     }
 }
 
-fn render(s: &mut State) {
+/// Lays the page out again, if something has changed what's on it.
+fn stage(s: &mut State) {
     if s.scene_stale {
         s.scene = layout(s);
         s.scene_stale = false;
         s.scroll_to = s.scroll_to.clamp(0.0, s.max_scroll());
         s.scroll = s.scroll.clamp(0.0, s.max_scroll());
     }
+}
+
+fn render(s: &mut State) {
+    stage(s);
     let Some(mut canvas) = s.canvas.take() else { return };
     {
         let mut pm = canvas.pixmap();
@@ -1936,15 +1992,14 @@ fn draw(s: &mut State, pm: &mut PixmapMut) {
             }
         }
     }
-    if let Some(focus) = s.focus.filter(|_| s.focus_ring) {
-        if let Some(c) = scene.controls.iter().find(|c| c.ctl == focus) {
-            if visible(c.rect, s) {
-                let r = s.on_screen(c.rect).inflate(s.px(3.0));
-                let radius = control_radius(s, c) + s.px(3.0) as f32;
-                let (x, y, w, h) = rect_f(r);
-                stroke_rr(pm, x, y, w, h, radius, (2.0 * s.scale).round().max(2.0), alpha(p.accent, 0.9));
-            }
-        }
+    if let Some(focus) = s.focus.filter(|_| s.focus_ring)
+        && let Some(c) = scene.controls.iter().find(|c| c.ctl == focus)
+        && visible(c.rect, s)
+    {
+        let r = s.on_screen(c.rect).inflate(s.px(3.0));
+        let radius = control_radius(s, c) + s.px(3.0) as f32;
+        let (x, y, w, h) = rect_f(r);
+        stroke_rr(pm, x, y, w, h, radius, (2.0 * s.scale).round().max(2.0), alpha(p.accent, 0.9));
     }
     s.scene = scene;
 
@@ -2011,6 +2066,19 @@ fn draw_row(s: &mut State, pm: &mut PixmapMut, row: &Row, header: i32, height: i
     }
 }
 
+/// The track of a switch that's off, `lit` as far as the pointer is over its row. A switch has
+/// to be seen to be found: on white, the track is dark enough to stand out both from the page
+/// and from its own white knob, three to one or better. On dark, a quiet track is enough, as
+/// the bright knob shows against it.
+fn switch_off(p: &Palette, lit: f32) -> Rgba {
+    over(p.bg, p.ink(if p.dark { 0.16 } else { 0.44 } + 0.04 * lit))
+}
+
+/// The knob of a switch that's off.
+fn switch_knob_off(p: &Palette) -> Rgba {
+    if p.dark { rgb(0xE4, 0xE4, 0xE8) } else { rgb(0xFF, 0xFF, 0xFF) }
+}
+
 fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
     let p = s.palette;
     let r = s.on_screen(c.rect);
@@ -2022,9 +2090,8 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             let k = s.anims.follow(Key::Slide(c.ctl), if *on { 1.0 } else { 0.0 }, GLIDE).clamp(0.0, 1.0);
             let press = s.anims.follow(Key::Pressed(c.ctl), if pressed { 1.0 } else { 0.0 }, PRESS);
             let row_lit = s.anims.value(Key::Hover(c.ctl));
-            // Off: a quiet track that firms up a little under the pointer. On: the accent.
-            let off = p.ink(if p.dark { 0.16 } else { 0.14 } + 0.04 * row_lit);
-            let track = mix(over(p.bg, off), p.accent, k);
+            // Off: a grey track that firms up a little under the pointer. On: the accent.
+            let track = mix(switch_off(&p, row_lit), p.accent, k);
             fill_rr(pm, x, y, w, h, h / 2.0, track);
             if p.high_contrast {
                 stroke_rr(pm, x, y, w, h, h / 2.0, 1.0, p.text);
@@ -2034,8 +2101,7 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             // Pressing stretches the knob toward where it's going.
             let knob_w = knob_h + 3.0 * s.scale * press;
             let kx = x + inset + k * (w - 2.0 * inset - knob_w);
-            let knob_off = if p.dark { rgb(0xE4, 0xE4, 0xE8) } else { rgb(0xFF, 0xFF, 0xFF) };
-            fill_rr(pm, kx, y + inset, knob_w, knob_h, knob_h / 2.0, mix(knob_off, p.on_accent, k));
+            fill_rr(pm, kx, y + inset, knob_w, knob_h, knob_h / 2.0, mix(switch_knob_off(&p), p.on_accent, k));
         }
         Kind::Segments { segs, selected, seg_w } => {
             let radius = control_radius(s, c);
@@ -2615,10 +2681,10 @@ fn hit(s: &State, x: i32, y: i32) -> Hit {
         }
     }
     let (width, _) = s.size();
-    if x >= width - s.px(14.0) {
-        if let Some((ty, th)) = thumb(s) {
-            return if (ty..ty + th).contains(&y) { Hit::Thumb } else { Hit::Track };
-        }
+    if x >= width - s.px(14.0)
+        && let Some((ty, th)) = thumb(s)
+    {
+        return if (ty..ty + th).contains(&y) { Hit::Thumb } else { Hit::Track };
     }
     for c in s.scene.controls.iter().rev() {
         let r = s.on_screen(c.rect);
@@ -2646,10 +2712,10 @@ fn hit(s: &State, x: i32, y: i32) -> Hit {
         return Hit::Control(c.ctl, part);
     }
     for row in &s.scene.rows {
-        if s.on_screen(row.rect).contains(x, y) {
-            if let Some(ctl) = row.ctl {
-                return Hit::Row(ctl);
-            }
+        if s.on_screen(row.rect).contains(x, y)
+            && let Some(ctl) = row.ctl
+        {
+            return Hit::Row(ctl);
         }
     }
     // The welcome moves by its rail and the strip along its top.
@@ -2666,16 +2732,21 @@ fn commit(s: &mut State, change: impl Fn(&mut Settings)) -> Applied {
     change(&mut s.settings);
     s.restage();
     if s.preview {
-        return Applied { saved: true, hotkey_problems: Vec::new(), snipping_ok: true };
+        return Applied { saved: Saved::Yes, hotkey_problems: Vec::new(), snipping_ok: true, snipping_unnoted: false };
     }
     let applied = app::update_settings(&change);
-    if applied.saved {
-        show_saved(s, "Saved", false);
-    } else {
-        show_saved(s, "Not saved: the settings file has an error", true);
+    // The change is in effect either way. What's said is whether it will still be there next time.
+    match applied.saved {
+        Saved::Yes => show_saved(s, "Saved", false),
+        Saved::FileHasError => show_saved(s, NOT_SAVED_FILE_ERROR, true),
+        Saved::CouldNotWrite => show_saved(s, NOT_SAVED_NO_WRITE, true),
     }
     applied
 }
+
+const NOT_SAVED_FILE_ERROR: &str = "Not saved: the settings file has an error";
+const NOT_SAVED_NO_WRITE: &str = "Not saved: couldn't write the settings file";
+const NOT_CHANGED_AUTOSTART: &str = "Not changed: Windows wouldn't allow it";
 
 fn show_saved(s: &mut State, text: &str, alert: bool) {
     s.saved = Some((text.to_string(), alert));
@@ -2683,6 +2754,10 @@ fn show_saved(s: &mut State, text: &str, alert: bool) {
     if !s.hwnd.is_invalid() {
         unsafe {
             SetTimer(Some(s.hwnd), SAVED_TIMER, if alert { SAVED_MS * 3 } else { SAVED_MS }, None);
+        }
+        if !s.preview {
+            // It shows for a moment in the corner, which a screen reader wouldn't come across.
+            crate::a11y::announce(s.hwnd, text);
         }
     }
     animate(s);
@@ -2763,10 +2838,15 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
             if s.preview {
                 s.autostart = !s.autostart;
             } else {
-                crate::system::set_autostart(!s.autostart);
+                let wanted = !s.autostart;
+                crate::system::set_autostart(wanted);
                 // Shows what really happened, in case the registry said no.
                 s.autostart = crate::system::autostart_enabled();
-                show_saved(s, "Saved", false);
+                if s.autostart == wanted {
+                    show_saved(s, "Saved", false);
+                } else {
+                    show_saved(s, NOT_CHANGED_AUTOSTART, true);
+                }
             }
             s.restage();
         }
@@ -2774,6 +2854,7 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
             let on = !s.settings.replace_snipping;
             let applied = commit(s, |settings| settings.replace_snipping = on);
             s.snipping_failed = on && !applied.snipping_ok;
+            s.snipping_unnoted = on && applied.snipping_unnoted;
             s.print_screen_problem = applied.hotkey_problems.iter().find(|(at, _)| *at == crate::app::PRINT_SCREEN_SLOT).map(|(_, problem)| {
                 format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
             });
@@ -3043,16 +3124,21 @@ fn commit_text(s: &mut State) {
         let _ = KillTimer(Some(s.hwnd), TEXT_TIMER);
     }
     let typed = edit_text(s.edit);
+    set_field(s, field, typed);
+}
+
+/// Saves `text` as a field's setting, if it's a change.
+fn set_field(s: &mut State, field: Field, text: String) {
     match field {
         Field::Folder => {
-            let typed = typed.trim().to_string();
-            if typed != s.settings.save_dir {
-                commit(s, |settings| settings.save_dir = typed.clone());
+            let text = text.trim().to_string();
+            if text != s.settings.save_dir {
+                commit(s, |settings| settings.save_dir = text.clone());
             }
         }
         Field::FileName => {
-            if typed != s.settings.file_name {
-                commit(s, |settings| settings.file_name = typed.clone());
+            if text != s.settings.file_name {
+                commit(s, |settings| settings.file_name = text.clone());
             }
         }
     }
@@ -3252,6 +3338,420 @@ fn tool_key_pressed(s: &mut State, i: usize, vk: u16) {
     }
 }
 
+// --- For screen readers -----------------------------------------------------------------------
+//
+// The window draws its own controls, so it says what they are (see `a11y`). Everything on the
+// page becomes a node with a name, a role and a place on the screen. The nodes that can be
+// acted on remember which control, and which part of it, they stand for, so a screen reader
+// pressing one does exactly what a click there does.
+
+/// The holder of the page tabs.
+const NODE_TABS: i32 = 1;
+/// The capture keys the welcome shows large.
+const NODE_BIG_KEYS: i32 = 2;
+/// Where the welcome is up to.
+const NODE_STEP: i32 = 3;
+const NODE_HEADING: i32 = 100;
+const NODE_NOTE: i32 = 200;
+const NODE_ROW: i32 = 400;
+const NODE_CONTROL: i32 = 1000;
+/// Ids set aside for each control: one for each of its parts, and the last for the group that
+/// holds them.
+const NODE_PARTS: i32 = 32;
+
+/// A number for each control, the same every time, so a control keeps its id however the page
+/// around it changes.
+fn ctl_number(ctl: Ctl) -> i32 {
+    match ctl {
+        Ctl::Tab => 0,
+        Ctl::Minimize => 1,
+        Ctl::Close => 2,
+        Ctl::Back => 3,
+        Ctl::Next => 4,
+        Ctl::Autostart => 5,
+        Ctl::Accent => 6,
+        Ctl::CheckUpdates => 7,
+        Ctl::Update => 8,
+        Ctl::Snipping => 9,
+        Ctl::WinSearch => 10,
+        Ctl::ResetToolKeys => 11,
+        Ctl::LiveCapture => 12,
+        Ctl::Magnifier => 13,
+        Ctl::Cursor => 14,
+        Ctl::QuickFinish => 15,
+        Ctl::AutoTool => 16,
+        Ctl::StartColor => 17,
+        Ctl::StartWidth => 18,
+        Ctl::Smoothing => 19,
+        Ctl::FinishKey => 20,
+        Ctl::EnterAction => 21,
+        Ctl::SaveCopies => 22,
+        Ctl::Notify => 23,
+        Ctl::PopupPosition => 24,
+        Ctl::ToolbarPlace => 25,
+        Ctl::Folder => 26,
+        Ctl::Browse => 27,
+        Ctl::OpenFolder => 28,
+        Ctl::FileName => 29,
+        Ctl::ImportFrom => 30,
+        Ctl::Import => 31,
+        Ctl::Recorder(slot) => 40 + slot.min(9) as i32,
+        Ctl::Chip(i) => 50 + i.min(9) as i32,
+        Ctl::ToolKey(i) => 60 + i.min(39) as i32,
+    }
+}
+
+fn node_id(ctl: Ctl, part: usize) -> i32 {
+    NODE_CONTROL + ctl_number(ctl) * NODE_PARTS + (part as i32).min(NODE_PARTS - 2)
+}
+
+fn group_id(ctl: Ctl) -> i32 {
+    NODE_CONTROL + ctl_number(ctl) * NODE_PARTS + NODE_PARTS - 1
+}
+
+/// What the window is showing, as it's being put together for a screen reader.
+#[derive(Default)]
+struct Spoken {
+    nodes: Vec<crate::a11y::Node>,
+    /// The control, and the part of it, that each node which can be acted on stands for.
+    acts: Vec<(i32, Ctl, usize)>,
+}
+
+impl Spoken {
+    fn say(&mut self, node: crate::a11y::Node) {
+        self.nodes.push(node);
+    }
+
+    fn act(&mut self, node: crate::a11y::Node, ctl: Ctl, part: usize) {
+        self.acts.push((node.id, ctl, part));
+        self.nodes.push(node);
+    }
+
+    fn extend(&mut self, other: Spoken) {
+        self.nodes.extend(other.nodes);
+        self.acts.extend(other.acts);
+    }
+}
+
+/// Where things in the window are on the screen.
+struct Placing<'a> {
+    s: &'a State,
+    /// The window's top left corner, on the screen.
+    origin: (i32, i32),
+}
+
+impl Placing<'_> {
+    /// Something in the window, such as the tabs, which stays put.
+    fn fixed(&self, r: IRect) -> IRect {
+        r.offset(self.origin.0, self.origin.1)
+    }
+
+    /// Something on the page, which scrolls: where it is, and whether it's out of view.
+    fn page(&self, r: IRect) -> (IRect, bool) {
+        let r = self.s.on_screen(r);
+        (self.fixed(r), r.bottom() <= self.s.header_h() || r.y >= self.s.size().1)
+    }
+}
+
+/// A shortcut as it's said, or "off" when there isn't one.
+fn spoken_keys(keys: &str) -> String {
+    if keys.trim().is_empty() { "off".to_string() } else { spoken(keys) }
+}
+
+fn seg_name(seg: &Seg) -> String {
+    match seg {
+        Seg::Text(text) => text.to_string(),
+        Seg::Icon(tool) if *tool == Tool::Select => "None".to_string(),
+        Seg::Icon(tool) => tool.label().to_string(),
+        Seg::Swatch(color) => {
+            let name = color_name(*color);
+            // Names start a sentence here; a colour without one is its code.
+            let mut letters = name.chars();
+            match letters.next() {
+                Some(first) if !name.starts_with('#') => first.to_uppercase().chain(letters).collect(),
+                _ => name,
+            }
+        }
+        Seg::Dot(width) => format!("Size {}", *width as i32),
+    }
+}
+
+/// What choosing part `part` of a set of choices does, where each choice says something of
+/// its own.
+fn choice_help(ctl: Ctl, part: usize) -> String {
+    match ctl {
+        Ctl::QuickFinish => quick_desc(part),
+        Ctl::AutoTool => tool_desc(part),
+        Ctl::FinishKey => finish_desc(part).to_string(),
+        Ctl::EnterAction => enter_desc(part).to_string(),
+        Ctl::Smoothing => smoothing_desc(part).to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The nodes for one control. `row` is the row it sits in, which names it.
+fn control_nodes(s: &State, out: &mut Spoken, c: &Control, row: Option<&Row>, at: &Placing) {
+    use crate::a11y::{Node, Role};
+    let ctl = c.ctl;
+    let label = row.map_or(String::new(), |row| row.label.clone());
+    let mut desc = row.map_or(String::new(), |row| row.desc.join(" "));
+    if let Some(row) = row.filter(|row| !row.caps.is_empty()) {
+        // The keys drawn beside it.
+        desc = format!("{}. {desc}", row.caps.iter().map(|keys| spoken(keys)).collect::<Vec<_>>().join(" or "));
+    }
+    let (rect, off) = at.page(c.rect);
+    let group = |out: &mut Spoken| out.say(Node::new(group_id(ctl), Role::Group, label.clone(), rect).help(desc.clone()).offscreen(off));
+    match &c.kind {
+        Kind::Toggle(on) => {
+            // A click anywhere on its row flips it, so the row is where it is.
+            let (rect, off) = row.filter(|row| row.toggles).map_or((rect, off), |row| at.page(row.rect));
+            out.act(Node::new(node_id(ctl, 0), Role::Switch(*on), label, rect).help(desc).offscreen(off), ctl, 0);
+        }
+        Kind::Segments { segs, selected, seg_w } => {
+            group(out);
+            let inset = s.px(SEG_INSET);
+            for (i, seg) in segs.iter().enumerate() {
+                let (cell, off) = at.page(IRect::new(c.rect.x + inset + i as i32 * seg_w, c.rect.y + inset, *seg_w, c.rect.h - 2 * inset));
+                let node = Node::new(node_id(ctl, i), Role::Choice(i == *selected), seg_name(seg), cell).inside(group_id(ctl)).help(choice_help(ctl, i)).offscreen(off);
+                out.act(node, ctl, i);
+            }
+        }
+        Kind::Picker(spot) => {
+            group(out);
+            for (i, r) in picker_spots(s, s.on_screen(c.rect)).iter().enumerate() {
+                out.act(Node::new(node_id(ctl, i), Role::Choice(i == *spot), POPUP_POSITIONS[i].0, at.fixed(*r)).inside(group_id(ctl)).offscreen(off), ctl, i);
+            }
+        }
+        Kind::BarPicker(spot) => {
+            group(out);
+            for (i, r) in bar_spots(s, s.on_screen(c.rect)).iter().enumerate() {
+                let name = TOOLBAR_PLACES[i].0.trim_end_matches('.');
+                out.act(Node::new(node_id(ctl, i), Role::Choice(i == *spot), name, at.fixed(*r)).inside(group_id(ctl)).offscreen(off), ctl, i);
+            }
+        }
+        Kind::Button { label: on_it, .. } | Kind::Primary { label: on_it } => {
+            let (name, help) = match ctl {
+                Ctl::Chip(i) => (format!("Add the {} to the file name", CHIPS[i.min(CHIPS.len() - 1)].0.to_lowercase()), String::new()),
+                // The row says what the button is about: "Prism 1.2.0. You have the latest version."
+                _ if row.is_some() => (on_it.to_string(), format!("{label}. {desc}")),
+                _ => (on_it.to_string(), String::new()),
+            };
+            out.act(Node::new(node_id(ctl, 0), Role::Button, name, rect).help(help).offscreen(off), ctl, 0);
+        }
+        Kind::Dropdown { label: chosen } => {
+            out.act(Node::new(node_id(ctl, 0), Role::Button, format!("{label}: {chosen}"), rect).help(format!("{desc} Opens a list to choose from.")).offscreen(off), ctl, 0);
+        }
+        Kind::Recorder(slot) => {
+            let listening = s.recording == Some(*slot);
+            let keys = if listening { "listening for keys".to_string() } else { spoken_keys(shortcut(&s.settings.hotkeys, *slot)) };
+            let help = if listening { desc } else { format!("{desc} Press to record new keys.") };
+            out.act(Node::new(node_id(ctl, 0), Role::Button, format!("{label}: {keys}"), rect).help(help).offscreen(off), ctl, 0);
+            if !listening && !is_default(s, *slot) {
+                // The "Reset" at its right end.
+                let zone = s.measure("Reset", SMALL).0 + s.px(24.0);
+                let (reset, off) = at.page(IRect::new(c.rect.right() - zone, c.rect.y, zone, c.rect.h));
+                let name = format!("Reset {label} to {}", spoken_keys(&default_shortcut(*slot)));
+                out.act(Node::new(node_id(ctl, 1), Role::Button, name, reset).offscreen(off), ctl, 1);
+            }
+        }
+        Kind::ToolKey(i) => {
+            let tool = Tool::ALL[(*i).min(Tool::ALL.len() - 1)];
+            let key = if s.tool_listening == Some(*i) { "listening for a letter".to_string() } else { s.settings.tool_keys.key(tool).to_string() };
+            // The whole cell, with the tool's name in it, rather than the small key alone.
+            let (rect, off) = row.map_or((rect, off), |row| at.page(row.rect));
+            out.act(Node::new(node_id(ctl, 0), Role::Button, format!("{}: {key}", tool.label()), rect).help("Press, then type the letter that picks this tool.").offscreen(off), ctl, 0);
+        }
+        Kind::Field(field) => {
+            let mut help = desc;
+            if *field == Field::FileName {
+                help = format!("{help} The next one would be {}.", example_name(s));
+            }
+            out.act(Node::new(node_id(ctl, 0), Role::Edit, label, rect).value(field_value(s, *field)).help(help).offscreen(off), ctl, 0);
+        }
+    }
+}
+
+/// What the window is showing, for a screen reader, and which control and part each node that
+/// can be acted on stands for.
+fn accessible(s: &State) -> (crate::a11y::Tree, Vec<(i32, Ctl, usize)>) {
+    use crate::a11y::{Node, Role, Tree};
+    let mut corner = POINT::default();
+    if !s.hwnd.is_invalid() {
+        unsafe {
+            let _ = ClientToScreen(s.hwnd, &mut corner);
+        }
+    }
+    let at = Placing { s, origin: (corner.x, corner.y) };
+    let scene = &s.scene;
+    let mut all = Spoken::default();
+
+    match &s.welcome {
+        None => {
+            let tabs = nav_rects(s);
+            let column = tabs.first().zip(tabs.last()).map_or(IRect::new(0, 0, 0, 0), |(first, last)| first.union(last));
+            all.say(Node::new(NODE_TABS, Role::Tabs, "Pages", at.fixed(column)));
+            for (i, r) in tabs.iter().enumerate() {
+                all.act(Node::new(node_id(Ctl::Tab, i), Role::Tab(i == s.page), TABS[i], at.fixed(*r)).inside(NODE_TABS).keys("Ctrl+Tab"), Ctl::Tab, i);
+            }
+        }
+        Some(welcome) => {
+            let steps = welcome_steps(s);
+            let step = steps.get(welcome.page).map_or("", |step| step.name());
+            let rail = IRect::new(0, 0, rail_w(s), s.size().1);
+            all.say(Node::new(NODE_STEP, Role::Text, format!("Step {} of {}: {step}", welcome.page + 1, steps.len()), at.fixed(rail)));
+        }
+    }
+
+    // The page, in the order it reads: down, then across.
+    let mut parts: Vec<((i32, i32), Spoken)> = Vec::new();
+    for (i, heading) in scene.headings.iter().enumerate() {
+        let (w, h) = s.measure(heading.text, HEADING);
+        let (rect, off) = at.page(IRect::new(heading.x, heading.y, w, h));
+        let mut one = Spoken::default();
+        one.say(Node::new(NODE_HEADING + i as i32, Role::Heading, heading.text, rect).offscreen(off));
+        // A little early, so a button on the heading's line comes after it.
+        parts.push(((heading.y - s.px(8.0), heading.x), one));
+    }
+    for (i, note) in scene.notes.iter().enumerate() {
+        let text = note.lines.join(" ");
+        if text.trim().is_empty() {
+            continue;
+        }
+        let width = note.lines.iter().map(|line| s.measure(line, note.font).0).max().unwrap_or(0);
+        // A note with no place of its own is centred, as it's drawn.
+        let x = if note.x < 0 { (s.size().0 - width) / 2 } else { note.x };
+        let (rect, off) = at.page(IRect::new(x, note.y, width, s.line_h(note.font) * note.lines.len() as i32));
+        // The page's name, at its top, is its heading.
+        let role = if note.font.px >= TITLE.px { Role::Heading } else { Role::Text };
+        let mut one = Spoken::default();
+        one.say(Node::new(NODE_NOTE + i as i32, role, text, rect).offscreen(off));
+        parts.push(((note.y, note.x), one));
+    }
+    if let Some((keys, others, top)) = &scene.big_caps {
+        let mut said = spoken(keys);
+        for other in others {
+            said.push_str(&format!(", or {}", spoken(other)));
+        }
+        let (rect, off) = at.page(IRect::new(content_x(s), *top, content_w(s), big_caps_h(s, others)));
+        let mut one = Spoken::default();
+        one.say(Node::new(NODE_BIG_KEYS, Role::Text, said, rect).offscreen(off));
+        parts.push(((*top, content_x(s)), one));
+    }
+    for (i, row) in scene.rows.iter().enumerate() {
+        let mut one = Spoken::default();
+        match row.ctl.and_then(|ctl| scene.controls.iter().find(|c| c.ctl == ctl)) {
+            Some(c) => control_nodes(s, &mut one, c, Some(row), &at),
+            None => {
+                // Words alone: said in one go.
+                let (rect, off) = at.page(row.rect);
+                let text = if row.desc.is_empty() { row.label.clone() } else { format!("{}. {}", row.label, row.desc.join(" ")) };
+                one.say(Node::new(NODE_ROW + i as i32, Role::Text, text, rect).offscreen(off));
+            }
+        }
+        parts.push(((row.rect.y, row.rect.x), one));
+    }
+    // Controls that stand by themselves, beside or under a row.
+    for c in &scene.controls {
+        if scene.rows.iter().any(|row| row.ctl == Some(c.ctl)) {
+            continue;
+        }
+        let mut one = Spoken::default();
+        control_nodes(s, &mut one, c, None, &at);
+        parts.push(((c.rect.y, c.rect.x), one));
+    }
+    parts.sort_by_key(|(place, _)| *place);
+    for (_, part) in parts {
+        all.extend(part);
+    }
+
+    for (ctl, r) in caption_rects(s) {
+        let name = if ctl == Ctl::Minimize { "Minimize" } else { "Close" };
+        all.act(Node::new(node_id(ctl, 0), Role::Button, name, at.fixed(r)), ctl, 0);
+    }
+
+    // The focus is on the part chosen, for a set of choices: that's the one the keys act from.
+    // While a text box is open, the box itself has it.
+    let focus = s.focus.filter(|_| s.editing.is_none()).map(|ctl| {
+        let part = match (ctl, s.control(ctl).map(|c| &c.kind)) {
+            (Ctl::Tab, _) => s.page,
+            (_, Some(Kind::Segments { selected, .. })) => *selected,
+            (_, Some(Kind::Picker(spot) | Kind::BarPicker(spot))) => *spot,
+            _ => 0,
+        };
+        node_id(ctl, part)
+    });
+    let name = if s.welcome.is_some() { format!("Welcome to {}", crate::util::APP_NAME) } else { format!("{} Settings", crate::util::APP_NAME) };
+    let focus = focus.filter(|id| all.nodes.iter().any(|node| node.id == *id));
+    (Tree { name, help: String::new(), nodes: all.nodes, keyboard: true, focus }, all.acts)
+}
+
+/// Tell screen readers what the window shows now, if any has asked.
+fn publish_accessible(s: &State) {
+    if !s.hwnd.is_invalid() && crate::a11y::listening(s.hwnd) {
+        crate::a11y::publish(s.hwnd, accessible(s).0);
+    }
+}
+
+/// A screen reader asked for something to be done to the node `id`: the same as doing it by
+/// hand.
+fn accessible_act(s: &mut State, action: u32, id: i32) {
+    use crate::a11y::{ACT_FOCUS, ACT_INVOKE, ACT_SET_VALUE, ACT_SYNC};
+    // The page as it is now, even if it hasn't been drawn since it last changed.
+    stage(s);
+    if action == ACT_SYNC {
+        publish_accessible(s);
+        return;
+    }
+    // Text that was set comes with a ticket in place of the text box's id. It's taken before
+    // anything else can turn the request away, so that it's never left for a later one.
+    let (id, text) = match action {
+        ACT_SET_VALUE => match crate::a11y::take_value(s.hwnd, id) {
+            Some((node, text)) => (node, Some(text)),
+            None => return,
+        },
+        _ => (id, None),
+    };
+    // Looked up in the window as it is now: a control that has gone since isn't acted on.
+    let Some((_, ctl, part)) = accessible(s).1.into_iter().find(|(node, ..)| *node == id) else { return };
+    let look_at = |s: &mut State| {
+        s.focus = Some(ctl);
+        s.focus_ring = true;
+        if let Some(r) = s.control(ctl).map(|c| c.rect) {
+            reveal(s, r);
+        }
+        s.invalidate();
+    };
+    match action {
+        ACT_FOCUS => {
+            end_edit(s, true);
+            look_at(s);
+        }
+        ACT_INVOKE => {
+            // The captions and tabs act without taking the focus, as a click on them does.
+            if !matches!(ctl, Ctl::Minimize | Ctl::Close) {
+                look_at(s);
+            }
+            activate(s, ctl, part);
+        }
+        ACT_SET_VALUE => {
+            let Some(text) = text else { return };
+            let field = match ctl {
+                Ctl::Folder => Field::Folder,
+                Ctl::FileName => Field::FileName,
+                _ => return,
+            };
+            // Whatever was being typed gives way to what was set.
+            end_edit(s, false);
+            look_at(s);
+            set_field(s, field, text);
+        }
+        _ => {}
+    }
+    // Said now rather than at the next paint, which a minimized window never gets.
+    stage(s);
+    publish_accessible(s);
+}
+
 // --- The keyboard -----------------------------------------------------------------------------
 
 /// Everything the keyboard can reach, in order.
@@ -3429,16 +3929,16 @@ fn on_mouse_down(s: &mut State, x: i32, y: i32) {
     let found = hit(s, x, y);
     // A click anywhere else stops listening for keys, and closes the text box.
     let keeps = |ctl: Ctl| matches!(found, Hit::Control(c, _) if c == ctl);
-    if let Some(slot) = s.recording {
-        if !keeps(Ctl::Recorder(slot)) {
-            stop_recording(s);
-        }
+    if let Some(slot) = s.recording
+        && !keeps(Ctl::Recorder(slot))
+    {
+        stop_recording(s);
     }
-    if let Some(i) = s.tool_listening {
-        if !keeps(Ctl::ToolKey(i)) {
-            stop_tool_listening(s);
-            s.tool_note = None;
-        }
+    if let Some(i) = s.tool_listening
+        && !keeps(Ctl::ToolKey(i))
+    {
+        stop_tool_listening(s);
+        s.tool_note = None;
     }
     if let Some(field) = s.editing {
         let chip = matches!(found, Hit::Control(Ctl::Chip(_), _)) && field == Field::FileName;
@@ -3639,6 +4139,7 @@ fn on_paint(s: &mut State) {
         place_edit(s);
     }
     render(s);
+    publish_accessible(s);
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(s.hwnd, &mut ps);
@@ -3665,23 +4166,90 @@ fn on_paint(s: &mut State) {
     }
 }
 
+/// Asks the window to lay its page out again: posted by [`refresh`] when it couldn't do so itself.
+const WM_RESTAGE: u32 = WM_APP + 0x41;
+
 unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe {
-        // The whole window is ours to draw: no frame, but Windows' shadow, corners and snapping.
-        if message == WM_NCCALCSIZE && wparam.0 != 0 {
-            return LRESULT(0);
+    match crate::crash::guard(|| unsafe { handle_message(hwnd, message, wparam, lparam) }) {
+        Some(result) => result,
+        None => {
+            // Something in here panicked. Close this window; the rest of Prism carries on.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            crate::crash::report("Settings");
+            LRESULT(0)
         }
-        let Some(s) = state(hwnd) else {
+    }
+}
+
+unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        // These need nothing from the state, so they're answered even while it's in use.
+        match message {
+            // The whole window is ours to draw: no frame, but Windows' shadow, corners and snapping.
+            WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, message, wparam, LPARAM(-1)),
+            WM_ERASEBKGND => return LRESULT(1),
+            // A screen reader that has asked before is answered from what was last published.
+            WM_GETOBJECT if crate::a11y::listening(hwnd) => {
+                return crate::a11y::on_get_object(hwnd, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, message, wparam, lparam));
+            }
+            WM_DESTROY => {
+                for current in [&CURRENT, &CURRENT_WELCOME] {
+                    current.with(|c| {
+                        if c.get() == Some(hwnd) {
+                            c.set(None);
+                        }
+                    });
+                }
+                crate::a11y::forget(hwnd);
+                let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const RefCell<State>;
+                if !raw.is_null() {
+                    // The window lets go of its state, which cleans up after itself (see `Drop`)
+                    // once whoever destroyed the window from inside a handler has finished too.
+                    drop(Rc::from_raw(raw));
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        let Some(shared) = shared(hwnd) else {
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
+        // In use: this message came from Windows while a handler further up the stack was still
+        // at work. That handler carries on with what it was doing, so this one stands aside.
+        // While the folder picker is open, that goes for what a screen reader asks to be done
+        // here too, just as a click on this window does nothing until the picker has closed.
+        let Ok(mut state) = shared.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        let s = &mut *state;
         match message {
-            WM_NCACTIVATE => return DefWindowProcW(hwnd, message, wparam, LPARAM(-1)),
+            WM_GETOBJECT => {
+                // The first time one asks: say what's here before answering, so it has
+                // something to read straight away.
+                if lparam.0 as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId {
+                    stage(s);
+                    crate::a11y::publish(hwnd, accessible(s).0);
+                }
+                if let Some(result) = crate::a11y::on_get_object(hwnd, wparam, lparam) {
+                    return result;
+                }
+            }
+            crate::a11y::WM_A11Y_ACT => {
+                accessible_act(s, wparam.0 as u32, lparam.0 as i32);
+                return LRESULT(0);
+            }
+            WM_RESTAGE => {
+                s.restage();
+                return LRESULT(0);
+            }
             WM_NCHITTEST => {
                 let mut point = POINT { x: xy(lparam).0, y: xy(lparam).1 };
                 let _ = ScreenToClient(hwnd, &mut point);
                 return LRESULT(if hit(s, point.x, point.y) == Hit::Caption { HTCAPTION as isize } else { HTCLIENT as isize });
             }
-            WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 on_paint(s);
                 return LRESULT(0);
@@ -3841,26 +4409,6 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
-            WM_DESTROY => {
-                for current in [&CURRENT, &CURRENT_WELCOME] {
-                    current.with(|c| {
-                        if c.get() == Some(hwnd) {
-                            c.set(None);
-                        }
-                    });
-                }
-                let pointer = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
-                if !pointer.is_null() {
-                    let owned = Box::from_raw(pointer);
-                    // Closing while listening still gives Prism its shortcuts back.
-                    if owned.recording.is_some() && !owned.preview {
-                        app::pause_shortcuts(false);
-                    }
-                    let _ = DeleteObject(HGDIOBJ(owned.edit_font.0));
-                    let _ = DeleteObject(HGDIOBJ(owned.edit_brush.0));
-                }
-                return LRESULT(0);
-            }
             _ => {}
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
@@ -3936,13 +4484,13 @@ pub fn open_welcome() {
     let Some(settings) = app::settings_snapshot() else { return };
     if let Some(hwnd) = build(settings, false, true) {
         CURRENT_WELCOME.with(|c| c.set(Some(hwnd)));
-        if let Some(s) = state(hwnd) {
+        with_state(hwnd, |s| {
             // The logo turns from when it's on screen.
             if let Some(w) = &mut s.welcome {
                 w.opened = Instant::now();
             }
             animate(s);
-        }
+        });
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             crate::util::force_foreground(hwnd);
@@ -3962,7 +4510,10 @@ pub fn close() {
 /// For the message loop: keys for the text box that mean leaving it, which it would only beep at.
 pub fn eats_key(message: &MSG) -> bool {
     let Some(hwnd) = CURRENT.with(|c| c.get()) else { return false };
-    let Some(s) = state(hwnd) else { return false };
+    with_state(hwnd, |s| edit_key(s, hwnd, message)).unwrap_or(false)
+}
+
+fn edit_key(s: &mut State, hwnd: HWND, message: &MSG) -> bool {
     if message.hwnd != s.edit || s.edit.is_invalid() {
         return false;
     }
@@ -4041,7 +4592,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
         // Opens and closes at once, without Windows' zoom and fade, which take a fifth of a second.
         let instant = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &instant as *const _ as *const _, std::mem::size_of::<BOOL>() as u32);
-        let owned = Box::new(State {
+        let shared: Shared = Rc::new(RefCell::new(State {
             hwnd,
             scale: GetDpiForWindow(hwnd).max(96) as f32 / 96.0,
             palette: Palette::current(),
@@ -4050,6 +4601,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
             settings,
             autostart: if preview { false } else { crate::system::autostart_enabled() },
             snipping_failed: false,
+            snipping_unnoted: false,
             scene: Scene::default(),
             scene_stale: true,
             anims: Anims::default(),
@@ -4085,10 +4637,11 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
             import_pick: 0,
             import_undo: None,
             canvas_size: (width, height),
-        });
-        let pointer = Box::into_raw(owned);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
-        let s = &mut *pointer;
+        }));
+        // The window's own count of its state: see `shared`.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(shared.clone()) as isize);
+        let mut state = shared.borrow_mut();
+        let s = &mut *state;
         if preview {
             s.scale = scale;
         }
@@ -4127,7 +4680,9 @@ pub fn preview(what: &str, out: &Path) -> i32 {
         Loaded::Ok(settings) | Loaded::Missing(settings) | Loaded::Invalid(settings, _) => settings,
     };
     let Some(hwnd) = build(settings, true, welcome_page.is_some()) else { return 3 };
-    let Some(s) = state(hwnd) else { return 3 };
+    let Some(shared) = shared(hwnd) else { return 3 };
+    let mut state = shared.borrow_mut();
+    let s = &mut *state;
     if extras.contains(&"light") {
         s.palette = LIGHT.with_accent(s.settings.accent);
     }
@@ -4344,5 +4899,430 @@ mod tests {
             assert!(at <= 1.0 + 1e-4, "went past to {at}");
         }
         assert_eq!(anims.value(Key::Slide(Ctl::Tab)), 1.0);
+    }
+
+    /// How far apart two colours are, as the accessibility guidelines measure it: 1 for the
+    /// same colour, 21 for black on white.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let light = |c: Rgba| {
+            let part = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn a_switch_that_is_off_can_still_be_seen() {
+        // Light: the track against the page, and the knob against the track.
+        let track = switch_off(&LIGHT, 0.0);
+        assert!(contrast(track, LIGHT.bg) >= 3.0, "the track on the page: {}", contrast(track, LIGHT.bg));
+        assert!(contrast(switch_knob_off(&LIGHT), track) >= 3.0, "the knob on the track: {}", contrast(switch_knob_off(&LIGHT), track));
+        // Under the pointer the row behind it darkens a little, and the track with it.
+        let lit_row = over(LIGHT.bg, LIGHT.ink(0.05));
+        assert!(contrast(switch_off(&LIGHT, 1.0), lit_row) >= 3.0);
+        // Dark: the knob is what shows.
+        assert!(contrast(switch_knob_off(&DARK), switch_off(&DARK, 0.0)) >= 3.0);
+        // And a switch that's on, in both.
+        for p in [LIGHT, DARK] {
+            assert!(contrast(p.accent, p.bg) >= 3.0);
+            assert!(contrast(p.on_accent, p.accent) >= 3.0);
+        }
+    }
+
+    /// A Settings window nobody sees, as the developer preview makes one: nothing it does is
+    /// saved or touches Windows.
+    struct Hidden {
+        hwnd: HWND,
+        state: Shared,
+    }
+
+    impl Hidden {
+        fn new(welcome: bool) -> Hidden {
+            let hwnd = build(Settings::default(), true, welcome).expect("a window");
+            let state = shared(hwnd).expect("its state");
+            state.borrow_mut().anims.still = true;
+            Hidden { hwnd, state }
+        }
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    /// What a screen reader is told must hold together: one id each, parents that are there,
+    /// a name for everything, and something to do behind everything that says it can be done.
+    fn check_tree(s: &State, what: &str) -> crate::a11y::Tree {
+        use crate::a11y::Role;
+        let (tree, acts) = accessible(s);
+        let mut ids = std::collections::HashSet::new();
+        for node in &tree.nodes {
+            assert!(ids.insert(node.id), "{what}: two nodes share the id {} ({})", node.id, node.name);
+            assert!(!node.name.trim().is_empty(), "{what}: node {} has no name", node.id);
+            let does = !matches!(node.role, Role::Text | Role::Heading | Role::Group | Role::Tabs);
+            assert_eq!(does, acts.iter().any(|(id, ..)| *id == node.id), "{what}: \"{}\" and what it does don't match", node.name);
+        }
+        for node in &tree.nodes {
+            if let Some(parent) = node.parent {
+                assert!(ids.contains(&parent), "{what}: \"{}\" sits in something that isn't there", node.name);
+            }
+        }
+        for control in &s.scene.controls {
+            assert!(acts.iter().any(|(_, ctl, _)| *ctl == control.ctl), "{what}: {:?} can't be reached", control.ctl);
+        }
+        if let Some(focus) = tree.focus {
+            assert!(ids.contains(&focus), "{what}: the focus is on something that isn't there");
+        }
+        tree
+    }
+
+    #[test]
+    fn every_page_is_read_out_in_full() {
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        for (page, name) in TABS.iter().enumerate() {
+            go_page(s, page);
+            let tree = check_tree(s, name);
+            assert_eq!(tree.name, "Prism Settings");
+            let tabs: Vec<_> = tree.nodes.iter().filter(|node| matches!(node.role, crate::a11y::Role::Tab(_))).collect();
+            assert_eq!(tabs.iter().map(|tab| tab.name.as_str()).collect::<Vec<_>>(), TABS);
+            assert_eq!(tabs.iter().position(|tab| tab.role == crate::a11y::Role::Tab(true)), Some(page), "{name}");
+            // Every row on the page is said, whether or not it holds a control. A button says
+            // what it does, and what it's about after that.
+            for row in &s.scene.rows {
+                assert!(tree.nodes.iter().any(|node| node.name.contains(&row.label) || node.help.contains(&row.label)), "{name}: nothing says \"{}\"", row.label);
+            }
+            for close in ["Minimize", "Close"] {
+                assert!(tree.nodes.iter().any(|node| node.name == close && node.role == crate::a11y::Role::Button), "{name}: no {close}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_step_of_the_welcome_is_read_out() {
+        let window = Hidden::new(true);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        let steps = welcome_steps(s).len();
+        assert!(steps >= 3);
+        for step in 0..steps {
+            welcome_go(s, step);
+            stage(s);
+            let tree = check_tree(s, &format!("step {step}"));
+            assert_eq!(tree.name, "Welcome to Prism");
+            assert!(tree.nodes.iter().any(|node| node.name.starts_with(&format!("Step {} of {steps}", step + 1))), "step {step} doesn't say where it is");
+            assert!(tree.nodes.iter().any(|node| node.id == node_id(Ctl::Next, 0)), "step {step} has no way on");
+            assert_eq!(tree.nodes.iter().any(|node| node.id == node_id(Ctl::Back, 0)), step > 0, "step {step}");
+        }
+        // The button that moves on does so when a screen reader presses it.
+        welcome_go(s, 0);
+        stage(s);
+        accessible_act(s, crate::a11y::ACT_INVOKE, node_id(Ctl::Next, 0));
+        assert_eq!(s.welcome.as_ref().map(|w| w.page), Some(1));
+        accessible_act(s, crate::a11y::ACT_INVOKE, node_id(Ctl::Back, 0));
+        assert_eq!(s.welcome.as_ref().map(|w| w.page), Some(0));
+    }
+
+    #[test]
+    fn what_a_screen_reader_does_is_what_a_click_does() {
+        use crate::a11y::{ACT_FOCUS, ACT_INVOKE, Role};
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        let role_of = |s: &State, id: i32| accessible(s).0.nodes.into_iter().find(|node| node.id == id).map(|node| node.role);
+
+        // A tab.
+        accessible_act(s, ACT_INVOKE, node_id(Ctl::Tab, 2));
+        assert_eq!(s.page, 2);
+        assert_eq!(role_of(s, node_id(Ctl::Tab, 2)), Some(Role::Tab(true)));
+
+        // A switch, there and back.
+        let was = s.settings.magnifier;
+        assert_eq!(role_of(s, node_id(Ctl::Magnifier, 0)), Some(Role::Switch(was)));
+        accessible_act(s, ACT_INVOKE, node_id(Ctl::Magnifier, 0));
+        assert_eq!(s.settings.magnifier, !was);
+        assert_eq!(role_of(s, node_id(Ctl::Magnifier, 0)), Some(Role::Switch(!was)));
+        assert_eq!(s.focus, Some(Ctl::Magnifier), "the focus goes where the screen reader acted");
+        accessible_act(s, ACT_INVOKE, node_id(Ctl::Magnifier, 0));
+        assert_eq!(s.settings.magnifier, was);
+
+        // One of a set of choices.
+        let other = FINISH_KEYS.iter().position(|(_, key)| *key != s.settings.finish_key).expect("another key");
+        accessible_act(s, ACT_INVOKE, node_id(Ctl::FinishKey, other));
+        assert_eq!(s.settings.finish_key, FINISH_KEYS[other].1);
+        assert_eq!(role_of(s, node_id(Ctl::FinishKey, other)), Some(Role::Choice(true)));
+        assert_eq!(accessible(s).0.focus, Some(node_id(Ctl::FinishKey, other)), "the chosen one has the focus");
+
+        // Moving the focus alone changes nothing.
+        let before = s.settings.clone();
+        accessible_act(s, ACT_FOCUS, node_id(Ctl::Cursor, 0));
+        assert_eq!(s.focus, Some(Ctl::Cursor));
+        assert!(s.settings == before);
+
+        // Something that has left the page isn't acted on.
+        go_page(s, 0);
+        accessible_act(s, ACT_INVOKE, node_id(Ctl::Magnifier, 0));
+        assert_eq!(s.settings.magnifier, was);
+    }
+
+    /// A UI Automation client on a thread of its own, as a screen reader is in a process of its
+    /// own, reads the window and works it. This goes through Windows, not only the tree above.
+    #[test]
+    fn a_screen_reader_can_read_and_work_the_window() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation8, IUIAutomation5, IUIAutomationElement, IUIAutomationEventHandler, IUIAutomationEventHandler_Impl, IUIAutomationInvokePattern,
+            IUIAutomationNotificationEventHandler, IUIAutomationNotificationEventHandler_Impl, IUIAutomationPropertyChangedEventHandler,
+            IUIAutomationPropertyChangedEventHandler_Impl, IUIAutomationSelectionItemPattern, IUIAutomationSelectionPattern, IUIAutomationTogglePattern,
+            IUIAutomationValuePattern, NotificationKind,
+            NotificationProcessing, ToggleState_On, TreeScope_Descendants, TreeScope_Subtree, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EVENT_ID,
+            UIA_EditControlTypeId, UIA_InvokePatternId, UIA_PROPERTY_ID, UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionItemPatternId,
+            UIA_SelectionPatternId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ToggleToggleStatePropertyId,
+            UIA_TogglePatternId, UIA_ValuePatternId,
+        };
+        use windows::core::{BSTR, Interface, Ref, implement};
+
+        /// What a screen reader is told as things change, passed on in words.
+        #[implement(IUIAutomationPropertyChangedEventHandler, IUIAutomationEventHandler, IUIAutomationNotificationEventHandler)]
+        struct Listener(Mutex<mpsc::Sender<String>>);
+
+        impl Listener_Impl {
+            fn heard(&self, what: String) {
+                if let Ok(tell) = self.0.lock() {
+                    let _ = tell.send(what);
+                }
+            }
+        }
+
+        fn name_of(part: Ref<IUIAutomationElement>) -> String {
+            part.as_ref().and_then(|part| unsafe { part.CurrentName() }.ok()).map(|name| name.to_string()).unwrap_or_default()
+        }
+
+        impl IUIAutomationPropertyChangedEventHandler_Impl for Listener_Impl {
+            fn HandlePropertyChangedEvent(&self, sender: Ref<IUIAutomationElement>, property: UIA_PROPERTY_ID, new: &VARIANT) -> windows::core::Result<()> {
+                if property == UIA_ToggleToggleStatePropertyId {
+                    let on = i32::try_from(new).ok() == Some(ToggleState_On.0);
+                    self.heard(format!("{} is {}", name_of(sender), if on { "on" } else { "off" }));
+                }
+                Ok(())
+            }
+        }
+
+        impl IUIAutomationEventHandler_Impl for Listener_Impl {
+            fn HandleAutomationEvent(&self, sender: Ref<IUIAutomationElement>, event: UIA_EVENT_ID) -> windows::core::Result<()> {
+                if event == UIA_SelectionItem_ElementSelectedEventId {
+                    self.heard(format!("{} is chosen", name_of(sender)));
+                }
+                Ok(())
+            }
+        }
+
+        impl IUIAutomationNotificationEventHandler_Impl for Listener_Impl {
+            fn HandleNotificationEvent(&self, _: Ref<IUIAutomationElement>, _: NotificationKind, _: NotificationProcessing, said: &BSTR, _: &BSTR) -> windows::core::Result<()> {
+                self.heard(format!("says {said}"));
+                Ok(())
+            }
+        }
+
+        let (tell, hear) = mpsc::channel::<isize>();
+        // Set to have the window say something of its own accord.
+        let speak = Arc::new(AtomicBool::new(false));
+        let spoken_for = speak.clone();
+        let window = std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hwnd = build(Settings::default(), true, false).expect("a window");
+            tell.send(hwnd.0 as isize).unwrap();
+            let mut message = MSG::default();
+            while IsWindow(Some(hwnd)).as_bool() {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                if spoken_for.swap(false, Ordering::Relaxed) {
+                    crate::a11y::announce(hwnd, "Saved");
+                }
+                MsgWaitForMultipleObjects(None, false, 20, QS_ALLINPUT);
+            }
+        });
+        let hwnd = HWND(hear.recv().expect("the window") as *mut _);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation5 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).expect("UI Automation");
+            let root = uia.ElementFromHandle(hwnd).expect("the window's element");
+            assert_eq!(root.CurrentName().unwrap().to_string(), "Prism Settings");
+
+            let (tell_events, events) = mpsc::channel::<String>();
+            let on_change: IUIAutomationPropertyChangedEventHandler = Listener(Mutex::new(tell_events)).into();
+            uia.AddPropertyChangedEventHandlerNativeArray(&root, TreeScope_Subtree, None, &on_change, &[UIA_ToggleToggleStatePropertyId]).expect("listening for switches");
+            let on_event: IUIAutomationEventHandler = on_change.cast().unwrap();
+            uia.AddAutomationEventHandler(UIA_SelectionItem_ElementSelectedEventId, &root, TreeScope_Subtree, None, &on_event).expect("listening for choices");
+            let on_said: IUIAutomationNotificationEventHandler = on_change.cast().unwrap();
+            uia.AddNotificationEventHandler(&root, TreeScope_Subtree, None, &on_said).expect("listening for what's said");
+            let hears = |what: &str| {
+                let started = Instant::now();
+                loop {
+                    let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+                    match events.recv_timeout(left) {
+                        Ok(heard) if heard == what => return,
+                        Ok(_) => {}
+                        Err(_) => panic!("was never told \"{what}\""),
+                    }
+                }
+            };
+
+            let everything = uia.CreateTrueCondition().unwrap();
+            let read = || -> Vec<(UIA_CONTROLTYPE_ID, String, IUIAutomationElement)> {
+                let found = root.FindAll(TreeScope_Descendants, &everything).expect("the window's parts");
+                (0..found.Length().unwrap_or(0))
+                    .filter_map(|i| found.GetElement(i).ok())
+                    .map(|part| (part.CurrentControlType().unwrap_or_default(), part.CurrentName().map(|name| name.to_string()).unwrap_or_default(), part))
+                    .collect()
+            };
+            let find = |kind: UIA_CONTROLTYPE_ID, name: &str| read().into_iter().find(|(k, n, _)| *k == kind && n == name).map(|(.., part)| part);
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while !done() {
+                    assert!(started.elapsed() < Duration::from_secs(10), "waited too long for {what}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let chosen = |part: &IUIAutomationElement| {
+                let pattern: IUIAutomationSelectionItemPattern = part.GetCurrentPatternAs(UIA_SelectionItemPatternId).expect("something to choose");
+                pattern.CurrentIsSelected().unwrap().as_bool()
+            };
+
+            // The pages, with the first one chosen.
+            for (i, name) in TABS.iter().enumerate() {
+                let tab = find(UIA_TabItemControlTypeId, name).unwrap_or_else(|| panic!("no {name} tab"));
+                assert_eq!(chosen(&tab), i == 0, "{name}");
+            }
+            // The set of tabs says which page is showing, for a reader that asks it rather than
+            // each tab.
+            let showing = || {
+                let tabs = read().into_iter().find(|(kind, ..)| *kind == UIA_TabControlTypeId).map(|(.., part)| part).expect("the set of tabs");
+                let pattern: IUIAutomationSelectionPattern = tabs.GetCurrentPatternAs(UIA_SelectionPatternId).expect("a set of tabs says which is chosen");
+                assert!(!pattern.CurrentCanSelectMultiple().unwrap().as_bool() && pattern.CurrentIsSelectionRequired().unwrap().as_bool());
+                let chosen = pattern.GetCurrentSelection().expect("the chosen tab");
+                assert_eq!(chosen.Length().unwrap(), 1);
+                chosen.GetElement(0).unwrap().CurrentName().unwrap().to_string()
+            };
+            assert_eq!(showing(), TABS[0]);
+
+            // Choosing another page brings what's on it.
+            let capturing = find(UIA_TabItemControlTypeId, "Capturing").unwrap();
+            capturing.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).unwrap().Select().unwrap();
+            until("the Capturing page", &|| find(UIA_TabItemControlTypeId, "Capturing").is_some_and(|tab| chosen(&tab)));
+            assert!(!chosen(&find(UIA_TabItemControlTypeId, "General").unwrap()));
+            assert!(find(UIA_TextControlTypeId, "Capturing").is_some(), "the page's heading");
+            hears("Capturing is chosen");
+            assert_eq!(showing(), "Capturing");
+            // The keyboard's place among the tabs is the one chosen, and a reader is told so.
+            let takes_focus = |name: &str| find(UIA_TabItemControlTypeId, name).unwrap().CurrentIsKeyboardFocusable().unwrap().as_bool();
+            assert!(takes_focus("Capturing") && !takes_focus("General"));
+
+            // A switch reads its state and flips.
+            let switch = read()
+                .into_iter()
+                .find(|(kind, _, part)| *kind == UIA_ButtonControlTypeId && part.CurrentLocalizedControlType().is_ok_and(|said| said == "toggle switch"))
+                .map(|(_, name, _)| name)
+                .expect("a switch");
+            let state = |name: &str| {
+                let part = find(UIA_ButtonControlTypeId, name).expect("the switch");
+                part.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).expect("a switch flips").CurrentToggleState().unwrap() == ToggleState_On
+            };
+            let was = state(&switch);
+            find(UIA_ButtonControlTypeId, &switch).unwrap().GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).unwrap().Toggle().unwrap();
+            until("the switch to flip", &|| state(&switch) != was);
+            hears(&format!("{switch} is {}", if was { "off" } else { "on" }));
+
+            // A text box reads what's in it and takes something new.
+            find(UIA_TabItemControlTypeId, "Saving").unwrap().GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).unwrap().Select().unwrap();
+            until("the Saving page", &|| find(UIA_EditControlTypeId, "File name").is_some());
+            let value = || {
+                let part = find(UIA_EditControlTypeId, "File name").expect("the box");
+                part.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).expect("a box holds text").CurrentValue().unwrap().to_string()
+            };
+            assert_eq!(value(), Settings::default().file_name);
+            let pattern: IUIAutomationValuePattern = find(UIA_EditControlTypeId, "File name").unwrap().GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
+            pattern.SetValue(&windows::core::BSTR::from("Shot {n}")).unwrap();
+            until("the new file name", &|| value() == "Shot {n}");
+
+            // What the window says of its own accord, such as "Saved", is passed on.
+            speak.store(true, Ordering::Relaxed);
+            hears("says Saved");
+            uia.RemoveAllEventHandlers().unwrap();
+
+            // A reader in a process of its own, which is what real ones are: Windows PowerShell,
+            // with .NET's client. It reads the window's name and its tabs, and chooses one.
+            let script = std::env::temp_dir().join(format!("prism-reader-{}.ps1", std::process::id()));
+            let reads = format!(
+                r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{window})
+$tab = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+$tabs = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tab))
+$general = $tabs | Where-Object {{ $_.Current.Name -eq 'General' }}
+$general.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+Write-Output ($window.Current.Name + '|' + (($tabs | ForEach-Object {{ $_.Current.Name }}) -join '|'))
+"#,
+                window = hwnd.0 as isize
+            );
+            std::fs::write(&script, reads).unwrap();
+            let powershell = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("where Windows is")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+            let mut reader = {
+                use std::os::windows::process::CommandExt;
+                use std::process::{Command, Stdio};
+                const NO_WINDOW: u32 = 0x0800_0000;
+                Command::new(powershell)
+                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(&script)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(NO_WINDOW)
+                    .spawn()
+                    .expect("Windows PowerShell")
+            };
+            let started = Instant::now();
+            while reader.try_wait().unwrap().is_none() {
+                if started.elapsed() > Duration::from_secs(90) {
+                    let _ = reader.kill();
+                    panic!("the other process never finished reading the window");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let read_out = reader.wait_with_output().unwrap();
+            let _ = std::fs::remove_file(&script);
+            let (said, problems) = (String::from_utf8_lossy(&read_out.stdout), String::from_utf8_lossy(&read_out.stderr));
+            assert_eq!(said.trim(), format!("Prism Settings|{}", TABS.join("|")), "{problems}");
+            until("the General page, chosen from the other process", &|| find(UIA_TabItemControlTypeId, "General").is_some_and(|tab| chosen(&tab)));
+
+            // And Close closes it.
+            let kept = find(UIA_TabItemControlTypeId, "General").unwrap();
+            let kept_choice: IUIAutomationSelectionItemPattern = kept.GetCurrentPatternAs(UIA_SelectionItemPatternId).unwrap();
+            let close = find(UIA_ButtonControlTypeId, "Close").expect("a Close button");
+            close.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).unwrap().Invoke().unwrap();
+            until("the window to close", &|| !IsWindow(Some(hwnd)).as_bool());
+
+            // What a reader still holds from the window says that it has gone, and no more.
+            assert!(kept.CurrentName().is_err());
+            assert!(kept_choice.Select().is_err());
+            assert!(kept_choice.CurrentIsSelected().is_err());
+            assert!(root.CurrentName().is_err());
+        }
+        window.join().expect("the window's thread");
     }
 }

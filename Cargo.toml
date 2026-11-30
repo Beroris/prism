@@ -5,7 +5,7 @@ members = ["crates/prism-core", "platforms/windows"]
 [workspace.package]
 version = "1.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]

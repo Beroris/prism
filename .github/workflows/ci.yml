@@ -1,0 +1,132 @@
+name: CI
+
+# Builds, tests and packages Prism on every push to main and every pull request, on a clean
+# Windows machine. Nothing is published from here: a release is still made by hand, from a
+# build that was tried out first (see the README).
+#
+# The installer and exe kept from each run are not signed. A throwaway certificate, made and
+# trusted on the build machine only, checks that signing still works and that Prism tells a
+# signed file from a changed one. See docs/SIGNING.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The Rust the tests and lints run on. A named version, so that a new Rust bringing new lints
+  # can't turn a build red that was green the day before. Raise it by hand now and then.
+  RUST_VERSION: "1.96.0"
+
+jobs:
+  build:
+    name: Test, lint and package
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy --no-self-update
+          rustup default $env:RUST_VERSION
+          rustc --version
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: build-${{ runner.os }}-rust${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-${{ runner.os }}-rust${{ env.RUST_VERSION }}-
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Install Inno Setup
+        run: |
+          # The installer script is written for Inno Setup 6, which GitHub's Windows machines
+          # come with. If one doesn't, it's version 6 that's fetched, by number: the newest
+          # Inno Setup is 7 by now, and installs somewhere else.
+          $found = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe" | Where-Object { Test-Path $_ }
+          if (-not $found) {
+            choco install innosetup --version=6.7.1 --allow-downgrade --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Check signing with a throwaway certificate
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Prism CI Test" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+          # Trusted on this machine only, which is thrown away after the run, so that Windows
+          # accepts what the certificate signs.
+          $file = Join-Path $env:RUNNER_TEMP "prism-ci-test.cer"
+          Export-Certificate -Cert $cert -FilePath $file | Out-Null
+          Import-Certificate -FilePath $file -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+
+          # No timestamp: the check shouldn't depend on somebody else's server being up.
+          pwsh -NoProfile -File scripts/package-windows.ps1 -SignThumbprint $cert.Thumbprint -TimestampUrl none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Prism's own reading of a signature, which its updater goes by: the signed
+          # installer names its signer, a copy with one byte changed doesn't verify, and the
+          # installer passes the whole check an update gets.
+          $env:PRISM_TEST_SIGNED_FILE = (Get-ChildItem dist\*-Setup.exe).FullName
+          $env:PRISM_TEST_SIGNER = "CN=Prism CI Test"
+          cargo test -p prism-windows --locked signature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        run: |
+          pwsh -NoProfile -File scripts/package-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check the packaged exe starts and draws
+        run: |
+          # Draws the Settings window to a picture and exits, with nothing shown or saved.
+          $picture = Join-Path $env:RUNNER_TEMP "settings.png"
+          $run = Start-Process target\package\prism.exe -ArgumentList "--preview-settings", "general", "`"$picture`"" -PassThru
+          $null = $run.Handle
+          if (-not $run.WaitForExit(60000)) { $run.Kill(); throw "prism.exe didn't finish" }
+          if ($run.ExitCode -ne 0) { throw "prism.exe exited with $($run.ExitCode)" }
+          if (-not (Test-Path $picture) -or (Get-Item $picture).Length -lt 10000) { throw "prism.exe drew nothing" }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Prism-unsigned-build
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  minimum-rust:
+    name: Build with the oldest supported Rust
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build with the rust-version in Cargo.toml
+        run: |
+          $oldest = (Select-String -Path Cargo.toml -Pattern '^rust-version = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $oldest --profile minimal --no-self-update
+          cargo "+$oldest" check --workspace --all-targets --locked

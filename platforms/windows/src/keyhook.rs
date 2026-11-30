@@ -77,6 +77,13 @@ pub fn open_windows_search() {
 }
 
 unsafe extern "system" fn proc_(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Windows calls this for every key, and a panic can't cross back into it: Rust would end
+    // Prism on the spot. If one happens it's written down, the key goes on its way, and the
+    // message loop says so once this is over (`crash::report_caught`).
+    crate::crash::guard(|| unsafe { on_key(code, wp, lp) }).unwrap_or_else(|| unsafe { CallNextHookEx(None, code, wp, lp) })
+}
+
+unsafe fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if code != HC_ACTION as i32 {
             return CallNextHookEx(None, code, wp, lp);
@@ -99,7 +106,7 @@ unsafe extern "system" fn proc_(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             SWALLOWING.set(true);
             mask_start_menu();
             if let Some((hwnd, msg)) = TARGET.get() {
-                hwnd.post_boxed(msg, 0, ());
+                hwnd.post(msg);
             }
             return LRESULT(1);
         }
@@ -112,8 +119,7 @@ pub fn enabled() -> bool {
     HOOK.get().is_some()
 }
 
-/// Install or remove the hook. `notify` receives `msg` (with a boxed `()` in lParam) each time
-/// Win+Shift+S is pressed. Must run on the thread with the message loop.
+/// Install or remove the hook. `notify` receives `msg` each time Win+Shift+S is pressed. Must run on the thread with the message loop.
 pub fn set_enabled(on: bool, notify: SendHwnd, msg: u32) -> bool {
     let current = HOOK.get();
     match (on, current) {

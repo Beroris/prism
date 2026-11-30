@@ -5,18 +5,25 @@
 //! One resident tray process. Starting the exe again forwards the command to it (no argument
 //! means a region capture), so other tools — a launcher, a Stream Deck, a shortcut — can trigger
 //! captures without a second process staying around.
+//!
+//! `prism.exe --restore-keys` is for the uninstaller: it closes a running Prism that shares
+//! this copy's settings, gives Print Screen and Win+Shift+S back to Windows as they were before
+//! Prism took them, and exits.
 
 #![windows_subsystem = "windows"]
 
+mod a11y;
 mod app;
 mod capture;
 mod clipboard;
+mod crash;
 mod hotkey;
 mod import;
 mod keyhook;
 mod ocr;
 mod overlay;
 mod settings_win;
+mod signature;
 mod system;
 mod text;
 mod toast;
@@ -38,7 +45,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 fn main() {
+    // First, so that whatever goes wrong from here on is written down.
+    crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--restore-keys") {
+        // For the uninstaller: give Print Screen and Win+Shift+S back to Windows as they were.
+        std::process::exit(restore_keys());
+    }
 
     if let Some(i) = args.iter().position(|a| a == "--selftest-render") {
         let script = args.get(i + 1).cloned().unwrap_or_default();
@@ -106,7 +120,67 @@ fn main() {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            // A problem caught where there was no window to close for it is said here.
+            crash::report_caught();
         }
+    }
+}
+
+/// `--restore-keys`. A running Prism is closed first: it's the one holding the keys, and would
+/// go on thinking it had them. Unless it's some other copy with settings of its own, such as
+/// the installed Prism when this is a portable one: what that copy took and noted is its own
+/// business, and it's left running.
+fn restore_keys() -> i32 {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let mutex_name = wide("Local\\Prism.Instance");
+    let running = || match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(mutex_name.as_ptr())) } {
+        Ok(mutex) => {
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if running() && !running_copy_is_another() {
+        forward(Command::Quit);
+        // It saves its settings on the way out, which have to be on the disk before they're read.
+        for _ in 0..50 {
+            if !running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    app::restore_keys()
+}
+
+/// Whether the Prism that's running is a copy that keeps its settings somewhere other than this
+/// one does. False if there's no telling, and then it's taken for this copy.
+fn running_copy_is_another() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let class = wide(MAIN_CLASS);
+    unsafe {
+        let Ok(window) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else { return false };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let found = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(name.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(process);
+        let Ok(mine) = std::env::current_exe() else { return false };
+        let theirs = std::path::PathBuf::from(String::from_utf16_lossy(&name[..len as usize]));
+        // As Windows itself names them, so that one folder reached two ways (a short name, a
+        // mapped drive) isn't taken for two. Both that way or neither: the two spellings
+        // don't compare.
+        let same = match (std::fs::canonicalize(&theirs), std::fs::canonicalize(&mine)) {
+            (Ok(theirs), Ok(mine)) => util::share_settings(&theirs, &mine),
+            _ => util::share_settings(&theirs, &mine),
+        };
+        found && !same
     }
 }
 

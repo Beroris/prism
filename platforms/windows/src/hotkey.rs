@@ -31,10 +31,10 @@ fn key_code(name: &str) -> Option<u32> {
     if named != 0 {
         return Some(named);
     }
-    if let Some(num) = upper.strip_prefix('F').and_then(|d| d.parse::<u32>().ok()) {
-        if (1..=24).contains(&num) {
-            return Some(0x70 + num - 1);
-        }
+    if let Some(num) = upper.strip_prefix('F').and_then(|d| d.parse::<u32>().ok())
+        && (1..=24).contains(&num)
+    {
+        return Some(0x70 + num - 1);
     }
     let mut chars = upper.chars();
     match (chars.next(), chars.next()) {
@@ -105,7 +105,7 @@ fn stands_alone(key: &str) -> bool {
 /// why they can't be a shortcut.
 pub fn recorded(held: Held, vk: u32) -> Result<String, String> {
     let key = name_from_vk(vk).ok_or("That key can't be a shortcut. Try a letter, a number or Print Screen.")?;
-    if !(held.ctrl || held.alt || held.win) && !stands_alone(&key) {
+    if !(held.ctrl || held.alt || held.win || stands_alone(&key)) {
         return Err("Add Ctrl, Alt or Win, so that typing still works.".to_string());
     }
     let mut parts = Vec::new();

@@ -23,9 +23,24 @@ function Stop-Running {
 
 if ($Uninstall) {
     Stop-Running
-    # Give Print Screen and the Win+S keys (Win+Shift+S among them) back if this app had taken them.
+    # Give Print Screen and the Win+S keys (Win+Shift+S among them) back if this app had taken
+    # them. Prism puts them back as they were before it took them, and says how that went:
+    # 0 they're back (or were never taken), 1 it tried and Windows refused, 2 it can't read its
+    # settings. Builds from before it could all call themselves 0.1.0, and would start up
+    # instead: for those, and when Prism doesn't know, the keys go back to how Windows comes.
+    # Where it tried and was refused, what it managed is left alone rather than written over.
+    $restored = -1
+    if ((Test-Path $exe) -and ((Get-Item $exe).VersionInfo.FileVersion -ne '0.1.0')) {
+        $asked = Start-Process $exe '--restore-keys' -PassThru -WindowStyle Hidden
+        # Held from the start, or the exit code can't be read once it has finished.
+        $null = $asked.Handle
+        if ($asked.WaitForExit(15000)) { $restored = $asked.ExitCode } else { $asked.Kill() }
+    }
     $settings = Join-Path $env:APPDATA "$name\settings.json"
-    if ((Test-Path $settings) -and ((Get-Content $settings -Raw | ConvertFrom-Json).replace_snipping)) {
+    # Read as text rather than as JSON: the settings file may be the thing that's broken, and
+    # even then it shows whether the switch was on.
+    $took = (Test-Path $settings) -and (((Get-Content $settings -Raw) -replace '\s', '') -match '"replace_snipping":true')
+    if ($restored -notin 0, 1 -and $took) {
         Set-ItemProperty 'HKCU:\Control Panel\Keyboard' PrintScreenKeyForSnippingEnabled 1 -Type DWord
         $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
         $letters = (Get-ItemProperty $advanced -Name DisabledHotkeys -ErrorAction SilentlyContinue).DisabledHotkeys

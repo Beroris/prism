@@ -72,10 +72,10 @@ pub fn recognize(img: &Image) -> Result<String, String> {
     let lines = result.Lines().map_err(|e| e.message())?;
     let mut out = Vec::new();
     for i in 0..lines.Size().map_err(|e| e.message())? {
-        if let Ok(line) = lines.GetAt(i) {
-            if let Ok(t) = line.Text() {
-                out.push(t.to_string());
-            }
+        if let Ok(line) = lines.GetAt(i)
+            && let Ok(t) = line.Text()
+        {
+            out.push(t.to_string());
         }
     }
     Ok(out.join("\n"))

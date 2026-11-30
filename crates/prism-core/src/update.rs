@@ -46,15 +46,21 @@ pub struct Release {
     pub download: Option<Download>,
 }
 
+/// A release file this copy can install from. It always comes with the size and SHA-256 GitHub
+/// lists for it: a file listed without either isn't offered, since there would be nothing to
+/// check the download against.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Download {
     pub name: String,
     pub url: String,
-    /// In bytes; 0 when GitHub didn't say.
+    /// In bytes, never 0.
     pub size: u64,
-    /// Lowercase hex, when GitHub lists one.
-    pub sha256: Option<String>,
+    /// 64 lowercase hex digits.
+    pub sha256: String,
 }
+
+/// The most a release file may weigh. Prism's are a few megabytes; anything near this is wrong.
+pub const MAX_DOWNLOAD: u64 = 64 << 20;
 
 #[derive(Deserialize)]
 struct ReleaseJson {
@@ -113,20 +119,19 @@ pub fn parse_release(json: &[u8], kind: Kind, current: &str) -> Result<Option<Re
             .assets
             .into_iter()
             .find(|a| a.name.ends_with(suffix) && is_plain_file_name(&a.name) && a.browser_download_url.starts_with(DOWNLOADS_FROM))
-            .map(|a| Download {
-                sha256: a
-                    .digest
-                    .as_deref()
-                    .and_then(|d| d.strip_prefix("sha256:"))
-                    .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_ascii_lowercase),
-                name: a.name,
-                url: a.browser_download_url,
-                size: a.size,
+            .and_then(|a| {
+                let sha256 = sha256_digest(a.digest.as_deref()?)?;
+                (1..=MAX_DOWNLOAD).contains(&a.size).then_some(Download { sha256, name: a.name, url: a.browser_download_url, size: a.size })
             })
     });
     let page = if release.html_url.starts_with(DOWNLOADS_FROM) { release.html_url } else { RELEASES_PAGE.to_string() };
     Ok(Some(Release { version: format!("{}.{}.{}", version.0, version.1, version.2), page, download }))
+}
+
+/// The hex of a digest written "sha256:…", lowercase. Anything else isn't one to check against.
+fn sha256_digest(digest: &str) -> Option<String> {
+    let hex = digest.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
 }
 
 /// A file name with no folder in it, so it can't be saved anywhere but where it's meant to go.
@@ -142,10 +147,36 @@ mod tests {
         format!(
             r#"{{"tag_name":"{tag}","html_url":"https://github.com/Beroris/prism/releases/tag/{tag}",{extra}"assets":[
                 {{"name":"Prism-1.1.0-Setup.exe","browser_download_url":"https://github.com/Beroris/prism/releases/download/v1.1.0/Prism-1.1.0-Setup.exe","size":900000,"digest":"sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}},
-                {{"name":"Prism-1.1.0-Portable.exe","browser_download_url":"https://github.com/Beroris/prism/releases/download/v1.1.0/Prism-1.1.0-Portable.exe","size":1500000}}
+                {{"name":"Prism-1.1.0-Portable.exe","browser_download_url":"https://github.com/Beroris/prism/releases/download/v1.1.0/Prism-1.1.0-Portable.exe","size":1500000,"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
             ]}}"#
         )
         .into_bytes()
+    }
+
+    /// A release with one Setup file, listed with `size` and `digest` as given.
+    fn listed(size: &str, digest: &str) -> Vec<u8> {
+        format!(
+            r#"{{"tag_name":"v2.0.0","assets":[{{"name":"Prism-2.0.0-Setup.exe","browser_download_url":"https://github.com/Beroris/prism/releases/download/v2.0.0/Prism-2.0.0-Setup.exe"{size}{digest}}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_file_without_a_size_and_sha256_is_not_offered() {
+        const SHA: &str = r#","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef""#;
+        let download = |size: &str, digest: &str| parse_release(&listed(size, digest), Kind::Installed, "1.0.0").unwrap().unwrap().download;
+        assert!(download(r#","size":900000"#, SHA).is_some());
+        // No digest, one that isn't SHA-256, one that's cut short, and one that isn't hex.
+        assert_eq!(download(r#","size":900000"#, ""), None);
+        assert_eq!(download(r#","size":900000"#, r#","digest":"md5:0123456789abcdef0123456789abcdef""#), None);
+        assert_eq!(download(r#","size":900000"#, r#","digest":"sha256:0123""#), None);
+        assert_eq!(download(r#","size":900000"#, &SHA.replace("0123", "wxyz")), None);
+        // No size, none at all, and one too large to be Prism.
+        assert_eq!(download("", SHA), None);
+        assert_eq!(download(r#","size":0"#, SHA), None);
+        assert_eq!(download(&format!(r#","size":{}"#, MAX_DOWNLOAD + 1), SHA), None);
+        // The newer version is still reported, so the release page can be offered.
+        assert_eq!(parse_release(&listed("", ""), Kind::Installed, "1.0.0").unwrap().unwrap().version, "2.0.0");
     }
 
     #[test]
@@ -176,7 +207,7 @@ mod tests {
         let d = setup.download.unwrap();
         assert_eq!(d.name, "Prism-1.1.0-Setup.exe");
         assert_eq!(d.size, 900000);
-        assert_eq!(d.sha256.as_deref(), Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"));
+        assert_eq!(d.sha256, "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
         let portable = parse_release(&answer("v1.1.0", ""), Kind::Portable, "1.0.0").unwrap().unwrap();
         assert_eq!(portable.download.unwrap().name, "Prism-1.1.0-Portable.exe");
         let other = parse_release(&answer("v1.1.0", ""), Kind::Other, "1.0.0").unwrap().unwrap();
