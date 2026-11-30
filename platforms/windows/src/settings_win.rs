@@ -18,7 +18,7 @@ use crate::text::{GdiText, ui_face};
 use crate::ui::{self, Btn, IconExtra};
 use crate::util::wide;
 use prism_core::doc::{Tool, ToolKeys, WIDTHS};
-use prism_core::icon::{render_turned, rounded_rect};
+use prism_core::icon::{render_dragged, rounded_rect};
 use prism_core::render::{blend_mask, paint_color};
 use prism_core::settings::{EnterAction, FinishKey, Hotkeys, Loaded, PopupPosition, QuickFinish, Settings, Smoothing, ToolbarPlace};
 use prism_core::{IRect, Rgba, naming};
@@ -1643,7 +1643,7 @@ fn welcome_go(s: &mut State, page: usize) {
     animate(s);
 }
 
-/// How far into its opening turn the logo is, from 0 to 1.
+/// How far into its opening drag the logo is, from 0 to 1.
 fn logo_progress(s: &State) -> f32 {
     match &s.welcome {
         Some(w) if !s.anims.still && !s.preview => (w.opened.elapsed().as_secs_f32() * 1000.0 / LOGO_MS).min(1.0),
@@ -1659,13 +1659,12 @@ fn draw_welcome_chrome(s: &mut State, pm: &mut PixmapMut) {
     ui::fill_rect(pm, IRect::new(0, 0, rail, height), rail_color);
     ui::fill_rect(pm, IRect::new(rail - s.px(1.0).max(1), 0, s.px(1.0).max(1), height), p.line(0.07));
 
-    // The logo, its aperture turning shut and settling like a shutter.
+    // The logo, its selection dragged out and settling.
     let size = s.px(LOGO);
     let (lx, ly) = ((rail - size) / 2, s.px(40.0));
     let t = logo_progress(s);
     let eased = 1.0 - (1.0 - t).powi(3);
-    let turn = -(1.0 - eased) * std::f32::consts::FRAC_PI_3 * 2.0;
-    let mut logo = render_turned(size as u32, turn);
+    let mut logo = render_dragged(size as u32, eased);
     logo.data_mut().chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
     pm.draw_pixmap(lx, ly, logo.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 
@@ -2477,7 +2476,7 @@ fn draw_nav(s: &mut State, pm: &mut PixmapMut) {
     NAV_LOGO.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.as_ref().is_none_or(|(size, _)| *size != mark) {
-            let mut logo = render_turned(mark as u32, 0.0);
+            let mut logo = render_dragged(mark as u32, 1.0);
             logo.data_mut().chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
             *cache = Some((mark, logo));
         }
