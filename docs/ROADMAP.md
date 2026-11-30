@@ -2,7 +2,7 @@
 
 ## Where it is
 
-Prism is at version 1.2, for Windows 10 (1809 and later) and Windows 11. The [README](../README.md) lists what it does. In short:
+Prism is at version 1.3, for Windows 10 (1809 and later) and Windows 11. The [README](../README.md) lists what it does. In short:
 
 - Region, window and screen capture, frozen or live, with a magnifier and colour picker
 - Annotation in place, with undo and redo, smoothed freehand lines and a highlighter that snaps to words

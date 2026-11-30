@@ -4,7 +4,7 @@ Everything here was measured on one machine: an AMD Ryzen 5 5600X with 16 GB of 
 
 The figures come from two days, and each table says which.
 
-## Measured on 2026-11-30, on version 1.2 with the changes that follow it
+## Measured on 2026-11-30, on version 1.3.0
 
 | Measurement | Result | How |
 |---|---:|---|
@@ -14,7 +14,7 @@ The figures come from two days, and each table says which.
 | Idle working set, just started | 12.9 MB | same |
 | Idle private memory, settled | 3.1 MB | 17.5 s after starting, once it had looked for an update |
 | Idle working set, settled | 19.1 MB | same |
-| CPU in the 10 s that included the update check | 16 ms | `TotalProcessorTime` delta, from 7.5 s to 17.5 s after starting |
+| CPU in the 10 s that included the update check | 16 to 31 ms | `TotalProcessorTime` delta, from 7.5 s to 17.5 s after starting |
 | Idle CPU, settled | 0 ms in 10 s | the 1.2.0 release, minutes after starting. Nothing added since runs while idle |
 | Handles and threads, settled | 314 and 9 | `Get-Process` |
 
