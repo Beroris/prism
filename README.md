@@ -18,6 +18,7 @@ A small, fast screenshot and annotation tool for Windows. Press Print Screen, dr
 - **Quiet confirmation.** A small card shows a thumbnail and fades away. Click it to show the file in Explorer.
 - **A short welcome.** The first start walks you through your shortcut and how you like to capture, in four quick pages. Run `prism.exe --welcome` to see it again.
 - **Keeps itself up to date.** Prism looks for a new release shortly after it starts and once a day. A new version downloads in the background, then a popup offers to install it: one click, a second or two, and Prism is back on the new version. No browser, no installer to click through.
+- **Says what's on screen to a screen reader.** Settings, the welcome, the capture toolbar and the popups describe themselves through UI Automation, which is what Narrator and NVDA read from, and their switches, choices, text boxes and buttons can be worked that way. That's checked with automated tests, one of them a reader in a separate process. Nobody has yet used Prism day to day through a screen reader, so expect rough edges, and drawing on a capture still takes a mouse.
 
 ## Keys
 
@@ -44,11 +45,15 @@ A small, fast screenshot and annotation tool for Windows. Press Print Screen, dr
 
 Change the shortcuts in Settings (right-click the tray icon, then Settings…): click one and press the keys you want.
 
-**Replacing Snipping Tool.** Windows 11 gives Print Screen and Win+Shift+S to Snipping Tool. Turn on **Replace Snipping Tool** in Settings (the app also asks once on first run) and both shortcuts open Prism instead, so nothing starts Snipping Tool at all. Print Screen is switched with the setting Windows itself provides. For Win+Shift+S, the app tells Explorer to leave its Win+S shortcuts alone (the `DisabledHotkeys` value) and registers the key itself, which works over apps running as administrator too. Explorer reads that value when it starts, so until you next sign in, a keyboard hook catches Win+Shift+S instead: it keeps no record of what you type, and Windows doesn't pass it keys from administrator windows. Windows turns Win+S off along with Win+Shift+S, so Prism opens Search for it, unless you turn **Win+S opens Windows Search** off. Turn Replace Snipping Tool off and Windows gets all of these back.
+**Replacing Snipping Tool.** Windows 11 gives Print Screen and Win+Shift+S to Snipping Tool. Turn on **Replace Snipping Tool** in Settings (the app also asks once on first run) and both shortcuts open Prism instead, so nothing starts Snipping Tool at all. Print Screen is switched with the setting Windows itself provides. For Win+Shift+S, the app tells Explorer to leave its Win+S shortcuts alone (the `DisabledHotkeys` value) and registers the key itself, which works over apps running as administrator too. Explorer reads that value when it starts, so until you next sign in, a keyboard hook catches Win+Shift+S instead: it keeps no record of what you type, and Windows doesn't pass it keys from administrator windows. Windows turns Win+S off along with Win+Shift+S, so Prism opens Search for it, unless you turn **Win+S opens Windows Search** off.
+
+Prism notes how Windows was set before it changes anything, and writes that note to its settings file first: if the note can't be saved, Windows' settings are left alone. Turn Replace Snipping Tool off, or uninstall Prism, and those settings go back to what the note says, not to Windows' defaults. There are two cases with no note to go by, and in both the keys go back to Windows' defaults instead: the switch was turned on in version 1.2.0 or earlier, which didn't keep one, or Prism's settings file can't be read when you uninstall. The portable exe has no uninstaller, so turn the setting off before you delete it, or run it once with `--restore-keys`. If it's already gone, turn **Use the Print screen key to open screen capture** back on in Windows Settings, under Accessibility, Keyboard. Then take the letter S out of the `DisabledHotkeys` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`, and sign out and back in.
 
 ## Install
 
-Download **Prism-<version>-Setup.exe** from [Releases](https://github.com/Beroris/prism/releases/latest) and run it. It installs for you only, so it doesn't ask for admin rights, and adds Prism to the Start menu. Uninstall it from Settings → Apps like any other app; that also gives Snipping Tool its shortcuts back if Prism had them.
+Download **Prism-<version>-Setup.exe** from [Releases](https://github.com/Beroris/prism/releases/latest) and run it. It installs for you only, so it doesn't ask for admin rights, and adds Prism to the Start menu. Uninstall it from Settings → Apps like any other app; that also puts Print Screen and Win+Shift+S back as they were before Prism took them.
+
+Releases aren't code-signed yet, so the first time, Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**. [docs/SIGNING.md](docs/SIGNING.md) has the reason and the plan.
 
 To run Prism without installing, download **Prism-<version>-Portable.exe** instead. Run it from anywhere, a USB stick included. It keeps its settings in a "Prism settings" folder beside itself rather than in your profile.
 
@@ -61,7 +66,7 @@ pwsh scripts/install-windows.ps1 -Uninstall   # removes it (add -Purge to delete
 
 ## Running it from other tools
 
-Starting the exe again hands the command to the copy that's already running, which then opens the overlay in about 70 ms. That makes it easy to trigger from a launcher, a Stream Deck or a desktop shortcut:
+Starting the exe again hands the command to the copy that's already running, which then opens the overlay in about 70 ms (measured on 2026-11-07, on version 0.1: see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)). That makes it easy to trigger from a launcher, a Stream Deck or a desktop shortcut:
 
 ```
 prism.exe --region   # also the default with no argument
@@ -70,29 +75,32 @@ prism.exe --text
 prism.exe --welcome  # the first-start welcome, again
 prism.exe --update   # install a downloaded update, or look for one
 prism.exe --quit
+prism.exe --restore-keys   # close Prism and give Print Screen and Win+Shift+S back to Windows, as they were
 ```
 
 ## Resource use
 
-Measured on the release build on Windows 11 with a 2560×1440 monitor. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+Measured on one desktop PC, on Windows 11 with a 2560×1440 monitor. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says what was measured, when, and on which version.
 
 | | |
 |---|---|
-| Download | 1.8 MB single exe, no runtime needed |
-| Idle memory | 1.8 MB private, 11 MB working set |
+| Download | A 2.8 MB installer, or a 2.3 MB portable exe. No runtime needed |
+| Idle memory | 1.9 MB private and 13 MB working set after starting. 3.1 MB and 19 MB once it has looked for an update |
 | Idle CPU | 0 ms over 10 s |
-| Shortcut to overlay on screen | 50 ms, of which screen capture is 27 ms |
-| Memory after a capture closes | back to 2.1 MB private |
+| Shortcut to overlay on screen | 50 ms, of which screen capture is 27 ms (measured on an early version) |
 
 ## Build
 
-You need Rust 1.85 or newer.
+You need Rust 1.88 or newer.
 
 ```sh
 cargo build --release -p prism-windows        # target/release/prism.exe
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 pwsh scripts/package-windows.ps1             # dist/: the installer and the portable exe (needs Inno Setup 6)
 ```
+
+GitHub runs the same on every push to `main` and every pull request, on a clean Windows machine, and keeps the installer and portable exe it built (`.github/workflows/ci.yml`). Nothing is released from there.
 
 To regenerate the icon, run `cargo run -p prism-core --example make_ico`.
 
@@ -103,13 +111,17 @@ To regenerate the icon, run `cargo run -p prism-core --example make_ico`.
 | `crates/prism-core` | Platform-neutral: annotation model with undo, rendering (tiny-skia), stroke smoothing, blur, pixelate, PNG, settings, file naming. No OS calls. |
 | `platforms/windows` | The Windows app: Win32 + GDI. Tray, hotkeys, capture, overlay editor, clipboard, Windows OCR, toast. |
 | `installer` | The setup wizard (Inno Setup), built by `scripts/package-windows.ps1`. |
+| `.github/workflows` | What GitHub builds and checks on every push to `main` and every pull request. |
+| `docs` | [Performance](docs/PERFORMANCE.md), [signing releases](docs/SIGNING.md) and the [roadmap](docs/ROADMAP.md), which also says what hasn't been tested. |
 | `assets/fonts` | Geist, the interface font, built into the exe (SIL Open Font License; see `Geist-LICENSE.txt`). |
 
 A macOS host would reuse `prism-core` as is. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Privacy
 
-The only network access is the update check. Prism asks GitHub for its latest release, and if it's newer, downloads it from GitHub and checks it against the size and SHA-256 GitHub lists. Nothing about you or your captures is sent. You can turn the check off in Settings, under General. There's no account and no telemetry. Settings are in `%APPDATA%\Prism\settings.json`, and captures go only where you save or copy them.
+The only network access is the update check. Prism asks GitHub for its latest release, and if it's newer, downloads it from GitHub and checks it against the size and SHA-256 GitHub lists, before it's offered and again before it's run. Once releases are signed, an update will have to be signed by the same publisher too (the same name, under the same certificate authority), and to check that, Windows may fetch a certificate it's missing. Nothing about you or your captures is sent. You can turn the check off in Settings, under General. There's no account and no telemetry.
+
+Settings are in `%APPDATA%\Prism\settings.json`, or in the "Prism settings" folder beside the portable exe. Captures go only where you save or copy them. If one can't be saved there, Prism puts it in your Screenshots folder instead, or failing that in an "Unsaved captures" folder beside its settings, and tells you where. If something inside Prism goes wrong, it tries to write what happened, where in its code, and which version to `crash.txt` beside the settings (if that folder can't be written to, nothing is recorded). That file stays on your computer: attach it to a bug report if you'd like to.
 
 ## Support
 

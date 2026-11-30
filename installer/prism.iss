@@ -47,6 +47,11 @@ Compression=lzma2/max
 SolidCompression=yes
 OutputDir=..\dist
 OutputBaseFilename=Prism-{#AppVersion}-Setup
+#ifdef Sign
+; Signs the uninstaller and then the installer. scripts/package-windows.ps1 says how, when
+; it's given a certificate: see docs/SIGNING.md.
+SignTool=prism
+#endif
 ; Prism is closed by the code below, so Windows' "close these apps" page isn't needed.
 CloseApplications=no
 RestartApplications=no
@@ -136,7 +141,28 @@ begin
   Result := ExpandConstant('{userappdata}\{#AppName}\settings.json');
 end;
 
-{ Whether Prism had taken Snipping Tool's shortcuts, so uninstalling gives them back. }
+{ Asks Prism to put Windows' Print Screen and Win+S settings back as they were before it took
+  them. Prism does it, as it's Prism that noted how they were. Gives what Prism said:
+    0  they're back, or Prism never took them;
+    1  Prism tried and Windows wouldn't let it, and it has kept its note for another try;
+    2  Prism can't read its settings file, so it doesn't know;
+   -1  Prism couldn't be asked at all.
+  Any exe that says which version it is knows the command, whichever version that is. The ones
+  from before all called themselves 0.1.0: they wouldn't know it, and would start up instead. }
+function RestoreKeys(): Integer;
+var
+  Exe: String;
+  Version: String;
+  Code: Integer;
+begin
+  Result := -1;
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  if FileExists(Exe) and GetVersionNumbersString(Exe, Version) and (Version <> '0.1.0.0') then
+    if Exec(Exe, '--restore-keys', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Result := Code;
+end;
+
+{ Whether Prism had taken Snipping Tool's shortcuts, going by its settings file. }
 function TookSnippingKeys(): Boolean;
 var
   Text: AnsiString;
@@ -168,11 +194,18 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Restored: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     QuitPrism();
-    if TookSnippingKeys() then
+    Restored := RestoreKeys();
+    { How Windows comes is only the answer when there's nothing better to go by: Prism couldn't
+      be asked, or doesn't know. Where it tried and Windows refused, what it did manage is left
+      as it is, since writing Windows' defaults over that could undo a setting it had just put
+      back right. }
+    if (Restored <> 0) and (Restored <> 1) and TookSnippingKeys() then
     begin
       RegWriteDWordValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled', 1);
       GiveBackWinS();

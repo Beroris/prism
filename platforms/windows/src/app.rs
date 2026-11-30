@@ -5,7 +5,7 @@
 //! worker threads that post their result back here.
 
 use crate::overlay::{self, Finished, Mode, Outcome};
-use crate::util::{APP_NAME, SendHwnd, take_boxed, wide};
+use crate::util::{APP_NAME, Mailbox, SendHwnd, wide};
 use crate::{capture, clipboard, hotkey, keyhook, settings_win, system, toast, tray};
 use prism_core::settings::{EnterAction, Loaded, Settings};
 use prism_core::{IRect, Image, naming};
@@ -115,6 +115,17 @@ thread_local! {
     /// have Win+Shift+S and Win+S again when it next starts, so until then Prism holds them and
     /// passes them on to Snipping Tool and Search.
     static HANDED_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The popup about the settings file not being writable has been shown since it last saved.
+    static SAVE_FAILURE_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Finished captures from the overlay, and results from worker threads, on their way here.
+static FINISHED: Mailbox<Finished> = Mailbox::new();
+static JOBS: Mailbox<Job> = Mailbox::new();
+
+/// The overlay hands over how it ended. The work happens here, once it's off the screen.
+pub fn overlay_done(main: SendHwnd, done: Finished) {
+    FINISHED.post(main, WM_OVERLAY_DONE, done);
 }
 
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -125,14 +136,53 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// How saving the settings file went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Saved {
+    #[default]
+    Yes,
+    /// The file on disk has an error in it, so it's left as the user wrote it. The change works
+    /// until Prism quits.
+    FileHasError,
+    /// The file couldn't be written: the disk is full, the folder is read-only, or the like.
+    /// The file is as it was, and the change works until Prism quits.
+    CouldNotWrite,
+}
+
 impl App {
-    fn save_settings(&mut self) {
-        if !self.writable {
-            return;
-        }
+    /// Write the settings file, all of it or none of it.
+    fn save_settings(&mut self) -> Saved {
         toast::set_position(self.settings.popup_position);
-        if std::fs::write(&self.path, self.settings.to_json()).is_ok() {
-            self.mtime = mtime(&self.path);
+        if !self.writable {
+            return Saved::FileHasError;
+        }
+        match crate::util::write_atomic(&self.path, self.settings.to_json().as_bytes()) {
+            Ok(()) => {
+                self.mtime = mtime(&self.path);
+                Saved::Yes
+            }
+            Err(e) => {
+                crate::util::log(&format!("settings: couldn't write {}: {e}", self.path.display()));
+                Saved::CouldNotWrite
+            }
+        }
+    }
+
+    /// Save after something Prism itself changed: the last tool, the last region, a first-run
+    /// answer. There's no window to say it in, so a failure gets a popup, once: every capture
+    /// would otherwise bring it up again.
+    fn save_quietly(&mut self) {
+        let saved = self.save_settings();
+        if saved == Saved::CouldNotWrite && !SAVE_FAILURE_SHOWN.with(|shown| shown.replace(true)) {
+            toast::show(
+                "Couldn't save your settings",
+                &format!("{APP_NAME} can't write to {}. Changes last until it quits.", self.path.display()),
+                None,
+                None,
+                toast::Click::Reveal(self.path.clone()),
+            );
+        } else if saved == Saved::Yes {
+            SAVE_FAILURE_SHOWN.with(|shown| shown.set(false));
         }
     }
 
@@ -202,6 +252,24 @@ impl App {
     fn save_dir(&self) -> PathBuf {
         if self.settings.save_dir.trim().is_empty() { crate::util::default_save_dir() } else { PathBuf::from(self.settings.save_dir.trim()) }
     }
+
+    /// Before Snipping Tool's keys are taken: note how Windows has them set, and get that note
+    /// into the settings file. False if it couldn't be written. Then nothing is noted and
+    /// nothing must be taken: Prism can stop at any moment after changing Windows' settings,
+    /// and the file is the only thing that would still know what to put back.
+    fn note_keys_before(&mut self) -> bool {
+        if self.settings.keys_before.is_some() {
+            // Noted when the keys were first taken. They're taken again on every start, and how
+            // Windows is set by then is Prism's doing: it mustn't take the note's place.
+            return true;
+        }
+        self.settings.keys_before = Some(system::snipping_keys_now());
+        if self.save_settings() == Saved::Yes {
+            return true;
+        }
+        self.settings.keys_before = None;
+        false
+    }
 }
 
 /// What the settings window shows: the settings as they are now.
@@ -215,14 +283,27 @@ pub fn settings_snapshot() -> Option<Settings> {
 /// How a change from the settings window went.
 #[derive(Debug, Default)]
 pub struct Applied {
-    /// False when the settings file has an error: the change works until Prism quits, but the
-    /// file is left as it is so nothing the user wrote is lost.
-    pub saved: bool,
+    /// Whether the change reached the settings file.
+    pub saved: Saved,
     /// Shortcuts that couldn't be registered, by their place in the settings window (region,
     /// second region shortcut, screen, text).
     pub hotkey_problems: Vec<(usize, String)>,
-    /// False if Win+Shift+S couldn't be taken from Snipping Tool.
+    /// False if Snipping Tool's keys couldn't be taken, or given back: Windows' own settings
+    /// couldn't be changed, or Win+Shift+S couldn't be claimed.
     pub snipping_ok: bool,
+    /// The keys weren't taken because how Windows had them couldn't be noted in the settings
+    /// file first. Windows' own settings are as they were.
+    pub snipping_unnoted: bool,
+}
+
+/// How taking Snipping Tool's keys, or giving them back, went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takeover {
+    Done,
+    /// Windows' own settings couldn't be changed, or Win+Shift+S couldn't be claimed.
+    Failed,
+    /// Nothing in Windows was changed: the note of how it was set couldn't be saved first.
+    NotNoted,
 }
 
 /// Make one change from the settings window, save it, and put it into effect. Only what
@@ -237,25 +318,23 @@ pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Applied {
             // Choosing here counts as being asked, so the first-run question never comes back.
             a.settings.printscreen_prompted = true;
         }
-        a.save_settings();
+        let saved = a.save_settings();
         let keys_changed = before.hotkeys != a.settings.hotkeys;
         if keys_changed {
             tray::set_tip(a.hwnd, WM_TRAY, &tray_tip(&a.settings));
         }
-        (a.writable, keys_changed, before.win_s_search != a.settings.win_s_search, snipping)
+        (saved, keys_changed, before.win_s_search != a.settings.win_s_search, snipping)
     }) else {
-        return Applied::default();
+        return Applied { saved: Saved::CouldNotWrite, ..Applied::default() };
     };
-    let snipping_ok = match snipping {
-        Some(on) => apply_replace_snipping(on),
-        None => true,
-    };
+    let took = snipping.map(apply_replace_snipping);
+    let (snipping_ok, snipping_unnoted) = (matches!(took, None | Some(Takeover::Done)), took == Some(Takeover::NotNoted));
     if search_changed {
         with(|a| a.take_win_keys());
     }
     let failed = if keys_changed || snipping.is_some() { with(|a| a.register_hotkeys()).unwrap_or_default() } else { Vec::new() };
     let hotkey_problems = failed.into_iter().filter_map(|(id, message)| HOTKEY_SLOTS.iter().position(|slot| *slot == id).map(|at| (at, message))).collect();
-    Applied { saved, hotkey_problems, snipping_ok }
+    Applied { saved, hotkey_problems, snipping_ok, snipping_unnoted }
 }
 
 /// Let go of Prism's shortcuts while the settings window records a new one (`true`), and take
@@ -336,7 +415,7 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     let mut app = App { hwnd, settings, path: path.clone(), mtime: mtime(&path), writable, taskbar_created };
     toast::set_position(app.settings.popup_position);
     if first_run {
-        app.save_settings();
+        app.save_quietly();
     }
     tray::add(hwnd, WM_TRAY, &tray_tip(&app.settings));
     let failures = app.register_hotkeys();
@@ -360,13 +439,13 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
         if !prompted {
             with(|a| {
                 a.settings.printscreen_prompted = true;
-                a.save_settings();
+                a.save_quietly();
             });
         }
     } else if !prompted && system::snipping_owns_printscreen() {
         with(|a| {
             a.settings.printscreen_prompted = true;
-            a.save_settings();
+            a.save_quietly();
         });
         let yes = system::ask(
             hwnd,
@@ -381,6 +460,8 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
         failures.into_iter().filter(|(id, _)| !(reported && *id == HK_REGION)).map(|(_, m)| m).collect();
     if !failures.is_empty() {
         toast::show("Some shortcuts aren't available", &failures.join("; "), None, None, toast::Click::None);
+    } else if crate::crash::report_last_run() {
+        // Said so: the other news can wait for a start that didn't follow a crash.
     } else if updated {
         toast::show(
             &format!("Updated to {APP_NAME} {}", env!("CARGO_PKG_VERSION")),
@@ -427,18 +508,80 @@ fn tray_tip(s: &Settings) -> String {
 
 /// Take Snipping Tool's shortcuts (`true`) or hand them back (`false`): the Windows Print
 /// Screen setting, and Explorer's Win+S keys, which come with Win+Shift+S (see
-/// `App::take_win_keys`). Returns false if Win+Shift+S couldn't be taken.
-fn apply_replace_snipping(on: bool) -> bool {
-    system::set_snipping_printscreen(!on);
-    system::set_explorer_s_keys_off(on);
+/// `App::take_win_keys`). How Windows was set is noted in the settings file before anything is
+/// taken, and handing the keys back puts it as it was.
+///
+/// The order matters both ways. Taking: the note is on the disk before Windows is touched.
+/// Handing back: Windows is put right before the note is dropped, and a note that couldn't be
+/// acted on is kept for another try.
+fn apply_replace_snipping(on: bool) -> Takeover {
+    let changed = with(|a| {
+        if on {
+            if !a.note_keys_before() {
+                return None;
+            }
+            return Some(system::take_snipping_keys());
+        }
+        let noted = a.settings.keys_before;
+        let given_back = system::give_back_snipping_keys(&mut a.settings.keys_before);
+        if a.settings.keys_before != noted {
+            a.save_quietly();
+        }
+        Some(given_back)
+    })
+    .unwrap_or(Some(false));
     if !on {
         HANDED_BACK.with(|h| h.set(true));
     }
-    with(|a| {
+    // The shortcuts themselves are Prism's for as long as it runs, whatever Windows' settings
+    // say, and they go when it quits.
+    let taken = with(|a| {
         let _ = a.register_hotkeys();
         a.take_win_keys()
     })
-    .unwrap_or(false)
+    .unwrap_or(false);
+    match changed {
+        None => Takeover::NotNoted,
+        Some(changed) if changed && taken => Takeover::Done,
+        Some(_) => Takeover::Failed,
+    }
+}
+
+/// `prism.exe --restore-keys`, which the uninstaller runs: put Windows' Print Screen and Win+S
+/// settings back as they were before Prism took them, if it has them. The settings file keeps
+/// its Replace Snipping Tool choice, for a later reinstall, but no longer says the keys are
+/// held. No window, no tray icon.
+///
+/// The exit code is 0 only when the keys are back, or Prism knows it never took them. It's 1 if
+/// Windows wouldn't let a setting be put back, and 2 if the settings file is there but can't be
+/// read or made sense of: it might have said the keys were taken, so the uninstaller is left to
+/// fall back on what it can see for itself.
+pub fn restore_keys() -> i32 {
+    let path = crate::util::data_dir_path().join("settings.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        // No settings at all: Prism never ran here, so it never took anything.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(_) => return 2,
+    };
+    let Some(held) = keys_held(&text) else { return 2 };
+    let Some(mut settings) = held else { return 0 };
+    if !system::give_back_snipping_keys(&mut settings.keys_before) {
+        return 1;
+    }
+    // Uninstalling goes ahead either way: the keys are back, which is what matters here.
+    let _ = crate::util::write_atomic(&path, settings.to_json().as_bytes());
+    0
+}
+
+/// From a settings file's text: the settings, if they say Prism holds Snipping Tool's keys, and
+/// `Some(None)` if they say it doesn't. `None` if the text can't be made sense of, which is not
+/// the same as holding nothing.
+fn keys_held(text: &str) -> Option<Option<Settings>> {
+    match Settings::load(Some(text)) {
+        Loaded::Ok(settings) => Some(settings.keys_before.is_some().then_some(settings)),
+        _ => None,
+    }
 }
 
 /// The user's choice, from the first-run question.
@@ -446,13 +589,24 @@ fn set_replace_snipping(on: bool) {
     let saved = with(|a| {
         a.settings.replace_snipping = on;
         a.settings.printscreen_prompted = true;
-        a.save_settings();
+        a.save_quietly();
     });
     if saved.is_none() {
         return;
     }
-    let ok = apply_replace_snipping(on);
-    if on && ok {
+    let how = apply_replace_snipping(on);
+    let ok = how == Takeover::Done;
+    if how == Takeover::NotNoted {
+        let path = with(|a| a.path.clone()).unwrap_or_default();
+        toast::show_for(
+            "Snipping Tool's shortcuts weren't changed",
+            &format!("{APP_NAME} couldn't save a note of how Windows has them set, so it left Windows' settings alone. Check that its settings file can be written, then try again."),
+            None,
+            None,
+            toast::Click::Reveal(path),
+            toast::ATTENTION_MS,
+        );
+    } else if on && ok {
         toast::show(
             "Snipping Tool's shortcuts are now yours",
             "Print Screen and Win+Shift+S open Prism. Sign out and back in once so they also work over apps running as administrator.",
@@ -544,42 +698,146 @@ fn capture_now(rect: IRect, s: &Settings) {
 
 /// Results from worker threads.
 enum Job {
-    CopyReady { img: Image, png: Option<Vec<u8>>, thumb: Image, near: Option<IRect>, saved: Option<Result<PathBuf, String>> },
-    Saved { result: Result<PathBuf, String>, thumb: Image, near: Option<IRect> },
+    CopyReady { img: Image, png: Option<Vec<u8>>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
+    /// Saved, or not: then the capture comes back with the reason, so it can still be saved
+    /// somewhere else rather than being lost.
+    Saved { result: Result<Kept, (String, Image)>, thumb: Image, near: Option<IRect> },
     Ocr { result: Result<String, String>, near: Option<IRect> },
+    /// The worker panicked. The crash file has what happened.
+    Crashed,
 }
 
-fn save_png(img: &Image, dir: &Path, pattern: &str) -> Result<PathBuf, String> {
-    save_encoded(img, None, dir, pattern)
+/// Where a capture was saved. `instead_of` is why that isn't where it was meant to go, when it
+/// isn't.
+#[derive(Debug, PartialEq)]
+struct Kept {
+    path: PathBuf,
+    instead_of: Option<String>,
 }
 
-/// Save to the folder under a fresh name, reusing `png` if it's already encoded.
-fn save_encoded(img: &Image, png: Option<&[u8]>, dir: &Path, pattern: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
-    let base = naming::format_name(pattern, crate::util::now_stamp(), img.w, img.h);
-    let path = dir.join(naming::unique_name(&base, "png", |n| dir.join(n).exists()));
-    let encoded;
-    let bytes = match png {
-        Some(b) => b,
-        None => {
-            encoded = prism_core::image::encode_png(img)?;
-            &encoded
+/// Where a capture is meant to be saved: a file the user chose, or a folder and the pattern for
+/// a fresh name in it.
+type SaveTo = Result<PathBuf, (PathBuf, String)>;
+
+/// Inside Prism's own folder, the last place a capture is put when nowhere else will take it.
+const UNSAVED_FOLDER: &str = "Unsaved captures";
+
+/// The folders to fall back on when a capture can't be saved in `tried`: the Screenshots folder
+/// Windows gives everyone, then one beside Prism's settings.
+fn spare_dirs(tried: &Path) -> Vec<PathBuf> {
+    [crate::util::default_save_dir(), crate::util::data_dir_path().join(UNSAVED_FOLDER)].into_iter().filter(|dir| dir != tried).collect()
+}
+
+/// Save a capture's PNG where it's meant to go. If that can't be done, it goes into the first
+/// of `spares` that will take it, so that it's on the disk rather than held only by a popup that
+/// fades. The answer then says why it isn't where it was meant to be.
+fn save_or_keep(png: &[u8], size: (u32, u32), to: &SaveTo, spares: impl FnOnce() -> Vec<PathBuf>) -> Result<Kept, String> {
+    let (first, base) = match to {
+        Ok(path) => {
+            // Replacing a file that's there only once the new one is whole.
+            let written = crate::util::write_atomic(path, png).map(|_| path.clone()).map_err(|e| format!("Can't write {}: {e}", path.display()));
+            // In a spare folder it keeps the name the user gave it.
+            (written, naming::sanitize_file_name(&path.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()))
+        }
+        Err((dir, pattern)) => {
+            let base = naming::format_name(pattern, crate::util::now_stamp(), size.0, size.1);
+            (write_into(dir, &base, png), base)
         }
     };
-    std::fs::write(&path, bytes).map_err(|e| format!("Can't write {}: {e}", path.display()))?;
-    Ok(path)
+    let why = match first {
+        Ok(path) => return Ok(Kept { path, instead_of: None }),
+        Err(why) => why,
+    };
+    match spares().iter().find_map(|dir| write_into(dir, &base, png).ok()) {
+        Some(path) => Ok(Kept { path, instead_of: Some(why) }),
+        None => Err(why),
+    }
 }
 
-fn write_png(img: &Image, path: &Path) -> Result<(), String> {
-    let png = prism_core::image::encode_png(img)?;
-    std::fs::write(path, png).map_err(|e| format!("Can't write {}: {e}", path.display()))
+/// Write a PNG into `dir`, which is made if it isn't there, under a name nothing there has yet.
+fn write_into(dir: &Path, base: &str, png: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
+    write_new(dir, base, "png", png)
 }
+
+/// Write `bytes` to the first of `base.ext`, `base (2).ext`… that isn't there yet. A name is
+/// claimed by creating its file, which Windows lets only one taker do, so two captures finishing
+/// in the same second can't both settle on a name and one overwrite the other. When every name
+/// is taken that's reported: nothing already in the folder is ever written over.
+fn write_new(dir: &Path, base: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    for name in naming::candidates(base, ext) {
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                return match file.write_all(bytes) {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        // Half a picture is no use: give the name back.
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        Err(format!("Can't write {}: {e}", path.display()))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("Can't write {}: {e}", path.display())),
+        }
+    }
+    Err(format!("{} already has {} files named \u{201C}{base}\u{201D}. Choose another folder or file name in Settings.", dir.display(), naming::MAX_CANDIDATES))
+}
+
 
 fn spawn(main: SendHwnd, f: impl FnOnce() -> Job + Send + 'static) {
-    let _ = std::thread::Builder::new().name("shot-job".into()).spawn(move || {
-        let job = f();
-        main.post_boxed(WM_JOB_DONE, 0, job);
+    let started = std::thread::Builder::new().name("shot-job".into()).spawn(move || {
+        // A panic is in the crash file by now. Say so here, rather than never answering.
+        let job = crate::crash::guard(f).unwrap_or(Job::Crashed);
+        JOBS.post(main, WM_JOB_DONE, job);
     });
+    if started.is_err() {
+        toast::show("Couldn't finish the capture", "Windows wouldn't start the work. Try again.", None, None, toast::Click::None);
+    }
+}
+
+/// Save `img` on a worker: to the file the user chose, or into the folder under a fresh name.
+/// If that can't be done it's saved in a spare folder instead. Only if nowhere takes it does
+/// the capture come back, with the reason.
+fn save_job(main: SendHwnd, img: Image, to: SaveTo, near: Option<IRect>) {
+    spawn(main, move || {
+        let thumb = toast::thumbnail(&img, 240, 150);
+        let tried = match &to {
+            Ok(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            Err((dir, _)) => dir.clone(),
+        };
+        let result = prism_core::image::encode_png(&img).and_then(|png| save_or_keep(&png, (img.w, img.h), &to, || spare_dirs(&tried)));
+        Job::Saved { result: result.map_err(|e| (e, img)), thumb, near }
+    });
+}
+
+/// Where the Save As dialog starts, and the name it suggests, for a capture of this size.
+pub fn save_as_suggestion(w: u32, h: u32) -> (PathBuf, String) {
+    let pattern = with(|a| a.settings.file_name.clone()).unwrap_or_else(|| Settings::default().file_name);
+    (current_save_dir(), naming::format_name(&pattern, crate::util::now_stamp(), w, h))
+}
+
+/// A capture that couldn't be saved where it was meant to go: ask where to put it instead. The
+/// popup that says it couldn't be saved does this when clicked. Cancelling keeps the offer up.
+pub fn save_elsewhere(img: std::rc::Rc<Image>, near: Option<IRect>) {
+    let Some(hwnd) = with(|a| a.hwnd) else { return };
+    let (dir, name) = save_as_suggestion(img.w, img.h);
+    // Its own window rather than one owned by the hidden main window, so it comes to the front.
+    match system::save_dialog(None, &dir, &name) {
+        Some(path) => {
+            let img = std::rc::Rc::try_unwrap(img).unwrap_or_else(|shared| (*shared).clone());
+            save_job(SendHwnd::new(hwnd), img, Ok(path), near);
+        }
+        None => offer_to_save_elsewhere("Not saved yet \u{00B7} click to choose where", "The capture is kept while this is showing.", img, near),
+    }
+}
+
+fn offer_to_save_elsewhere(title: &str, body: &str, img: std::rc::Rc<Image>, near: Option<IRect>) {
+    let thumb = toast::thumbnail(&img, 240, 150);
+    toast::show_for(title, body, Some(&thumb), near, toast::Click::SaveElsewhere(img, near), toast::ATTENTION_MS);
 }
 
 fn finish(done: Finished) {
@@ -593,7 +851,7 @@ fn finish(done: Finished) {
             if new_region {
                 a.settings.last_region = region;
             }
-            a.save_settings();
+            a.save_quietly();
         }
         (a.hwnd, a.save_dir(), a.settings.file_name.clone(), a.settings.save_copies)
     }) else {
@@ -605,19 +863,8 @@ fn finish(done: Finished) {
         Outcome::Cancel => {}
         Outcome::Copy(img) => copy_job(main, img, save_copies, dir, pattern, near),
         Outcome::CopyAndSave(img) => copy_job(main, img, true, dir, pattern, near),
-        Outcome::Save(img) => spawn(main, move || {
-            let result = save_png(&img, &dir, &pattern);
-            Job::Saved { result, thumb: toast::thumbnail(&img, 240, 150), near }
-        }),
-        Outcome::SaveAs(img) => {
-            let name = naming::format_name(&pattern, crate::util::now_stamp(), img.w, img.h);
-            if let Some(path) = system::save_dialog(hwnd, &dir, &name) {
-                spawn(main, move || {
-                    let result = write_png(&img, &path).map(|_| path);
-                    Job::Saved { result, thumb: toast::thumbnail(&img, 240, 150), near }
-                });
-            }
-        }
+        Outcome::Save(img) => save_job(main, img, Err((dir, pattern)), near),
+        Outcome::SaveTo(img, path) => save_job(main, img, Ok(path), near),
         Outcome::Ocr(img) => spawn(main, move || Job::Ocr { result: crate::ocr::recognize(&img), near }),
         Outcome::Color(c) => {
             let hex = format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b);
@@ -630,10 +877,13 @@ fn finish(done: Finished) {
 /// Encode once on a worker; the PNG goes on the clipboard and, if asked, to a file.
 fn copy_job(main: SendHwnd, img: Image, save: bool, dir: PathBuf, pattern: String, near: Option<IRect>) {
     spawn(main, move || {
-        let png = prism_core::image::encode_png(&img).ok();
-        let saved = save.then(|| save_encoded(&img, png.as_deref(), &dir, &pattern));
+        let png = prism_core::image::encode_png(&img);
+        let saved = save.then(|| match &png {
+            Ok(png) => save_or_keep(png, (img.w, img.h), &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
+            Err(e) => Err(e.clone()),
+        });
         let thumb = toast::thumbnail(&img, 240, 150);
-        Job::CopyReady { img, png, thumb, near, saved }
+        Job::CopyReady { img, png: png.ok(), thumb, near, saved }
     });
 }
 
@@ -641,6 +891,13 @@ fn notify(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>, c
     if with(|a| a.settings.notify).unwrap_or(true) {
         toast::show(title, body, thumb, near, click);
     }
+}
+
+/// Say that a capture was saved, but not where it was meant to go, and why. Shown whatever
+/// Settings says about popups, and for longer: the capture isn't where it will be looked for.
+fn saved_elsewhere(title: &str, why: &str, path: PathBuf, thumb: &Image, near: Option<IRect>) {
+    let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    toast::show_for(title, &format!("{why} It's in {folder} instead."), Some(thumb), near, toast::Click::Reveal(path), toast::ATTENTION_MS);
 }
 
 fn job_done(job: Job) {
@@ -651,15 +908,29 @@ fn job_done(job: Job) {
             drop(img);
             match (ok, saved) {
                 (false, _) => toast::show("Couldn't copy", "Another app is holding the clipboard. Try again.", Some(&thumb), near, toast::Click::None),
-                (true, Some(Ok(path))) => notify("Copied and saved · click to show", &file_label(&path), Some(&thumb), near, toast::Click::Reveal(path)),
+                (true, Some(Ok(Kept { path, instead_of: None }))) => {
+                    notify("Copied and saved · click to show", &file_label(&path), Some(&thumb), near, toast::Click::Reveal(path))
+                }
+                (true, Some(Ok(Kept { path, instead_of: Some(why) }))) => {
+                    saved_elsewhere("Copied, and saved somewhere else · click to show", &why, path, &thumb, near)
+                }
                 (true, Some(Err(e))) => toast::show("Copied, but not saved", &e, Some(&thumb), near, toast::Click::None),
                 (true, None) => notify("Copied to clipboard", "Paste it anywhere with Ctrl+V", Some(&thumb), near, toast::Click::None),
             }
         }
-        Job::Saved { result: Ok(path), thumb, near } => {
+        Job::Saved { result: Ok(Kept { path, instead_of: None }), thumb, near } => {
             notify("Saved · click to show", &file_label(&path), Some(&thumb), near, toast::Click::Reveal(path));
         }
-        Job::Saved { result: Err(e), thumb, near } => toast::show("Couldn't save", &e, Some(&thumb), near, toast::Click::None),
+        Job::Saved { result: Ok(Kept { path, instead_of: Some(why) }), thumb, near } => {
+            saved_elsewhere("Saved somewhere else · click to show", &why, path, &thumb, near);
+        }
+        Job::Saved { result: Err((e, img)), thumb, near } => {
+            // Nowhere would take it, the spare folders included. It's held by the popup for as
+            // long as that shows, and a click saves it somewhere of the user's choosing.
+            drop(thumb);
+            offer_to_save_elsewhere("Couldn't save \u{00B7} click to choose where", &e, std::rc::Rc::new(img), near);
+        }
+        Job::Crashed => crate::crash::report("The capture"),
         Job::Ocr { result: Ok(text), near } if text.trim().is_empty() => {
             toast::show("No text found", "Try a larger selection, or text with more contrast.", None, near, toast::Click::None);
         }
@@ -731,6 +1002,18 @@ fn start_delayed(cmd: Command) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match crate::crash::guard(|| unsafe { handle_message(hwnd, msg, wp, lp) }) {
+        Some(result) => result,
+        None => {
+            // Whatever that message was for is lost. The tray icon, the shortcuts and anything
+            // else that's open carry on, and nothing was closed: it's said as it is.
+            crate::crash::report_caught();
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_HOTKEY => {
@@ -765,7 +1048,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             crate::update::WM_UPDATE => {
-                crate::update::on_message(lp);
+                crate::update::on_message();
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TRAY_CLICK_TIMER => {
@@ -776,13 +1059,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_OVERLAY_DONE => {
-                let done: Finished = take_boxed(lp);
-                finish(done);
+                if let Some(done) = FINISHED.take() {
+                    finish(done);
+                }
                 LRESULT(0)
             }
             WM_JOB_DONE => {
-                let job: Job = take_boxed(lp);
-                job_done(job);
+                if let Some(job) = JOBS.take() {
+                    job_done(job);
+                }
                 LRESULT(0)
             }
             WM_COPYDATA => {
@@ -800,7 +1085,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_SNIP_KEY => {
-                let () = take_boxed(lp);
                 run(Command::Region);
                 LRESULT(0)
             }
@@ -824,5 +1108,150 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of this test's own, emptied first and removed when the test is done.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("prism-app-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const PNG: &[u8] = b"not really a picture";
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_never_written_over() {
+        let folder = Folder::new("names");
+        let first = write_new(&folder.0, "Shot", "png", b"first").unwrap();
+        let second = write_new(&folder.0, "Shot", "png", b"second").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(files_in(&folder.0), ["Shot (2).png", "Shot.png"]);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        // A gap left by a deleted file is filled, and still nothing is written over.
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(write_new(&folder.0, "Shot", "png", b"third").unwrap(), first);
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_capture_is_saved_where_it_is_meant_to_go() {
+        let folder = Folder::new("meant");
+        let never = || -> Vec<PathBuf> { panic!("the spare folders aren't looked up when the save works") };
+        let kept = save_or_keep(PNG, (640, 480), &Err((folder.0.join("made on the way"), "Shot {w}x{h}".into())), never).unwrap();
+        assert_eq!(kept, Kept { path: folder.0.join("made on the way").join("Shot 640x480.png"), instead_of: None });
+        assert_eq!(std::fs::read(&kept.path).unwrap(), PNG);
+        // A file the user chose is replaced, as they were asked.
+        let chosen = folder.0.join("chosen.png");
+        std::fs::write(&chosen, b"older").unwrap();
+        let kept = save_or_keep(PNG, (1, 1), &Ok(chosen.clone()), Vec::new).unwrap();
+        assert_eq!(kept, Kept { path: chosen.clone(), instead_of: None });
+        assert_eq!(std::fs::read(&chosen).unwrap(), PNG);
+    }
+
+    #[test]
+    fn a_capture_that_cannot_go_where_it_is_meant_to_is_kept_in_a_spare_folder() {
+        let folder = Folder::new("spare");
+        // A file where the folder should be: nothing can be saved "inside" it.
+        let blocked = folder.0.join("not a folder");
+        std::fs::write(&blocked, b"in the way").unwrap();
+        let spare = folder.0.join("spare");
+        // The first spare is no better, so the second is used.
+        let kept = save_or_keep(PNG, (640, 480), &Err((blocked.clone(), "Shot".into())), || vec![blocked.join("deeper"), spare.clone()]).unwrap();
+        assert_eq!(kept.path, spare.join("Shot.png"));
+        assert!(kept.instead_of.as_deref().is_some_and(|why| why.contains("not a folder")), "{:?}", kept.instead_of);
+        assert_eq!(std::fs::read(&kept.path).unwrap(), PNG);
+        // The same for a file the user chose, which keeps the name they gave it.
+        let kept = save_or_keep(PNG, (1, 1), &Ok(blocked.join("Diagram.png")), || vec![spare.clone()]).unwrap();
+        assert_eq!(kept.path, spare.join("Diagram.png"));
+        assert!(kept.instead_of.is_some());
+        // With nowhere at all to put it, the reason it couldn't go where it was meant to comes back.
+        let lost = save_or_keep(PNG, (1, 1), &Err((blocked.clone(), "Shot".into())), || vec![blocked.join("deeper")]);
+        assert!(lost.is_err_and(|why| why.contains("not a folder")));
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"in the way", "what was in the way is left alone");
+    }
+
+    #[test]
+    fn the_folder_that_failed_is_not_tried_again_as_a_spare() {
+        let spares = spare_dirs(&crate::util::default_save_dir());
+        assert!(!spares.contains(&crate::util::default_save_dir()));
+        assert!(spares.iter().any(|dir| dir.ends_with(UNSAVED_FOLDER)));
+        assert_eq!(spare_dirs(Path::new("Z:\\somewhere else")).len(), 2);
+    }
+
+    fn app(path: PathBuf, settings: Settings) -> App {
+        App { hwnd: HWND::default(), settings, path, mtime: None, writable: true, taskbar_created: 0 }
+    }
+
+    #[test]
+    fn how_windows_was_set_is_on_the_disk_before_its_keys_are_taken() {
+        let dir = Folder::new("note");
+        let path = dir.0.join("settings.json");
+        let mut a = app(path.clone(), Settings { replace_snipping: true, ..Settings::default() });
+        assert!(a.note_keys_before());
+        let noted = a.settings.keys_before.expect("a note");
+        // It's what the uninstaller would find if Prism stopped right now.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(keys_held(&on_disk).flatten().and_then(|settings| settings.keys_before), Some(noted));
+
+        // Taken again, as on every start, the first note stands: by then Windows is as Prism
+        // set it, which is not what to put back.
+        let first = prism_core::settings::KeysBefore { print_screen: Some(1), win_s_off: false };
+        a.settings.keys_before = Some(first);
+        assert!(a.note_keys_before());
+        assert_eq!(a.settings.keys_before, Some(first));
+    }
+
+    #[test]
+    fn keys_are_not_taken_when_the_note_cannot_be_saved() {
+        // Nowhere to write it.
+        let dir = Folder::new("no-note");
+        let mut a = app(dir.0.join("no such folder").join("settings.json"), Settings { replace_snipping: true, ..Settings::default() });
+        assert!(!a.note_keys_before());
+        assert_eq!(a.settings.keys_before, None, "nothing was taken, so there's nothing to put back");
+        // A settings file with an error in it is left as its owner wrote it, so there's nowhere
+        // for the note to go either.
+        let mut a = app(dir.0.join("settings.json"), Settings { replace_snipping: true, ..Settings::default() });
+        a.writable = false;
+        assert!(!a.note_keys_before());
+        assert_eq!(a.settings.keys_before, None);
+        assert!(!dir.0.join("settings.json").exists());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_not_taken_for_holding_no_keys() {
+        // Broken: there's no telling, which the uninstaller has to hear.
+        assert!(keys_held("{ nope").is_none());
+        // Never took them.
+        assert_eq!(keys_held(&Settings::default().to_json()), Some(None));
+        assert_eq!(keys_held(r#"{"schema_version": 2, "replace_snipping": true}"#), Some(None), "the switch is on, but nothing was taken yet");
+        // Took them, and noted how Windows was set.
+        let held = Settings { replace_snipping: true, keys_before: Some(prism_core::settings::KeysBefore::ASSUMED), ..Settings::default() };
+        assert_eq!(keys_held(&held.to_json()), Some(Some(held)));
+        // A file from before the note was kept counts as holding them.
+        let old = keys_held(r#"{"schema_version": 1, "replace_snipping": true}"#).flatten();
+        assert!(old.is_some_and(|settings| settings.keys_before.is_some()));
     }
 }

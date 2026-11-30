@@ -1,6 +1,8 @@
 //! Small Win32 helpers shared across the host.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, GetMonitorInfoW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -32,23 +34,48 @@ impl SendHwnd {
     pub fn get(self) -> HWND {
         HWND(self.0 as *mut _)
     }
-    /// Post a boxed value; the receiver takes it back with [`take_boxed`].
-    pub fn post_boxed<T: Send + 'static>(self, message: u32, wparam: usize, value: T) {
-        let ptr = Box::into_raw(Box::new(value));
-        let ok = unsafe { PostMessageW(Some(self.get()), message, WPARAM(wparam), LPARAM(ptr as isize)) };
-        if ok.is_err() {
-            // The window is gone; free the value instead of leaking it.
-            drop(unsafe { Box::from_raw(ptr) });
-        }
+    /// Post a message that carries nothing. False if the window has gone.
+    pub fn post(self, message: u32) -> bool {
+        unsafe { PostMessageW(Some(self.get()), message, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 }
 
-/// Take back a value sent with [`SendHwnd::post_boxed`].
-///
-/// # Safety
-/// `lparam` must come from `post_boxed` with the same `T`, and be taken exactly once.
-pub unsafe fn take_boxed<T>(lparam: LPARAM) -> T {
-    *unsafe { Box::from_raw(lparam.0 as *mut T) }
+/// Values on their way to a window's thread. A value waits here and the window is posted a plain
+/// message telling it to look, so nothing crosses as a raw pointer in the message: a value for
+/// a window that has gone is dropped rather than leaked, and a message from anywhere else finds
+/// nothing to take instead of having its number read as a pointer.
+pub struct Mailbox<T>(Mutex<VecDeque<T>>);
+
+impl<T: Send> Mailbox<T> {
+    pub const fn new() -> Self {
+        Mailbox(Mutex::new(VecDeque::new()))
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<T>> {
+        // A panic elsewhere while this was held leaves the queue itself intact.
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Leave `value` for the window and tell it with `message`. Each message stands for one
+    /// value, which the window takes with [`Mailbox::take`].
+    pub fn post(&self, to: SendHwnd, message: u32, value: T) {
+        // Held from leaving the value to sending the message. Otherwise another thread's value
+        // could arrive in between, and it would be that one taken back below, with this one
+        // left for the other thread's message to find.
+        let mut waiting = self.waiting();
+        waiting.push_back(value);
+        // Nobody will come for it if the message can't be sent. Taking it back keeps a value
+        // for every message that was.
+        let unsent = if to.post(message) { None } else { waiting.pop_back() };
+        drop(waiting);
+        drop(unsent);
+    }
+
+    /// The value the message that just arrived stands for, oldest first. `None` if the message
+    /// didn't come from [`Mailbox::post`].
+    pub fn take(&self) -> Option<T> {
+        self.waiting().pop_front()
+    }
 }
 
 pub fn known_folder(id: &GUID, create: bool) -> Option<PathBuf> {
@@ -61,25 +88,81 @@ pub fn known_folder(id: &GUID, create: bool) -> Option<PathBuf> {
     }
 }
 
-/// Whether this copy is the portable one: its file name says so, as in `Prism-1.0.0-Portable.exe`.
-pub fn is_portable() -> bool {
-    std::env::current_exe().ok().and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase())).is_some_and(|stem| stem.contains("portable"))
+/// Whether the copy at `exe` is a portable one: its file name says so, as in
+/// `Prism-1.0.0-Portable.exe`.
+fn portable_name(exe: &Path) -> bool {
+    exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).is_some_and(|stem| stem.contains("portable"))
 }
 
-/// Where settings live, created if needed. The portable copy keeps them in a "Prism settings"
-/// folder beside itself, so it leaves nothing in the user's profile. Otherwise it's
-/// `%APPDATA%\Prism`.
-pub fn data_dir() -> PathBuf {
-    if is_portable() {
-        if let Some(beside) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.join(format!("{APP_NAME} settings")))) {
-            let _ = std::fs::create_dir_all(&beside);
-            return beside;
-        }
+/// Whether this copy is the portable one.
+pub fn is_portable() -> bool {
+    std::env::current_exe().is_ok_and(|exe| portable_name(&exe))
+}
+
+/// Where the copy of Prism at `exe` keeps its settings. A portable copy keeps them in a "Prism
+/// settings" folder beside itself, so it leaves nothing in the user's profile. Any other copy
+/// uses `%APPDATA%\Prism`.
+pub fn data_dir_of(exe: &Path) -> PathBuf {
+    if portable_name(exe)
+        && let Some(folder) = exe.parent()
+    {
+        return folder.join(format!("{APP_NAME} settings"));
     }
-    let base = known_folder(&FOLDERID_RoamingAppData, false).unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(APP_NAME);
+    known_folder(&FOLDERID_RoamingAppData, false).unwrap_or_else(std::env::temp_dir).join(APP_NAME)
+}
+
+/// Whether two copies of Prism, by where their exes are, keep their settings in the same place.
+pub fn share_settings(one: &Path, other: &Path) -> bool {
+    data_dir_of(one).to_string_lossy().eq_ignore_ascii_case(&data_dir_of(other).to_string_lossy())
+}
+
+/// Where this copy's settings live (see [`data_dir_of`]). The folder may not be there yet:
+/// [`data_dir`] makes it.
+pub fn data_dir_path() -> PathBuf {
+    data_dir_of(&std::env::current_exe().unwrap_or_default())
+}
+
+/// Where settings live, created if needed.
+pub fn data_dir() -> PathBuf {
+    let dir = data_dir_path();
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Write `bytes` to `path` so that it's either all there or the file is as it was: into a file
+/// beside it first, which then takes its place in one step. Losing power, or the disk filling
+/// up, part-way can't leave half a file.
+///
+/// One case falls short of that. If the new file is written whole but can't take the old one's
+/// place, because something else has the old one open in a way that stops it being replaced,
+/// the old one is written over where it is. That isn't all-or-nothing, but by then the choice
+/// is that or not saving at all, and there's known to be room on the disk.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = temporary_beside(path);
+    let written = std::fs::File::create(&temporary).and_then(|mut file| {
+        file.write_all(bytes)?;
+        // On the disk before it replaces the real file, not just on its way there.
+        file.sync_all()
+    });
+    let result = written.and_then(|_| {
+        // On Windows a rename replaces the file that's there in one step.
+        std::fs::rename(&temporary, path).or_else(|not_replaced| std::fs::write(path, bytes).map_err(|_| not_replaced))
+    });
+    // Still there unless it took the real file's place.
+    let _ = std::fs::remove_file(&temporary);
+    result
+}
+
+/// A name beside `path` for a file on its way to replacing it. No two are the same: not from
+/// another copy of Prism, and not from two threads of this one saving the same file at once,
+/// which would otherwise write into each other's.
+fn temporary_beside(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let turn = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}-{turn}.tmp", std::process::id()));
+    path.with_file_name(name)
 }
 
 /// The system Screenshots folder (Pictures\Screenshots), falling back to Pictures.
@@ -184,5 +267,101 @@ pub fn force_foreground(hwnd: HWND) {
         if attached {
             let _ = windows::Win32::System::Threading::AttachThreadInput(me, fg_thread, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const SHARE_READ: u32 = 1;
+    const SHARE_WRITE: u32 = 2;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("prism-util-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_is_replaced_whole_and_nothing_is_left_beside_it() {
+        let dir = folder("whole");
+        let file = dir.join("settings.json");
+        write_atomic(&file, b"first").unwrap();
+        write_atomic(&file, b"second, and longer").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second, and longer");
+        assert_eq!(names(&dir), ["settings.json"]);
+        // Nowhere to write: the failure is reported, and nothing is left behind.
+        assert!(write_atomic(&dir.join("no such folder").join("settings.json"), b"x").is_err());
+        assert_eq!(names(&dir), ["settings.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_are_told_apart_by_where_they_keep_their_settings() {
+        let installed = Path::new(r"C:\Users\someone\AppData\Local\Programs\Prism\prism.exe");
+        let built = Path::new(r"D:\src\prism\target\release\prism.exe");
+        let portable = Path::new(r"D:\Tools\Prism-1.2.0-Portable.exe");
+        // Anything that isn't portable uses the one folder in the profile.
+        assert!(share_settings(installed, built));
+        // A portable copy keeps its own, beside itself.
+        assert_eq!(data_dir_of(portable), Path::new(r"D:\Tools\Prism settings"));
+        assert!(!share_settings(portable, installed));
+        // Another version in the same folder shares them, however the path is spelt.
+        assert!(share_settings(portable, Path::new(r"d:\tools\Prism-1.3.0-Portable.exe")));
+        assert!(!share_settings(portable, Path::new(r"D:\Other\Prism-1.2.0-Portable.exe")));
+        // Mid-update, the copy that's running has been renamed out of the way.
+        assert!(share_settings(portable, Path::new(r"D:\Tools\Prism-1.2.0-Portable.exe.old")));
+    }
+
+    #[test]
+    fn each_save_writes_to_a_file_of_its_own_first() {
+        let file = Path::new("C:\\somewhere\\settings.json");
+        let (one, other) = (temporary_beside(file), temporary_beside(file));
+        assert_ne!(one, other);
+        for temporary in [one, other] {
+            assert_eq!(temporary.parent(), file.parent(), "beside it, so that taking its place is one step");
+            assert_ne!(temporary, file);
+        }
+    }
+
+    #[test]
+    fn a_value_is_taken_back_when_its_message_cannot_be_sent() {
+        let mailbox = Mailbox::<u32>::new();
+        // No such window: handles are never odd.
+        mailbox.post(SendHwnd(0x7fff_fff1), windows::Win32::UI::WindowsAndMessaging::WM_NULL, 7);
+        assert_eq!(mailbox.take(), None);
+    }
+
+    #[test]
+    fn a_file_something_else_has_open_is_still_saved_if_it_can_be() {
+        let dir = folder("held");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, b"as it was").unwrap();
+        {
+            // Open the way an editor or a sync tool might have it: others may read and write it,
+            // but not replace or delete it.
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ | SHARE_WRITE).open(&file).unwrap();
+            write_atomic(&file, b"new").unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            assert_eq!(names(&dir), ["settings.json"]);
+        }
+        {
+            // Open so that nothing else may write to it at all: it can't be saved, and it's
+            // left exactly as it was.
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&file).unwrap();
+            assert!(write_atomic(&file, b"newer").is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            assert_eq!(names(&dir), ["settings.json"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,8 +35,9 @@ const GEIST_FACE: &str = "Geist";
 fn load_geist() -> bool {
     use windows::Win32::Graphics::Gdi::AddFontMemResourceEx;
     GEIST.iter().all(|(data, _)| {
+        // Windows writes how many fonts it took here, though the binding calls it read-only.
         let mut count = 0u32;
-        let handle = unsafe { AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count) };
+        let handle = unsafe { AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &raw mut count) };
         !handle.is_invalid() && count > 0
     })
 }
@@ -84,13 +85,16 @@ pub fn ui_face() -> &'static str {
     })
 }
 
+/// A piece of text as drawn: the words, their size in pixels, and their weight.
+type Drawn = (String, u32, u32);
+
 pub struct GdiText {
     dc: HDC,
     face: &'static str,
     fonts: RefCell<HashMap<(u32, u32), HFONT>>,
-    cache: RefCell<HashMap<(String, u32, u32), std::rc::Rc<TextMask>>>,
+    cache: RefCell<HashMap<Drawn, std::rc::Rc<TextMask>>>,
     /// Sizes already measured: a page of text is measured many times a frame.
-    sizes: RefCell<HashMap<(String, u32, u32), (i32, i32)>>,
+    sizes: RefCell<HashMap<Drawn, (i32, i32)>>,
 }
 
 /// The weight `bold` has always meant here.

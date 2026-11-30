@@ -2,9 +2,14 @@
 1 ICON "app.ico"
 1 24 "app.manifest"
 
+// The version is Cargo.toml's: build.rs passes its three numbers in.
+#define AS_TEXT_(x) #x
+#define AS_TEXT(x) AS_TEXT_(x)
+#define VERSION_TEXT AS_TEXT(VERSION_MAJOR) "." AS_TEXT(VERSION_MINOR) "." AS_TEXT(VERSION_PATCH)
+
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION VERSION_MAJOR,VERSION_MINOR,VERSION_PATCH,0
+PRODUCTVERSION VERSION_MAJOR,VERSION_MINOR,VERSION_PATCH,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,8 +19,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Prism"
       VALUE "ProductName", "Prism"
-      VALUE "FileVersion", "0.1.0"
-      VALUE "ProductVersion", "0.1.0"
+      VALUE "FileVersion", VERSION_TEXT
+      VALUE "ProductVersion", VERSION_TEXT
       VALUE "OriginalFilename", "prism.exe"
     END
   END

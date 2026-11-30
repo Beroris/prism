@@ -22,7 +22,9 @@ fn copy_truncated(dst: &mut [u16], text: &str) {
 pub fn app_icon(cx: i32, cy: i32) -> HICON {
     unsafe {
         let module = GetModuleHandleW(None).unwrap_or_default();
-        LoadImageW(Some(module.into()), PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
+        // Not a pointer to a name: the icon is resource number 1, which Windows takes this way.
+        let first = PCWSTR(std::ptr::without_provenance(1));
+        LoadImageW(Some(module.into()), first, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
     }
 }
 
@@ -151,17 +153,19 @@ fn follow_system_theme(hwnd: HWND) {
     type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
     type AllowDarkModeForWindow = unsafe extern "system" fn(HWND, i32) -> i32;
     type FlushMenuThemes = unsafe extern "system" fn();
+    /// How Windows hands back a function it only knows by number: with no say on what it takes.
+    type Unnamed = unsafe extern "system" fn() -> isize;
     unsafe {
         let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else { return };
         let by_number = |n: usize| GetProcAddress(uxtheme, PCSTR(n as *const u8));
         if let Some(f) = by_number(135) {
-            std::mem::transmute::<_, SetPreferredAppMode>(f)(1);
+            std::mem::transmute::<Unnamed, SetPreferredAppMode>(f)(1);
         }
         if let Some(f) = by_number(133) {
-            std::mem::transmute::<_, AllowDarkModeForWindow>(f)(hwnd, 1);
+            std::mem::transmute::<Unnamed, AllowDarkModeForWindow>(f)(hwnd, 1);
         }
         if let Some(f) = by_number(136) {
-            std::mem::transmute::<_, FlushMenuThemes>(f)();
+            std::mem::transmute::<Unnamed, FlushMenuThemes>(f)();
         }
     }
 }

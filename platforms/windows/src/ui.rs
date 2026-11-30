@@ -155,6 +155,9 @@ pub fn dashed_rect(pm: &mut PixmapMut, r: IRect, c: Rgba, scale: f32) {
 }
 
 /// Draw text with its top-left at (x, y).
+// The words, how they're set, where and in what colour: clearer in a row at each call than
+// bundled up first.
+#[allow(clippy::too_many_arguments)]
 pub fn text(pm: &mut PixmapMut, t: &GdiText, s: &str, px: f32, bold: bool, x: i32, y: i32, c: Rgba) {
     if let Some(m) = t.mask(s, px, bold) {
         blend_mask(pm, x, y, &m, c);
@@ -175,24 +178,32 @@ pub enum Btn {
 }
 
 impl Btn {
-    pub fn tooltip(self, keys: &prism_core::doc::ToolKeys) -> String {
+    /// What the button is called, what does the same from the keyboard or mouse, and anything
+    /// more worth knowing about it.
+    pub fn says(self, keys: &prism_core::doc::ToolKeys) -> (&'static str, String, &'static str) {
         match self {
-            Btn::Tool(Tool::Select) => format!("{}  {}   Shift+drag for a new region", Tool::Select.label(), keys.key(Tool::Select)),
-            Btn::Tool(Tool::Highlighter) => format!(
-                "{}  {}   Start on a word to snap to it, hold Shift or Ctrl not to",
-                Tool::Highlighter.label(),
-                keys.key(Tool::Highlighter)
-            ),
-            Btn::Tool(t) => format!("{}  {}", t.label(), keys.key(t)),
-            Btn::Color => "Colour  1–8".into(),
-            Btn::Width => "Size  scroll wheel".into(),
-            Btn::Undo => "Undo  Ctrl+Z".into(),
-            Btn::Redo => "Redo  Ctrl+Y".into(),
-            Btn::Ocr => "Copy text  O".into(),
-            Btn::Save => "Save  Ctrl+S".into(),
-            Btn::Copy => "Copy  Ctrl+C".into(),
-            Btn::Close => "Close  Esc".into(),
+            Btn::Tool(t) => {
+                let more = match t {
+                    Tool::Select => "Shift+drag for a new region",
+                    Tool::Highlighter => "Start on a word to snap to it, hold Shift or Ctrl not to",
+                    _ => "",
+                };
+                (t.label(), keys.key(t).to_string(), more)
+            }
+            Btn::Color => ("Colour", "1–8".into(), ""),
+            Btn::Width => ("Size", "scroll wheel".into(), ""),
+            Btn::Undo => ("Undo", "Ctrl+Z".into(), ""),
+            Btn::Redo => ("Redo", "Ctrl+Y".into(), ""),
+            Btn::Ocr => ("Copy text", "O".into(), ""),
+            Btn::Save => ("Save", "Ctrl+S".into(), ""),
+            Btn::Copy => ("Copy", "Ctrl+C".into(), ""),
+            Btn::Close => ("Close", "Esc".into(), ""),
         }
+    }
+
+    pub fn tooltip(self, keys: &prism_core::doc::ToolKeys) -> String {
+        let (name, key, more) = self.says(keys);
+        if more.is_empty() { format!("{name}  {key}") } else { format!("{name}  {key}   {more}") }
     }
 }
 
@@ -574,10 +585,10 @@ pub fn swatch(pm: &mut PixmapMut, r: IRect, c: Rgba, selected: bool, scale: f32)
         pm.fill_path(&path, &solid(c), FillRule::Winding, Transform::identity(), None);
         pm.stroke_path(&path, &solid(Rgba { r: 255, g: 255, b: 255, a: 0x40 }), &stroke_of(1.0), Transform::identity(), None);
     }
-    if selected {
-        if let Some(path) = PathBuilder::from_circle(cx, cy, rad + 2.5 * scale) {
-            pm.stroke_path(&path, &solid(FG), &stroke_of(1.6 * scale), Transform::identity(), None);
-        }
+    if selected
+        && let Some(path) = PathBuilder::from_circle(cx, cy, rad + 2.5 * scale)
+    {
+        pm.stroke_path(&path, &solid(FG), &stroke_of(1.6 * scale), Transform::identity(), None);
     }
 }
 

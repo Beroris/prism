@@ -5,7 +5,9 @@ use crate::color::Rgba;
 use crate::doc::{Style, Tool, ToolKeys};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// 2 added `keys_before`. A file from version 1 with Replace Snipping Tool on had taken the keys
+/// without noting how Windows was set: see `Settings::sanitize`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -123,6 +125,23 @@ impl FinishKey {
     }
 }
 
+/// How Windows' own shortcut settings were before Prism took Snipping Tool's keys, so handing
+/// them back, or uninstalling, leaves Windows as it was found rather than at its defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysBefore {
+    /// Windows' "Use the Print screen key to open Snipping Tool" setting: its value, or `None`
+    /// if it had never been set.
+    pub print_screen: Option<u32>,
+    /// Whether Explorer was already leaving the Win+S shortcuts alone.
+    pub win_s_off: bool,
+}
+
+impl KeysBefore {
+    /// What versions before 2 put back, having noted nothing: Print Screen opens Snipping Tool,
+    /// and Explorer has its Win+S shortcuts.
+    pub const ASSUMED: KeysBefore = KeysBefore { print_screen: Some(1), win_s_off: false };
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
@@ -225,6 +244,9 @@ pub struct Settings {
     /// While `replace_snipping` is on, Win+S opens Windows Search. Taking Win+Shift+S from
     /// Windows turns off Win+S along with it, so Prism opens Search itself unless this is off.
     pub win_s_search: bool,
+    /// Set while Prism holds Snipping Tool's shortcuts: how Windows was set before it took them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys_before: Option<KeysBefore>,
     /// The welcome has been seen, so it doesn't open again. A settings file from before the
     /// welcome existed counts as seen: only someone new gets it.
     #[serde(default = "seen")]
@@ -268,6 +290,7 @@ impl Default for Settings {
             printscreen_prompted: false,
             replace_snipping: false,
             win_s_search: true,
+            keys_before: None,
             onboarded: false,
             check_updates: true,
             accent: Accent::Windows,
@@ -309,6 +332,12 @@ impl Settings {
 
     /// Repair values that parse but can't be used.
     fn sanitize(&mut self) {
+        // Version 1 took the keys without noting how Windows was set, and always gave them back
+        // the same way. Carry that on for a takeover it made.
+        if self.schema_version < 2 && self.replace_snipping && self.keys_before.is_none() {
+            self.keys_before = Some(KeysBefore::ASSUMED);
+        }
+        self.schema_version = self.schema_version.max(SCHEMA_VERSION);
         if self.palette.is_empty() {
             self.palette = Rgba::DEFAULT_PALETTE.to_vec();
         }
@@ -412,6 +441,26 @@ mod tests {
         assert!(s.onboarded, "a file from before the welcome counts as seen");
         let Loaded::Ok(s) = Settings::load(Some(r#"{"onboarded": false}"#)) else { panic!() };
         assert!(!s.onboarded);
+    }
+
+    #[test]
+    fn a_takeover_remembers_how_windows_was() {
+        // Round trip, with the setting never set and with it set.
+        for before in [KeysBefore { print_screen: None, win_s_off: true }, KeysBefore { print_screen: Some(0), win_s_off: false }] {
+            let s = Settings { replace_snipping: true, keys_before: Some(before), ..Settings::default() };
+            assert_eq!(Settings::load(Some(&s.to_json())), Loaded::Ok(s));
+        }
+        // Nothing held: nothing written.
+        assert!(!Settings::default().to_json().contains("keys_before"));
+        // A version 1 file that had taken the keys gives them back as version 1 did.
+        let Loaded::Ok(s) = Settings::load(Some(r#"{"schema_version": 1, "replace_snipping": true}"#)) else { panic!() };
+        assert_eq!((s.keys_before, s.schema_version), (Some(KeysBefore::ASSUMED), SCHEMA_VERSION));
+        // One that hadn't has nothing to give back.
+        let Loaded::Ok(s) = Settings::load(Some(r#"{"schema_version": 1, "replace_snipping": false}"#)) else { panic!() };
+        assert_eq!((s.keys_before, s.schema_version), (None, SCHEMA_VERSION));
+        // A current file with the switch on and nothing noted hasn't taken them yet.
+        let Loaded::Ok(s) = Settings::load(Some(r#"{"schema_version": 2, "replace_snipping": true}"#)) else { panic!() };
+        assert_eq!(s.keys_before, None);
     }
 
     #[test]

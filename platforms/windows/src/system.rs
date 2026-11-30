@@ -3,7 +3,9 @@
 //! standard dialogs.
 
 use crate::util::{APP_NAME, wide, wide_path};
+use prism_core::settings::KeysBefore;
 use std::path::{Path, PathBuf};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Registry::{
@@ -75,26 +77,67 @@ pub fn set_autostart(on: bool) {
     }
 }
 
-/// Whether Windows sends Print Screen to Snipping Tool. Missing means on: that has been the
-/// Windows 11 default since 2023.
-pub fn snipping_owns_printscreen() -> bool {
+/// Windows' "Use the Print screen key to open Snipping Tool" setting as it stands: its value,
+/// or `None` if it has never been set.
+fn printscreen_setting() -> Option<u32> {
     match read_value(KEYBOARD_KEY, SNIP_VALUE) {
-        Some((ty, b)) if ty == REG_DWORD && b.len() >= 4 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != 0,
-        Some(_) => true,
+        Some((ty, b)) if ty == REG_DWORD && b.len() >= 4 => Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        _ => None,
+    }
+}
+
+/// Whether Windows sends Print Screen to Snipping Tool. Never set means on from Windows 11:
+/// that has been its default since 2023.
+pub fn snipping_owns_printscreen() -> bool {
+    match printscreen_setting() {
+        Some(value) => value != 0,
         None => windows_build() >= 22000,
     }
 }
 
-/// Give Print Screen to Snipping Tool (`true`) or take it back (`false`).
-pub fn set_snipping_printscreen(snipping: bool) -> bool {
+/// Set the Print Screen setting to `value`, or take it away again (`None`).
+fn set_printscreen_setting(value: Option<u32>) -> bool {
     let Some(key) = open_key(KEYBOARD_KEY, KEY_SET_VALUE) else { return false };
     let name = wide(SNIP_VALUE);
-    let value = (snipping as u32).to_le_bytes();
-    let ok = unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), Some(0), REG_DWORD, Some(&value)).is_ok() };
+    let ok = unsafe {
+        match value {
+            Some(value) => RegSetValueExW(key, PCWSTR(name.as_ptr()), Some(0), REG_DWORD, Some(&value.to_le_bytes())).is_ok(),
+            // Already gone is as good as taken away.
+            None => RegDeleteValueW(key, PCWSTR(name.as_ptr())).is_ok() || printscreen_setting().is_none(),
+        }
+    };
     unsafe {
         let _ = RegCloseKey(key);
     }
     ok
+}
+
+/// How Windows' Print Screen and Win+S settings are right now: what to note before taking them.
+pub fn snipping_keys_now() -> KeysBefore {
+    KeysBefore { print_screen: printscreen_setting(), win_s_off: explorer_s_keys_off() }
+}
+
+/// Take Print Screen and the Win+S keys from Windows for Prism. This changes Windows' settings
+/// and keeps no record of how they were: the caller has noted that already (see
+/// [`snipping_keys_now`]), somewhere it will still be found if Prism stops straight after.
+/// Returns false if Windows' settings couldn't be changed.
+pub fn take_snipping_keys() -> bool {
+    let print_screen = set_printscreen_setting(Some(0));
+    let win_s = set_explorer_s_keys_off(true);
+    print_screen && win_s
+}
+
+/// Put Windows' Print Screen and Win+S settings back as `before` has them, and forget it. With
+/// nothing noted, Prism never took them and nothing is touched. Returns false if a setting
+/// couldn't be put back, in which case `before` is kept for another try.
+pub fn give_back_snipping_keys(before: &mut Option<KeysBefore>) -> bool {
+    let Some(was) = *before else { return true };
+    let print_screen = set_printscreen_setting(was.print_screen);
+    let win_s = set_explorer_s_keys_off(was.win_s_off);
+    if print_screen && win_s {
+        *before = None;
+    }
+    print_screen && win_s
 }
 
 /// The letters whose Win shortcuts Explorer leaves alone, as a string such as "SV".
@@ -114,14 +157,8 @@ fn with_letter(letters: &str, letter: char, on: bool) -> String {
 /// opens Snipping Tool and Prism can register the key, even over admin windows. Or let Explorer
 /// have them again (`false`). Explorer reads this when it starts, so it takes effect at the next
 /// sign-in or Explorer restart.
-pub fn set_explorer_s_keys_off(off: bool) -> bool {
-    let now = read_value(ADVANCED_KEY, DISABLED_HOTKEYS)
-        .filter(|(ty, _)| *ty == REG_SZ)
-        .map(|(_, b)| {
-            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-            String::from_utf16_lossy(&units)
-        })
-        .unwrap_or_default();
+fn set_explorer_s_keys_off(off: bool) -> bool {
+    let now = disabled_hotkeys();
     let next = with_letter(&now, 'S', off);
     if next == now {
         return true;
@@ -143,13 +180,30 @@ pub fn set_explorer_s_keys_off(off: bool) -> bool {
     ok
 }
 
-fn windows_build() -> u32 {
-    read_value("Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber")
-        .and_then(|(_, b)| {
-            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-            String::from_utf16_lossy(&units).parse().ok()
-        })
-        .unwrap_or(0)
+/// The letters in Explorer's `DisabledHotkeys`, or none if it isn't set.
+fn disabled_hotkeys() -> String {
+    read_string(ADVANCED_KEY, DISABLED_HOTKEYS).unwrap_or_default()
+}
+
+/// Whether Explorer is leaving the Win+S shortcuts alone.
+fn explorer_s_keys_off() -> bool {
+    disabled_hotkeys().chars().any(|c| c.eq_ignore_ascii_case(&'S'))
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// The version Windows really is, whatever this exe's manifest says it knows of.
+    fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+}
+
+/// Windows' build number, such as 19045 for Windows 10 22H2 or 26100 for Windows 11 24H2. 0 if
+/// Windows won't say.
+pub fn windows_build() -> u32 {
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let mut info = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+        if unsafe { RtlGetVersion(&mut info) } == 0 { info.dwBuildNumber } else { 0 }
+    })
 }
 
 pub fn ask(hwnd: HWND, text: &str) -> bool {
@@ -173,7 +227,9 @@ fn folder_item(dir: &Path) -> Option<IShellItem> {
 }
 
 /// "Save as" for a PNG. Returns the chosen path.
-pub fn save_dialog(owner: HWND, dir: &Path, name: &str) -> Option<PathBuf> {
+/// Ask where to save a PNG. With no `owner` the dialog stands on its own, as it has to once
+/// the capture that would have owned it has closed.
+pub fn save_dialog(owner: Option<HWND>, dir: &Path, name: &str) -> Option<PathBuf> {
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let filter_name = wide("PNG image");
@@ -189,7 +245,7 @@ pub fn save_dialog(owner: HWND, dir: &Path, name: &str) -> Option<PathBuf> {
         }
         let opts = d.GetOptions().unwrap_or_default();
         let _ = d.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
-        d.Show(Some(owner)).ok()?;
+        d.Show(owner).ok()?;
         item_path(&d.GetResult().ok()?)
     }
 }
@@ -217,21 +273,6 @@ pub fn read_string(path: &str, name: &str) -> Option<String> {
     }
     let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
     Some(String::from_utf16_lossy(&units))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::with_letter;
-
-    #[test]
-    fn letters_keep_the_others() {
-        assert_eq!(with_letter("", 'S', true), "S");
-        assert_eq!(with_letter("V", 'S', true), "VS");
-        assert_eq!(with_letter("SV", 'S', true), "VS");
-        assert_eq!(with_letter("sV", 'S', false), "V");
-        assert_eq!(with_letter("S", 'S', false), "");
-        assert_eq!(with_letter("V", 'S', false), "V");
-    }
 }
 
 /// The accent colour set in Windows, in the shade Windows itself uses on a dark or light
@@ -304,4 +345,25 @@ fn luminance(c: prism_core::Rgba) -> f32 {
 /// WCAG contrast of `c` against white.
 fn contrast_on_white(c: prism_core::Rgba) -> f32 {
     1.05 / (luminance(c) + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_keep_the_others() {
+        assert_eq!(with_letter("", 'S', true), "S");
+        assert_eq!(with_letter("V", 'S', true), "VS");
+        assert_eq!(with_letter("SV", 'S', true), "VS");
+        assert_eq!(with_letter("sV", 'S', false), "V");
+        assert_eq!(with_letter("S", 'S', false), "");
+        assert_eq!(with_letter("V", 'S', false), "V");
+    }
+
+    #[test]
+    fn windows_says_which_build_it_is() {
+        // Every Windows this runs on is at least 10 (build 10240).
+        assert!(windows_build() >= 10240, "{}", windows_build());
+    }
 }
