@@ -494,6 +494,8 @@ pub fn run(cmd: Command) {
                 smoothing: s.smoothing,
                 live: s.live_capture,
                 preset,
+                // The overlay's panels are always dark.
+                accent: crate::system::accent(s.accent, true),
             };
             if !overlay::open(hwnd, opts) {
                 toast::show("Couldn't capture the screen", "Try again in a moment.", None, None, toast::Click::None);

@@ -233,3 +233,75 @@ mod tests {
         assert_eq!(with_letter("V", 'S', false), "V");
     }
 }
+
+/// The accent colour set in Windows, in the shade Windows itself uses on a dark or light
+/// background: a lighter step on dark, a deeper one on light, so it reads either way.
+pub fn windows_accent(dark: bool) -> Option<prism_core::Rgba> {
+    // Seven shades, lightest first, four bytes each (R, G, B, unused); the fourth is the colour
+    // as chosen.
+    if let Some((_, palette)) = read_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent","AccentPalette") {
+        let shade = |i: usize| palette.get(i * 4..i * 4 + 3).map(|c| prism_core::Rgba::rgb(c[0], c[1], c[2]));
+        if dark {
+            if let Some(c) = shade(1) {
+                return Some(c);
+            }
+        } else if let Some(deepest) = shade(6) {
+            // On white, the first shade deep enough for small text (4.5:1): the accent colours
+            // notes and hints as well as fills, and a pale accent's first dark step is faint.
+            return Some([4, 5].into_iter().filter_map(shade).find(|c| contrast_on_white(*c) >= 4.5).unwrap_or(deepest));
+        }
+    }
+    // Older builds: just the colour, as 0xAABBGGRR.
+    let (_, v) = read_value(r"Software\Microsoft\Windows\DWM","AccentColor")?;
+    let v = u32::from_le_bytes(v.get(..4)?.try_into().ok()?);
+    Some(prism_core::Rgba::rgb(v as u8, (v >> 8) as u8, (v >> 16) as u8))
+}
+
+/// Prism's accent for a dark or light background, as the setting asks.
+pub fn accent(choice: prism_core::settings::Accent, dark: bool) -> prism_core::Rgba {
+    use prism_core::settings::Accent;
+    let violet = if dark { prism_core::Rgba::rgb(0x8B, 0x5C, 0xF6) } else { prism_core::Rgba::rgb(0x7C, 0x3A, 0xED) };
+    match choice {
+        Accent::Violet => readable(violet, dark),
+        Accent::Windows => readable(windows_accent(dark).unwrap_or(violet), dark),
+    }
+}
+
+/// `c`, lightened on dark or deepened on light until small text in it reads on Prism's
+/// background (4.5:1). The accent colours notes and hints as well as fills.
+fn readable(c: prism_core::Rgba, dark: bool) -> prism_core::Rgba {
+    let (bg, toward) = if dark { (prism_core::Rgba::rgb(0x1B, 0x1B, 0x1D), 255.0) } else { (prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF), 0.0) };
+    let contrast = |a: prism_core::Rgba| {
+        let (x, y) = (luminance(a), luminance(bg));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    let step = |v: u8, k: f32| (v as f32 + (toward - v as f32) * k).round() as u8;
+    (0..=20)
+        .map(|i| i as f32 / 20.0)
+        .map(|k| prism_core::Rgba::rgb(step(c.r, k), step(c.g, k), step(c.b, k)))
+        .find(|m| contrast(*m) >= 4.5)
+        .unwrap_or(c)
+}
+
+/// Near black or white, whichever has more contrast on `c`: a pale Windows accent needs dark text.
+pub fn on_accent(c: prism_core::Rgba) -> prism_core::Rgba {
+    let dark = prism_core::Rgba::rgb(0x18, 0x18, 0x1B);
+    let l = luminance(c);
+    let on_white = 1.05 / (l + 0.05);
+    let on_dark = (l + 0.05) / (luminance(dark) + 0.05);
+    if on_dark > on_white { dark } else { prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF) }
+}
+
+/// WCAG relative luminance.
+fn luminance(c: prism_core::Rgba) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast of `c` against white.
+fn contrast_on_white(c: prism_core::Rgba) -> f32 {
+    1.05 / (luminance(c) + 0.05)
+}

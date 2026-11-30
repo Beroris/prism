@@ -1,72 +1,103 @@
-//! The app icon, drawn in code so every size is crisp: a flat, full-bleed violet rounded square
-//! with a bold white camera aperture. Geometry is in a 64-unit box.
-//! Used for the tray at runtime and to generate the `.ico` files (see `examples/make_ico.rs`).
+//! The app icon, drawn in code so every size is crisp: the suite's dark tile, the four sides of a
+//! screenshot selection in rose and, in white, the point being dragged. Geometry is in a
+//! 1024-unit box, the same numbers as `assets/icon.svg`.
+//! Used for the welcome and the update toast at runtime, and to generate the `.ico` files (see
+//! `examples/make_ico.rs`).
 
-use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, PathBuilder, Pixmap, Point, Rect, Shader, SpreadMode, Stroke, Transform};
 
-/// Tile colour: Tailwind violet-600 (#7c3aed).
-const TILE: (u8, u8, u8) = (0x7C, 0x3A, 0xED);
+/// The tile: graphite, a touch lighter at the top.
+const TILE: [(u8, u8, u8); 2] = [(0x2F, 0x2F, 0x36), (0x19, 0x19, 0x1D)];
+/// The selection's sides: rose, light at the top and deep at the bottom.
+const ROSE: [(u8, u8, u8); 2] = [(0xFD, 0xA4, 0xAF), (0xF4, 0x3F, 0x5E)];
+/// The point being dragged.
+const POINT: (u8, u8, u8) = (0xF4, 0xF4, 0xF5);
 
-/// Aperture blades in a 24-unit box centred on (12, 12) with the rim at radius 10: each is a
-/// line from an inner hexagon corner out to the rim.
-const BLADES: [(f32, f32, f32, f32); 6] = [
-    (14.31, 8.0, 20.05, 17.94),
-    (9.69, 8.0, 21.17, 8.0),
-    (7.38, 12.0, 13.12, 2.06),
-    (9.69, 16.0, 3.95, 6.06),
-    (14.31, 16.0, 2.83, 16.0),
-    (16.62, 12.0, 10.88, 21.94),
-];
+/// The taskbar and tray sizes. They get a tile that fills more of the square and a bolder mark,
+/// with no hairlines.
+const SMALL_MAX: u32 = 24;
+/// The selection's near corner, and how far its sides run.
+const CORNER: f32 = 312.0;
+const SPAN: f32 = 400.0;
+/// How much of the selection is already out when the welcome's drag starts.
+const DRAG_FROM: f32 = 0.65;
+const SIDE_W: f32 = 88.0;
 
 /// Draw the icon at `size`×`size` as **RGBA** premultiplied (tiny-skia's native order).
 pub fn render_rgba(size: u32) -> Pixmap {
-    render_turned(size, 0.0)
+    render_dragged(size, 1.0)
 }
 
-/// The icon with its aperture blades turned by `turn` radians, as a shutter turns: the welcome
-/// animates it.
-pub fn render_turned(size: u32, turn: f32) -> Pixmap {
+/// The icon with its selection part way out, as a drag draws one: `dragged` runs from 0, where the
+/// drag starts, to 1, the finished icon. The welcome animates it.
+pub fn render_dragged(size: u32, dragged: f32) -> Pixmap {
     let mut pm = Pixmap::new(size, size).expect("icon size");
-    let s = size as f32 / 64.0;
-    let c = size as f32 / 2.0;
+    let small = size <= SMALL_MAX;
+    let (inset, mark_scale): (f32, f32) = if small { (28.0, 1.22) } else { (72.0, 1.1) };
+    let unit = size as f32 / 1024.0;
+    let to_px = Transform::from_scale(unit, unit);
 
-    let mut tile = Paint::default();
-    tile.anti_alias = true;
-    tile.set_color_rgba8(TILE.0, TILE.1, TILE.2, 255);
-    if let Some(p) = rounded_rect(0.0, 0.0, size as f32, size as f32, 14.0 * s) {
-        pm.fill_path(&p, &tile, FillRule::Winding, Transform::identity(), None);
+    let side = 1024.0 - inset * 2.0;
+    let radius = (side * 0.25).round();
+    if let Some(p) = rounded_rect(inset, inset, side, side, radius) {
+        let top = Color::from_rgba8(TILE[0].0, TILE[0].1, TILE[0].2, 255);
+        let bottom = Color::from_rgba8(TILE[1].0, TILE[1].1, TILE[1].2, 255);
+        pm.fill_path(&p, &paint(fade(inset, inset + side, top, bottom)), FillRule::Winding, to_px, None);
+    }
+    // A faint edge all round, and a brighter one that fades out by half way down.
+    if !small {
+        if let Some(p) = rounded_rect(inset + 2.0, inset + 2.0, side - 4.0, side - 4.0, radius - 2.0) {
+            let hairline = Stroke { width: 4.0, ..Stroke::default() };
+            pm.stroke_path(&p, &paint(Shader::SolidColor(white(0.07))), &hairline, to_px, None);
+            let lit = fade(inset + 2.0, inset + 2.0 + (side - 4.0) / 2.0, white(0.16), white(0.0));
+            pm.stroke_path(&p, &paint(lit), &hairline, to_px, None);
+        }
     }
 
-    let mut white = Paint::default();
-    white.anti_alias = true;
-    white.set_color_rgba8(255, 255, 255, 255);
-    // Ring: outer edge at radius 21.2, with a light stroke so the blades have room.
-    let rim = 18.6;
+    // The mark, scaled about the middle of the square.
+    let mark = Transform::from_translate(-512.0, -512.0).post_scale(mark_scale, mark_scale).post_translate(512.0, 512.0).post_concat(to_px);
+    let near = CORNER;
+    let far = CORNER + SPAN * (DRAG_FROM + (1.0 - DRAG_FROM) * dragged.clamp(0.0, 1.0));
+    // Each side stops short of the corners. The two that meet at the dragged corner stop
+    // shorter still, to leave room for the point.
+    let (gap, point_gap) = (80.0, 164.0);
     let mut pb = PathBuilder::new();
-    pb.push_circle(c, c, rim * s);
-    if let Some(p) = pb.finish() {
-        let stroke = Stroke { width: (5.2 * s).max(1.6), ..Stroke::default() };
-        pm.stroke_path(&p, &white, &stroke, Transform::identity(), None);
-    }
-    // Blades, scaled so their outer ends meet the ring's centre line.
-    let k = rim / 10.0 * s;
-    let (sin, cos) = turn.sin_cos();
-    let at = |x: f32, y: f32| {
-        let (dx, dy) = ((x - 12.0) * k, (y - 12.0) * k);
-        (c + dx * cos - dy * sin, c + dx * sin + dy * cos)
-    };
-    let mut pb = PathBuilder::new();
-    for (x1, y1, x2, y2) in BLADES {
-        let (ax, ay) = at(x1, y1);
-        let (bx, by) = at(x2, y2);
-        pb.move_to(ax, ay);
-        pb.line_to(bx, by);
+    for (x1, y1, x2, y2) in [
+        (near + gap, near, far - gap, near),
+        (near, near + gap, near, far - gap),
+        (far, near + gap, far, far - point_gap),
+        (near + gap, far, far - point_gap, far),
+    ] {
+        pb.move_to(x1, y1);
+        pb.line_to(x2, y2);
     }
     if let Some(p) = pb.finish() {
-        let stroke = Stroke { width: (3.4 * s).max(1.1), line_cap: LineCap::Round, ..Stroke::default() };
-        pm.stroke_path(&p, &white, &stroke, Transform::identity(), None);
+        let light = Color::from_rgba8(ROSE[0].0, ROSE[0].1, ROSE[0].2, 255);
+        let deep = Color::from_rgba8(ROSE[1].0, ROSE[1].1, ROSE[1].2, 255);
+        let stroke = Stroke { width: SIDE_W, line_cap: LineCap::Round, ..Stroke::default() };
+        pm.stroke_path(&p, &paint(fade(230.0, 800.0, light, deep)), &stroke, mark, None);
+    }
+    let mut pb = PathBuilder::new();
+    pb.push_circle(far - 26.0, far - 26.0, 76.0);
+    if let Some(p) = pb.finish() {
+        let point = Shader::SolidColor(Color::from_rgba8(POINT.0, POINT.1, POINT.2, 255));
+        pm.fill_path(&p, &paint(point), FillRule::Winding, mark, None);
     }
     pm
+}
+
+fn paint(shader: Shader<'static>) -> Paint<'static> {
+    Paint { shader, anti_alias: true, ..Paint::default() }
+}
+
+fn white(alpha: f32) -> Color {
+    Color::from_rgba(1.0, 1.0, 1.0, alpha).unwrap_or(Color::TRANSPARENT)
+}
+
+/// A top-to-bottom fade from one colour at `y1` to another at `y2`.
+fn fade(y1: f32, y2: f32, from: Color, to: Color) -> Shader<'static> {
+    let stops = vec![GradientStop::new(0.0, from), GradientStop::new(1.0, to)];
+    LinearGradient::new(Point::from_xy(0.0, y1), Point::from_xy(0.0, y2), stops, SpreadMode::Pad, Transform::identity()).unwrap_or(Shader::SolidColor(to))
 }
 
 /// Same icon as BGRA premultiplied, for Windows icon bitmaps.

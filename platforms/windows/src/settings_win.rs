@@ -1,6 +1,6 @@
-//! The settings window: one page that scrolls under a header with
-//! tabs that follow it, sections of glass cards, rows that light up under the pointer, and
-//! controls that move. Everything is drawn here with tiny-skia, so it's sharp at any scale and
+//! The settings window: a column of pages on the left, and the chosen page beside it,
+//! scrolling under a strip with the window's buttons. Rows are flat and light up under the
+//! pointer. Everything is drawn here with tiny-skia, so it's sharp at any scale and
 //! can animate. Only the two text boxes are Windows' own, and only while one is being typed in.
 //!
 //! Changes save as they're made, through `app::update_settings`, which puts each one into
@@ -18,7 +18,7 @@ use crate::text::{GdiText, ui_face};
 use crate::ui::{self, Btn, IconExtra};
 use crate::util::wide;
 use prism_core::doc::{Tool, ToolKeys, WIDTHS};
-use prism_core::icon::{render_turned, rounded_rect};
+use prism_core::icon::{render_dragged, rounded_rect};
 use prism_core::render::{blend_mask, paint_color};
 use prism_core::settings::{EnterAction, FinishKey, Hotkeys, Loaded, PopupPosition, QuickFinish, Settings, Smoothing, ToolbarPlace};
 use prism_core::{IRect, Rgba, naming};
@@ -56,20 +56,28 @@ const TABS: [&str; 4] = ["General", "Shortcuts", "Capturing", "Saving"];
 const TAB_KEYS: [&str; 4] = ["general", "shortcuts", "capturing", "saving"];
 
 // Sizes, in pixels at 100%.
-const WIDTH: f32 = 860.0;
+const WIDTH: f32 = 920.0;
 const HEIGHT: f32 = 680.0;
-const TITLE_H: f32 = 66.0;
-const HEADER_H: f32 = 114.0;
-const MARGIN: f32 = 28.0;
+/// The strip along the top of the page, over which it scrolls: the window's drag area, with
+/// minimize and close.
+const STRIP_H: f32 = 40.0;
+/// The column of pages on the left.
+const NAV_W: f32 = 184.0;
+const NAV_ITEM_H: f32 = 32.0;
+const NAV_INSET: f32 = 10.0;
+/// Space either side of the page's text.
+const MARGIN: f32 = 44.0;
 const CAPTION_W: f32 = 46.0;
 const CAPTION_H: f32 = 34.0;
-const TAB_W: f32 = 98.0;
-const TAB_H: f32 = 30.0;
-const SEG_INSET: f32 = 3.0;
-const ROW_PAD: f32 = 14.0;
-const CARD_PAD: f32 = 5.0;
-const SECTION_GAP: f32 = 28.0;
-const CONTROL_H: f32 = 32.0;
+const SEG_INSET: f32 = 2.0;
+/// How far a row's hover reaches past its text either side.
+const ROW_PAD: f32 = 10.0;
+const SECTION_GAP: f32 = 34.0;
+const CONTROL_H: f32 = 30.0;
+/// The corners of buttons, fields and choices.
+const RADIUS: f32 = 6.0;
+/// How far a page rises as it comes in.
+const PAGE_RISE: f32 = 4.0;
 const TOOL_COLUMNS: i32 = 3;
 
 const ANIM_TIMER: usize = 1;
@@ -205,6 +213,8 @@ struct Palette {
     /// Windows' high contrast: lines are drawn solid, in its own colours.
     high_contrast: bool,
     bg: Rgba,
+    /// The column of pages: a step darker than the page on dark, a touch greyer on light.
+    rail: Rgba,
     /// What see-through fills and lines are made of: white on dark, black on light.
     ink: Rgba,
     text: Rgba,
@@ -220,11 +230,13 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
     Rgba { r, g, b, a: 255 }
 }
 
-/// Prism's violet, from its icon, a step lighter on dark so it reads.
+/// Graphite rather than black, with Prism's violet, from its icon, a step lighter on dark so it
+/// reads. `with_accent` swaps in the accent the settings ask for.
 const DARK: Palette = Palette {
     dark: true,
     high_contrast: false,
-    bg: rgb(0x12, 0x12, 0x14),
+    bg: rgb(0x1B, 0x1B, 0x1D),
+    rail: rgb(0x16, 0x16, 0x18),
     ink: rgb(0xFF, 0xFF, 0xFF),
     text: rgb(0xF5, 0xF5, 0xF7),
     secondary: rgb(0xCD, 0xCD, 0xD2),
@@ -238,7 +250,8 @@ const DARK: Palette = Palette {
 const LIGHT: Palette = Palette {
     dark: false,
     high_contrast: false,
-    bg: rgb(0xF6, 0xF6, 0xF8),
+    bg: rgb(0xFF, 0xFF, 0xFF),
+    rail: rgb(0xF7, 0xF7, 0xF8),
     ink: rgb(0x00, 0x00, 0x00),
     text: rgb(0x18, 0x18, 0x1B),
     secondary: rgb(0x3F, 0x3F, 0x46),
@@ -262,6 +275,7 @@ impl Palette {
                 dark: luminance(bg) < 0.5,
                 high_contrast: true,
                 bg,
+                rail: bg,
                 ink: text,
                 text,
                 secondary: text,
@@ -273,6 +287,15 @@ impl Palette {
             };
         }
         if system_uses_dark_apps() { DARK } else { LIGHT }
+    }
+
+    /// The palette with the accent the settings ask for. High contrast keeps Windows' own.
+    fn with_accent(mut self, choice: prism_core::settings::Accent) -> Palette {
+        if !self.high_contrast {
+            self.accent = crate::system::accent(choice, self.dark);
+            self.on_accent = crate::system::on_accent(self.accent);
+        }
+        self
     }
 
     /// The ink at an opacity: the stuff glass and quiet fills are made of.
@@ -372,12 +395,18 @@ enum Key {
     Page,
 }
 
+/// How a value heads for its target. Both slow down as they arrive and settle without passing
+/// it, and both can be sent somewhere new halfway.
 #[derive(Clone, Copy)]
 enum Motion {
-    /// Straight there, at so much per second up and down: hover lights on fast and lets go slower.
-    Fade { up: f32, down: f32 },
-    /// A spring that overshoots a little and settles.
-    Spring,
+    /// For opacity and colour: closes a share of the gap every instant (an exponential
+    /// ease-out). `up` and `down` are time constants in seconds, rising and falling: the value
+    /// is about 95% there after three of them. Hover lights quickly and lets go a little slower.
+    Ease { up: f32, down: f32 },
+    /// For things that move: a critically damped spring at `omega` radians a second. It keeps
+    /// its speed when sent somewhere new, never passes its target, and from rest eases in over
+    /// the first frames rather than jumping, as a hand-moved thing would.
+    Glide { omega: f32 },
 }
 
 struct Anim {
@@ -387,9 +416,19 @@ struct Anim {
     motion: Motion,
 }
 
-const HOVER: Motion = Motion::Fade { up: 1.0 / 0.03, down: 1.0 / 0.28 };
-const QUICK_FADE: Motion = Motion::Fade { up: 1.0 / 0.09, down: 1.0 / 0.09 };
-const SLOW_FADE: Motion = Motion::Fade { up: 1.0 / 0.18, down: 1.0 / 0.3 };
+/// Rows and buttons under the pointer: about 75 ms on, 150 ms off.
+const HOVER: Motion = Motion::Ease { up: 0.025, down: 0.05 };
+const QUICK_FADE: Motion = HOVER;
+/// Pressing: on almost at once, off a little after.
+const PRESS: Motion = Motion::Ease { up: 0.015, down: 0.04 };
+/// The header's line, the scroll bar and "Saved": about 120 ms on, 270 ms off.
+const SLOW_FADE: Motion = Motion::Ease { up: 0.04, down: 0.09 };
+/// A switch's knob, the chosen part of a set of choices and the page in the rail: about 150 ms.
+const GLIDE: Motion = Motion::Glide { omega: 40.0 };
+/// "Saved": there at once, so it's never late, then gone over about 180 ms.
+const SAVED_FADE: Motion = Motion::Ease { up: 0.001, down: 0.06 };
+/// A page coming in: about 160 ms.
+const PAGE_IN: Motion = Motion::Ease { up: 0.05, down: 0.05 };
 
 #[derive(Default)]
 struct Anims {
@@ -421,27 +460,41 @@ impl Anims {
     /// Move everything on by the time since the last frame. True while anything still moves.
     fn tick(&mut self) -> bool {
         let now = Instant::now();
-        let dt = self.last.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).min(0.05);
+        // The first frame after a rest moves as one at 120 Hz would, rather than not at all.
+        let dt = self.last.map_or(1.0 / 120.0, |t| (now - t).as_secs_f32()).clamp(0.0, 0.05);
         self.last = Some(now);
         let mut moving = false;
         for anim in self.map.values_mut() {
             let gap = anim.target - anim.value;
-            if gap.abs() < 0.001 && anim.velocity.abs() < 0.01 {
+            if gap.abs() < 0.002 && anim.velocity.abs() < 0.02 {
                 anim.value = anim.target;
                 anim.velocity = 0.0;
                 continue;
             }
             match anim.motion {
-                Motion::Fade { up, down } => {
-                    let step = if gap > 0.0 { up } else { down } * dt;
-                    anim.value = if gap.abs() <= step { anim.target } else { anim.value + step * gap.signum() };
+                Motion::Ease { up, down } => {
+                    let tau = if gap > 0.0 { up } else { down };
+                    anim.value += gap * (1.0 - (-dt / tau).exp());
+                    anim.velocity = 0.0;
                 }
-                Motion::Spring => {
-                    // Stiff, and damped just under enough: a small overshoot, like ease-out-back.
-                    let (stiffness, damping) = (520.0, 34.0);
-                    anim.velocity += (stiffness * gap - damping * anim.velocity) * dt;
-                    anim.value += anim.velocity * dt;
+                Motion::Glide { omega } => {
+                    // The exact step of x'' = -ω²x - 2ωx', with x the distance still to go, so
+                    // a long frame lands where a run of short ones would.
+                    // Moving toward the target faster than ω times the distance left would carry it
+                    // past and back, as when a glide is sent somewhere nearer mid-flight. Capping
+                    // that speed keeps every path one-way.
+                    let x = -gap;
+                    let v = if anim.velocity * x < 0.0 && anim.velocity.abs() > omega * x.abs() { -omega * x } else { anim.velocity };
+                    let decay = (-omega * dt).exp();
+                    let k = v + omega * x;
+                    anim.value = anim.target + (x + k * dt) * decay;
+                    anim.velocity = (v - omega * k * dt) * decay;
                 }
+            }
+            // Close enough: land exactly, so the last frame drawn is the resting one.
+            if (anim.target - anim.value).abs() < 0.002 && anim.velocity.abs() < 0.02 {
+                anim.value = anim.target;
+                anim.velocity = 0.0;
             }
             moving = true;
         }
@@ -450,7 +503,7 @@ impl Anims {
 
     /// Whether anything is still on its way: drawing sets new targets after `tick`.
     fn busy(&self) -> bool {
-        self.map.values().any(|a| (a.target - a.value).abs() >= 0.001 || a.velocity.abs() >= 0.01)
+        self.map.values().any(|a| (a.target - a.value).abs() >= 0.002 || a.velocity.abs() >= 0.02)
     }
 
     fn settle(&mut self) {
@@ -469,6 +522,7 @@ enum Ctl {
     Back,
     Next,
     Autostart,
+    Accent,
     CheckUpdates,
     /// Check for, install or fetch a new version, as the update has got to.
     Update,
@@ -563,10 +617,12 @@ struct Row {
     ctl: Option<Ctl>,
     toggles: bool,
     icon: Option<Tool>,
-    /// Key caps drawn before the control, ending at `caps_right`: groups such as "Win+Shift+S",
+    /// Key caps drawn before the control, ending at `caps_right` and centred `caps_dy` below the
+    /// row's top: groups such as "Win+Shift+S",
     /// with "or" between them. Faint while `caps_on` is false.
     caps: Vec<String>,
     caps_right: i32,
+    caps_dy: i32,
     caps_on: bool,
 }
 
@@ -587,13 +643,10 @@ struct Heading {
 #[derive(Default)]
 struct Scene {
     height: i32,
-    cards: Vec<IRect>,
     headings: Vec<Heading>,
     rows: Vec<Row>,
     controls: Vec<Control>,
     notes: Vec<Note>,
-    /// Where each tab's sections start, in page coordinates.
-    tab_tops: [i32; 4],
     /// A shortcut drawn large across the page, from this height, with others that do the same
     /// small under it: the welcome shows the capture keys.
     big_caps: Option<(String, Vec<String>, i32)>,
@@ -672,9 +725,10 @@ struct State {
     scroll_to: f32,
     /// When the scroll last moved, so it glides by the time that passed, however late a frame.
     scroll_frame: Option<Instant>,
-    /// A tab clicked stays the current one until the page is scrolled some other way, as the
-    /// last section may be too short to reach the top.
-    pinned_tab: Option<usize>,
+    /// The page shown, of `TABS`.
+    page: usize,
+    /// How far each page was scrolled, so going back to one finds it where it was left.
+    page_scroll: [f32; 4],
     hover: Option<(Ctl, usize)>,
     hover_row: Option<Ctl>,
     pressed: Option<(Ctl, usize)>,
@@ -745,7 +799,13 @@ impl State {
 
     fn header_h(&self) -> i32 {
         // The welcome has no header: its page is laid out where it's drawn.
-        if self.welcome.is_some() { 0 } else { self.px(HEADER_H) }
+        if self.welcome.is_some() { 0 } else { self.px(STRIP_H) }
+    }
+
+    /// How far the page coming in still has to go, from 1 as it starts to 0 when it's there.
+    /// No page change yet: nothing is moving.
+    fn page_left(&self) -> f32 {
+        1.0 - self.anims.map.get(&Key::Page).map_or(1.0, |a| a.value)
     }
 
     /// How far the welcome's page is pushed sideways as it slides in: anything above the foot.
@@ -754,9 +814,14 @@ impl State {
         if y >= footer_top(self) {
             return 0;
         }
-        // No page change yet: nothing is sliding.
-        let left = 1.0 - self.anims.map.get(&Key::Page).map_or(1.0, |a| a.value);
-        (left * self.px(26.0) as f32 * if w.forward { 1.0 } else { -1.0 }).round() as i32
+        (self.page_left() * self.px(8.0) as f32 * if w.forward { 1.0 } else { -1.0 }).round() as i32
+    }
+
+    /// How far down the page is drawn: scrolled up by `scroll`, and a few pixels low while a
+    /// new page rises into place.
+    fn page_dy(&self) -> i32 {
+        let rise = if self.welcome.is_some() { 0 } else { (self.page_left() * self.px(PAGE_RISE) as f32).round() as i32 };
+        self.header_h() - self.scroll.round() as i32 + rise
     }
 
     fn view_h(&self) -> i32 {
@@ -769,7 +834,7 @@ impl State {
 
     /// A page rectangle where it is in the window now.
     fn on_screen(&self, r: IRect) -> IRect {
-        r.offset(self.page_dx(r.y), self.header_h() - self.scroll.round() as i32)
+        r.offset(self.page_dx(r.y), self.page_dy())
     }
 
     fn invalidate(&self) {
@@ -800,13 +865,13 @@ struct Font {
     weight: u32,
 }
 
-const TITLE: Font = Font { px: 26.0, weight: 700 };
-const HEADING: Font = Font { px: 16.0, weight: 700 };
-const LABEL: Font = Font { px: 14.0, weight: 500 };
+const TITLE: Font = Font { px: 22.0, weight: 600 };
+const HEADING: Font = Font { px: 14.0, weight: 600 };
+const LABEL: Font = Font { px: 13.0, weight: 500 };
 const BODY: Font = Font { px: 13.0, weight: 400 };
 const SMALL: Font = Font { px: 12.0, weight: 400 };
-const STRONG: Font = Font { px: 13.0, weight: 600 };
-const CAP: Font = Font { px: 12.0, weight: 600 };
+const STRONG: Font = Font { px: 13.0, weight: 500 };
+const CAP: Font = Font { px: 12.0, weight: 500 };
 
 impl State {
     fn measure(&self, text: &str, font: Font) -> (i32, i32) {
@@ -874,7 +939,6 @@ struct Layout<'a> {
     y: i32,
     x: i32,
     w: i32,
-    card_top: i32,
     /// Other descriptions the next row may show: it makes room for the longest.
     reserve: Vec<String>,
     /// Key caps for the next row.
@@ -886,20 +950,15 @@ impl Layout<'_> {
         self.s.px(v)
     }
 
-    fn section(&mut self, title: &'static str, tab: Option<usize>) {
-        if let Some(tab) = tab {
-            self.scene.tab_tops[tab] = self.y;
-        }
-        self.scene.headings.push(Heading { text: title, x: self.x + self.px(4.0), y: self.y });
-        self.y += self.px(32.0);
-        self.card_top = self.y;
-        self.y += self.px(CARD_PAD);
+    /// A group of rows under a heading. Rows are flat, split by hairlines; there are no cards.
+    fn section(&mut self, title: &'static str) {
+        self.scene.headings.push(Heading { text: title, x: self.x, y: self.y });
+        self.y += self.px(30.0);
     }
 
-    /// A card with no heading over it.
-    fn card(&mut self) {
-        self.card_top = self.y;
-        self.y += self.px(CARD_PAD);
+    /// The page's name at its top.
+    fn title(&mut self, title: &str) {
+        self.text(title, TITLE, Tone::Text, 22.0);
     }
 
     /// Lines of text across the page, then `gap` below them.
@@ -911,58 +970,66 @@ impl Layout<'_> {
     }
 
     fn end_section(&mut self) {
-        self.y += self.px(CARD_PAD) - self.px(1.0);
-        self.scene.cards.push(IRect::new(self.x, self.card_top, self.w, self.y - self.card_top));
         self.y += self.px(SECTION_GAP);
     }
 
-    /// A note under the card just ended.
+    /// A note under the group just ended.
     fn note(&mut self, text: &str, tone: Tone) {
-        self.y -= self.px(SECTION_GAP) - self.px(10.0);
-        let x = self.x + self.px(6.0);
-        let lines = self.s.wrap(text, SMALL, self.w - self.px(12.0));
+        self.y -= self.px(SECTION_GAP) - self.px(4.0);
+        let lines = self.s.wrap(text, SMALL, self.w);
         let line_h = self.s.line_h(SMALL);
-        self.scene.notes.push(Note { x, y: self.y, lines: lines.clone(), tone, font: SMALL });
+        self.scene.notes.push(Note { x: self.x, y: self.y, lines: lines.clone(), tone, font: SMALL });
         self.y += line_h * lines.len() as i32 + self.px(SECTION_GAP);
     }
 
+    /// Rows reach past the text either side, so their hover has room round it, and their text
+    /// and controls line up with the page's edges.
     fn row_x(&self) -> i32 {
-        self.x + self.px(CARD_PAD)
+        self.x - self.px(ROW_PAD)
     }
 
     fn row_w(&self) -> i32 {
-        self.w - 2 * self.px(CARD_PAD)
+        self.w + 2 * self.px(ROW_PAD)
     }
 
     /// A label and its description on the left, and a control on the right.
     fn row(&mut self, label: &str, desc: &str, tone: Tone, control: Option<(Ctl, Kind, i32, i32)>, toggles: bool) {
         let (x, w) = (self.row_x(), self.row_w());
         let pad = self.px(ROW_PAD);
-        let control_w = control.as_ref().map(|c| c.2).unwrap_or(0);
+        let (control_w, control_h) = control.as_ref().map_or((0, 0), |c| (c.2, c.3));
         let caps = std::mem::take(&mut self.caps);
         let caps_w = if caps.is_empty() { 0 } else { caps_width(self.s, &caps) + self.px(20.0) };
         let text_w = w - 2 * pad - control_w - caps_w - if control.is_some() { self.px(28.0) } else { 0 };
+        // On a small, crowded screen a wide control leaves the words no room: it goes under them.
+        let stack = control.is_some() && text_w < self.px(180.0);
+        // Stacked, the caps go on the control's line, before it, and the words take the width.
+        let text_w = if stack { w - 2 * pad } else { text_w };
         let desc_lines = if desc.is_empty() { Vec::new() } else { self.s.wrap(desc, SMALL, text_w) };
         let reserved = std::mem::take(&mut self.reserve).iter().map(|d| self.s.wrap(d, SMALL, text_w).len()).max().unwrap_or(0);
         let lines = desc_lines.len().max(reserved) as i32;
         let mut h = if lines == 0 { self.px(46.0) } else { self.px(31.0) + self.s.line_h(SMALL) * lines + self.px(12.0) };
+        let below = self.y + h - self.px(2.0);
         if let Some((_, _, _, ch)) = &control {
-            h = h.max(ch + self.px(24.0));
+            h = if stack { h + ch + self.px(12.0) } else { h.max(ch + self.px(24.0)) };
         }
         let rect = IRect::new(x, self.y, w, h);
         let ctl = control.as_ref().map(|c| c.0);
         let caps_on = !matches!(control, Some((_, Kind::Toggle(false), _, _)));
         if let Some((ctl, kind, cw, ch)) = control {
-            let r = IRect::new(x + w - pad - cw, self.y + (h - ch) / 2, cw, ch);
+            let r = if stack { IRect::new(x + pad + caps_w, below, cw, ch) } else { IRect::new(x + w - pad - cw, self.y + (h - ch) / 2, cw, ch) };
             self.scene.controls.push(Control { ctl, rect: r, kind });
         }
-        let caps_right = x + w - pad - control_w - self.px(20.0);
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_on });
+        let (caps_right, caps_dy) = if stack {
+            (x + pad + caps_w - self.px(20.0), below - self.y + control_h / 2)
+        } else {
+            (x + w - pad - control_w - self.px(20.0), h / 2)
+        };
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_dy, caps_on });
         self.y += h + self.px(1.0);
     }
 
     fn toggle(&mut self, label: &str, desc: &str, tone: Tone, ctl: Ctl, on: bool) {
-        let (w, h) = (self.px(38.0), self.px(22.0));
+        let (w, h) = (self.px(32.0), self.px(18.0));
         self.row(label, desc, tone, Some((ctl, Kind::Toggle(on), w, h)), true);
     }
 
@@ -991,7 +1058,7 @@ impl Layout<'_> {
         }
         let h = top + ch + extra_h + self.px(14.0) - self.y;
         let rect = IRect::new(x, self.y, w, h);
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_on: true });
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_dy: 0, caps_on: true });
         self.y += h + self.px(1.0);
         IRect::new(x + pad, top + ch, w - 2 * pad, extra_h)
     }
@@ -1002,41 +1069,74 @@ fn layout(s: &State) -> Scene {
         return welcome_layout(s, w.page);
     }
     let (width, _) = s.size();
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(14.0), x: s.px(MARGIN), w: width - 2 * s.px(MARGIN), card_top: 0, reserve: Vec::new(), caps: Vec::new() };
-    let set = &s.settings;
+    let x = s.px(NAV_W) + s.px(MARGIN);
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), reserve: Vec::new(), caps: Vec::new() };
+    l.title(TABS[s.page]);
+    match s.page {
+        0 => general_page(&mut l),
+        1 => shortcuts_page(&mut l),
+        2 => capturing_page(&mut l),
+        _ => saving_page(&mut l),
+    }
+    l.y += s.px(8.0);
+    l.scene.height = l.y;
+    l.scene
+}
 
-    // General
-    l.section("General", Some(0));
+fn general_page(l: &mut Layout) {
+    let s = l.s;
+    l.section("Startup and updates");
     l.toggle(&format!("Start {} when I sign in", crate::util::APP_NAME), "It waits quietly in the tray.", Tone::Subtle, Ctl::Autostart, s.autostart);
-    update_rows(&mut l);
+    update_rows(l);
     l.end_section();
 
-    // Shortcuts: Windows' own capture keys first, then Prism's.
-    l.section("Shortcuts", Some(1));
-    snipping_row(&mut l);
+    l.section("Appearance");
+    let accent = usize::from(s.settings.accent == prism_core::settings::Accent::Violet);
+    let accent_desc = |i: usize| if i == 0 { "The colour you chose in Windows, under Personalization.".to_string() } else { format!("{}'s own violet, from its icon.", crate::util::APP_NAME) };
+    l.reserve = (0..2).map(|i| accent_desc(i)).collect();
+    l.segments("Accent colour", &accent_desc(accent), Ctl::Accent, vec![Seg::Text("Windows"), Seg::Text("Violet")], accent, 72.0);
+    l.end_section();
+
+    // Import, last: it's a one-off, offered first in the welcome.
+    if !s.imports.is_empty() {
+        l.section("Import");
+        import_rows(l);
+        l.end_section();
+    }
+}
+
+fn shortcuts_page(l: &mut Layout) {
+    let s = l.s;
+    // Windows' own capture keys first, then Prism's.
+    l.section("Capture keys");
+    snipping_row(l);
     for slot in 0..SHORTCUTS.len() {
-        shortcut_row(&mut l, slot);
+        shortcut_row(l, slot);
     }
     l.end_section();
     l.note(SHORTCUTS_NOTE, Tone::Muted);
 
     // Tool letters, in a grid.
-    l.section("Tool letters", None);
-    let reset_w = s.measure("Reset to defaults", CAP).0 + s.px(28.0);
+    l.section("Tool letters");
+    let reset_w = s.measure("Reset to defaults", CAP).0 + s.px(24.0);
     let heading_y = l.scene.headings.last().map(|h| h.y).unwrap_or(0);
     l.scene.controls.push(Control {
         ctl: Ctl::ResetToolKeys,
-        rect: IRect::new(l.x + l.w - reset_w, heading_y - s.px(2.0), reset_w, s.px(28.0)),
+        rect: IRect::new(l.x + l.w - reset_w, heading_y - s.px(4.0), reset_w, s.px(26.0)),
         kind: Kind::Button { label: "Reset to defaults", ghost: false },
     });
     let (gx, gw) = (l.row_x(), l.row_w());
-    let gap = s.px(1.0);
-    let cell_w = (gw - gap * (TOOL_COLUMNS - 1)) / TOOL_COLUMNS;
-    let cell_h = s.px(46.0);
-    let key = s.px(30.0);
+    let gap = s.px(4.0);
+    let key = s.px(28.0);
+    // As many columns as fit the longest name beside its key: fewer on a small, crowded screen.
+    let widest = Tool::ALL.iter().map(|t| s.measure(t.label(), LABEL).0).max().unwrap_or(0);
+    let need = s.px(ROW_PAD) * 2 + s.px(28.0) + widest + s.px(12.0) + key;
+    let columns = (1..=TOOL_COLUMNS).rev().find(|n| (gw - gap * (n - 1)) / n >= need).unwrap_or(1);
+    let cell_w = (gw - gap * (columns - 1)) / columns;
+    let cell_h = s.px(44.0);
     for (i, tool) in Tool::ALL.iter().enumerate() {
-        let (col, row) = (i as i32 % TOOL_COLUMNS, i as i32 / TOOL_COLUMNS);
-        let rect = IRect::new(gx + col * (cell_w + gap), l.y + row * (cell_h + gap), cell_w, cell_h);
+        let (col, row) = (i as i32 % columns, i as i32 / columns);
+        let rect = IRect::new(gx + col * (cell_w + gap), l.y + row * (cell_h + s.px(1.0)), cell_w, cell_h);
         let pad = s.px(ROW_PAD);
         l.scene.controls.push(Control {
             ctl: Ctl::ToolKey(i),
@@ -1046,7 +1146,7 @@ fn layout(s: &State) -> Scene {
         l.scene.rows.push(Row {
             rect,
             label: tool.label().to_string(),
-            label_x: rect.x + pad + s.px(30.0),
+            label_x: rect.x + pad + s.px(28.0),
             desc: Vec::new(),
             tone: Tone::Subtle,
             ctl: Some(Ctl::ToolKey(i)),
@@ -1054,48 +1154,52 @@ fn layout(s: &State) -> Scene {
             icon: Some(*tool),
             caps: Vec::new(),
             caps_right: 0,
+            caps_dy: 0,
             caps_on: true,
         });
     }
-    let rows = (Tool::ALL.len() as i32 + TOOL_COLUMNS - 1) / TOOL_COLUMNS;
-    l.y += rows * (cell_h + gap);
+    let rows = (Tool::ALL.len() as i32 + columns - 1) / columns;
+    l.y += rows * (cell_h + s.px(1.0));
     l.end_section();
     match (&s.tool_note, s.tool_listening) {
         (Some(problem), _) => l.note(problem, Tone::Warning),
         (None, Some(_)) => l.note(TOOL_LISTENING, Tone::Accent),
         (None, None) => l.note(TOOLS_NOTE, Tone::Muted),
     }
+}
 
-    // Capturing
-    l.section("While you select", Some(2));
+fn capturing_page(l: &mut Layout) {
+    let s = l.s;
+    let set = &s.settings;
+    l.section("While you select");
     l.toggle(LIVE_LABEL, LIVE_DESC, Tone::Subtle, Ctl::LiveCapture, set.live_capture);
     l.toggle("Show the magnifier", "A close-up of the pixels under the pointer, with their colour. Press C to copy the colour.", Tone::Subtle, Ctl::Magnifier, set.magnifier);
     l.toggle("Include the mouse pointer", "In region and screen captures.", Tone::Subtle, Ctl::Cursor, set.capture_cursor);
     l.end_section();
 
-    l.section("After you select", None);
+    l.section("After you select");
     let quick = QUICK.iter().position(|(_, q)| *q == set.quick_finish).unwrap_or(0);
     l.reserve = (0..QUICK.len()).map(quick_desc).collect();
-    l.segments("Finish straight away", &quick_desc(quick), Ctl::QuickFinish, QUICK.iter().map(|(n, _)| Seg::Text(n)).collect(), quick, 58.0);
+    l.segments("Finish straight away", &quick_desc(quick), Ctl::QuickFinish, QUICK.iter().map(|(n, _)| Seg::Text(n)).collect(), quick, 60.0);
     let chosen = auto_tool_choice(set.auto_tool);
     let shown = match s.hover {
         Some((Ctl::AutoTool, part)) => part,
         _ => chosen,
     };
     l.reserve = (0..Tool::ALL.len()).map(tool_desc).collect();
-    l.segments("Pick up a tool", &tool_desc(shown), Ctl::AutoTool, Tool::ALL.iter().map(|t| Seg::Icon(*t)).collect(), chosen, 31.0);
-    toolbar_row(&mut l);
+    l.segments("Pick up a tool", &tool_desc(shown), Ctl::AutoTool, Tool::ALL.iter().map(|t| Seg::Icon(*t)).collect(), chosen, 30.0);
+    toolbar_row(l);
     l.end_section();
 
-    l.section("When you're done", None);
+    l.section("When you're done");
     let finish = FINISH_KEYS.iter().position(|(_, k)| *k == set.finish_key).unwrap_or(0);
     l.reserve = (0..FINISH_KEYS.len()).map(|i| finish_desc(i).to_string()).collect();
-    l.segments("Finish with", finish_desc(finish), Ctl::FinishKey, FINISH_KEYS.iter().map(|(n, _)| Seg::Text(n)).collect(), finish, 64.0);
-    enter_row(&mut l);
+    l.segments("Finish with", finish_desc(finish), Ctl::FinishKey, FINISH_KEYS.iter().map(|(n, _)| Seg::Text(n)).collect(), finish, 60.0);
+    enter_row(l);
     l.toggle("Also save what you copy", "Copied captures go to your folder too, so nothing is lost.", Tone::Subtle, Ctl::SaveCopies, set.save_copies);
     l.end_section();
 
-    l.section("Drawing", None);
+    l.section("Drawing");
     let colors = color_choices(&s.settings);
     let color = s.settings.start_color.and_then(|c| colors.iter().position(|x| *x == c)).map_or(0, |i| i + 1);
     let shown = match s.hover {
@@ -1108,7 +1212,7 @@ fn layout(s: &State) -> Scene {
     };
     l.reserve = (0..=colors.len()).map(color_desc).collect();
     let segs = std::iter::once(Seg::Text("Last")).chain(colors.iter().map(|c| Seg::Swatch(*c))).collect();
-    l.segments("Start with this colour", &color_desc(shown), Ctl::StartColor, segs, color, 34.0);
+    l.segments("Start with this colour", &color_desc(shown), Ctl::StartColor, segs, color, 32.0);
     let widths = width_choices(&s.settings);
     let width = s.settings.start_width.and_then(|w| widths.iter().position(|x| (*x - w).abs() < 0.01)).map_or(0, |i| i + 1);
     let shown = match s.hover {
@@ -1121,28 +1225,18 @@ fn layout(s: &State) -> Scene {
     };
     l.reserve = (0..=widths.len()).map(width_desc).collect();
     let segs = std::iter::once(Seg::Text("Last")).chain(widths.iter().map(|w| Seg::Dot(*w))).collect();
-    l.segments("Start with this size", &width_desc(shown), Ctl::StartWidth, segs, width, 34.0);
+    l.segments("Start with this size", &width_desc(shown), Ctl::StartWidth, segs, width, 32.0);
     let smooth = SMOOTHING.iter().position(|(_, m)| *m == set.smoothing).unwrap_or(2);
     l.reserve = (0..SMOOTHING.len()).map(|i| smoothing_desc(i).to_string()).collect();
-    l.segments("Smooth freehand lines", smoothing_desc(smooth), Ctl::Smoothing, SMOOTHING.iter().map(|(n, _)| Seg::Text(n)).collect(), smooth, 64.0);
+    l.segments("Smooth freehand lines", smoothing_desc(smooth), Ctl::Smoothing, SMOOTHING.iter().map(|(n, _)| Seg::Text(n)).collect(), smooth, 60.0);
     l.end_section();
+}
 
-    l.section("Popups", None);
-    l.toggle("Show a popup after copying or saving", "A small card with a thumbnail. Click it to show the file.", Tone::Subtle, Ctl::Notify, set.notify);
-    let spot = POPUP_POSITIONS.iter().position(|(_, p)| *p == set.popup_position).unwrap_or(5);
-    let shown = match s.hover {
-        Some((Ctl::PopupPosition, part)) => part,
-        _ => spot,
-    };
-    let (pw, ph) = (s.px(84.0), s.px(60.0));
-    l.reserve = (0..POPUP_POSITIONS.len()).map(where_desc).collect();
-    l.row("Where popups appear", &where_desc(shown), Tone::Subtle, Some((Ctl::PopupPosition, Kind::Picker(spot), pw, ph)), false);
-    l.end_section();
-
-    // Saving
-    l.section("Saving", Some(3));
-    let browse_w = s.measure("Browse\u{2026}", STRONG).0 + s.px(36.0);
-    let open_w = s.measure("Open folder", STRONG).0 + s.px(36.0);
+fn saving_page(l: &mut Layout) {
+    let s = l.s;
+    l.section("Where captures go");
+    let browse_w = s.measure("Browse\u{2026}", STRONG).0 + s.px(28.0);
+    let open_w = s.measure("Open folder", STRONG).0 + s.px(28.0);
     l.stacked(
         "Folder",
         "Left empty, captures go to your Screenshots folder.",
@@ -1155,12 +1249,12 @@ fn layout(s: &State) -> Scene {
         ],
         0,
     );
-    let chips_h = s.px(40.0);
+    let chips_h = s.px(38.0);
     let below = l.stacked("File name", "The date, time and size fill in when you save.", Tone::Subtle, Ctl::FileName, vec![(Ctl::FileName, Kind::Field(Field::FileName), 0)], chips_h);
-    let chip_h = s.px(26.0);
+    let chip_h = s.px(24.0);
     let mut cx = below.x;
     for (i, (name, _)) in CHIPS.iter().enumerate() {
-        let w = s.measure(&format!("+ {name}"), CAP).0 + s.px(22.0);
+        let w = s.measure(&format!("+ {name}"), CAP).0 + s.px(20.0);
         l.scene.controls.push(Control {
             ctl: Ctl::Chip(i),
             rect: IRect::new(cx, below.y + s.px(10.0), w, chip_h),
@@ -1170,19 +1264,17 @@ fn layout(s: &State) -> Scene {
     }
     l.end_section();
 
-    // Import, last: it's a one-off, offered first in the welcome.
-    if !s.imports.is_empty() {
-        l.section("Import", None);
-        import_rows(&mut l);
-        l.end_section();
-    }
-
-    l.y += s.px(4.0);
-    let footer = format!("{} {} \u{00B7} Changes save as you make them", crate::util::APP_NAME, env!("CARGO_PKG_VERSION"));
-    l.scene.notes.push(Note { x: -1, y: l.y, lines: vec![footer], tone: Tone::Muted, font: SMALL });
-    l.y += s.line_h(SMALL) + s.px(28.0);
-    l.scene.height = l.y;
-    l.scene
+    l.section("Popups");
+    l.toggle("Show a popup after copying or saving", "A small card with a thumbnail. Click it to show the file.", Tone::Subtle, Ctl::Notify, s.settings.notify);
+    let spot = POPUP_POSITIONS.iter().position(|(_, p)| *p == s.settings.popup_position).unwrap_or(5);
+    let shown = match s.hover {
+        Some((Ctl::PopupPosition, part)) => part,
+        _ => spot,
+    };
+    let (pw, ph) = (s.px(84.0), s.px(60.0));
+    l.reserve = (0..POPUP_POSITIONS.len()).map(where_desc).collect();
+    l.row("Where popups appear", &where_desc(shown), Tone::Subtle, Some((Ctl::PopupPosition, Kind::Picker(spot), pw, ph)), false);
+    l.end_section();
 }
 
 /// Updates: the switch for looking by itself, and where an update has got to, with what to do
@@ -1420,7 +1512,7 @@ const PAGE_TOP: f32 = 44.0;
 const FOOTER_H: f32 = 70.0;
 const LOGO: f32 = 64.0;
 const BUTTON_W: f32 = 128.0;
-const LOGO_MS: f32 = 1100.0;
+const LOGO_MS: f32 = 800.0;
 
 const BIG_CAP_H: f32 = 52.0;
 
@@ -1456,14 +1548,13 @@ fn capture_keys(s: &State) -> (String, Vec<String>) {
 }
 
 fn welcome_layout(s: &State, page: usize) -> Scene {
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), card_top: 0, reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), reserve: Vec::new(), caps: Vec::new() };
     let title_gap = 6.0;
     let step = welcome_steps(s).get(page).copied().unwrap_or(Step::Done);
     match step {
         Step::Welcome => {
             l.text(&format!("Welcome to {}", crate::util::APP_NAME), TITLE, Tone::Text, title_gap);
             l.text("Capture the screen, mark it up right where you took it, and copy or save it with one key.", BODY, Tone::Subtle, 22.0);
-            l.card();
             l.row("Choose what to capture", "Drag over a region, or click a window. F takes the whole screen.", Tone::Subtle, None, false);
             l.row("Mark it up in place", "Arrows, boxes, text, numbered steps and blur, from the toolbar beside it.", Tone::Subtle, None, false);
             l.row("Kept on this PC", "No account and nothing sent anywhere. Captures go only where you copy or save them.", Tone::Subtle, None, false);
@@ -1473,7 +1564,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
             l.text("Coming from another app?", TITLE, Tone::Text, title_gap);
             let found = found_names(s);
             l.text(&format!("Bring your shortcuts and choices over from {found}, or skip this. You can import later from Settings too."), BODY, Tone::Subtle, 22.0);
-            l.card();
             import_rows(&mut l);
             l.end_section();
         }
@@ -1486,7 +1576,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
                 l.scene.big_caps = Some((keys, others, l.y));
                 l.y += h + s.px(22.0);
             }
-            l.card();
             snipping_row(&mut l);
             shortcut_row(&mut l, 0);
             l.end_section();
@@ -1495,7 +1584,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
         Step::Capturing => {
             l.text("How you like to capture", TITLE, Tone::Text, title_gap);
             l.text("Change any of these later in Settings.", BODY, Tone::Subtle, 18.0);
-            l.card();
             enter_row(&mut l);
             l.toggle(LIVE_LABEL, LIVE_DESC, Tone::Subtle, Ctl::LiveCapture, s.settings.live_capture);
             toolbar_row(&mut l);
@@ -1512,7 +1600,6 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
                 l.scene.big_caps = Some((keys, others, l.y));
                 l.y += h + s.px(26.0);
             }
-            l.card();
             l.row("Once you've chosen a region", "Draw on it if you like, then press Enter to copy or save it, as you chose. Esc closes without capturing.", Tone::Subtle, None, false);
             l.end_section();
         }
@@ -1551,12 +1638,12 @@ fn welcome_go(s: &mut State, page: usize) {
     s.hover = None;
     s.hover_row = None;
     let still = s.anims.still;
-    s.anims.map.insert(Key::Page, Anim { value: if still { 1.0 } else { 0.0 }, velocity: 0.0, target: 1.0, motion: Motion::Spring });
+    s.anims.map.insert(Key::Page, Anim { value: if still { 1.0 } else { 0.0 }, velocity: 0.0, target: 1.0, motion: PAGE_IN });
     s.restage();
     animate(s);
 }
 
-/// How far into its opening turn the logo is, from 0 to 1.
+/// How far into its opening drag the logo is, from 0 to 1.
 fn logo_progress(s: &State) -> f32 {
     match &s.welcome {
         Some(w) if !s.anims.still && !s.preview => (w.opened.elapsed().as_secs_f32() * 1000.0 / LOGO_MS).min(1.0),
@@ -1568,23 +1655,22 @@ fn draw_welcome_chrome(s: &mut State, pm: &mut PixmapMut) {
     let p = s.palette;
     let (width, height) = s.size();
     let rail = rail_w(s);
-    let rail_color = if p.high_contrast { p.bg } else { over(p.bg, p.ink(if p.dark { 0.035 } else { 0.03 })) };
+    let rail_color = p.rail;
     ui::fill_rect(pm, IRect::new(0, 0, rail, height), rail_color);
     ui::fill_rect(pm, IRect::new(rail - s.px(1.0).max(1), 0, s.px(1.0).max(1), height), p.line(0.07));
 
-    // The logo, its aperture turning shut and settling like a shutter.
+    // The logo, its selection dragged out and settling.
     let size = s.px(LOGO);
     let (lx, ly) = ((rail - size) / 2, s.px(40.0));
     let t = logo_progress(s);
     let eased = 1.0 - (1.0 - t).powi(3);
-    let turn = -(1.0 - eased) * std::f32::consts::FRAC_PI_3 * 2.0;
-    let mut logo = render_turned(size as u32, turn);
+    let mut logo = render_dragged(size as u32, eased);
     logo.data_mut().chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
     pm.draw_pixmap(lx, ly, logo.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 
     let name_top = ly + size + s.px(20.0);
     let column = IRect::new(0, name_top, rail, s.px(30.0));
-    s.draw_text_centered(pm, crate::util::APP_NAME, Font { px: 22.0, weight: 700 }, column, p.text);
+    s.draw_text_centered(pm, crate::util::APP_NAME, Font { px: 20.0, weight: 600 }, column, p.text);
     let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
     s.draw_text_centered(pm, &version, SMALL, IRect::new(0, name_top + s.px(30.0), rail, s.px(18.0)), p.muted);
 
@@ -1786,16 +1872,6 @@ fn rect_f(r: IRect) -> (f32, f32, f32, f32) {
     (r.x as f32, r.y as f32, r.w as f32, r.h as f32)
 }
 
-/// Glass: an even, faint fill and a thin rim.
-fn glass(s: &State, pm: &mut PixmapMut, r: IRect, radius: f32, strength: f32) {
-    let p = &s.palette;
-    let (x, y, w, h) = rect_f(r);
-    // Cards lie on the plain page, so their tint is worked out once and filled solid: blending
-    // it into every pixel of a page-sized card each frame was most of the cost of scrolling.
-    fill_rr(pm, x, y, w, h, radius, over(p.bg, p.ink(0.04 * strength)));
-    stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), p.line(0.1 * strength));
-}
-
 fn line(pm: &mut PixmapMut, a: (f32, f32), b: (f32, f32), width: f32, c: Rgba) {
     let mut pb = PathBuilder::new();
     pb.move_to(a.0, a.1);
@@ -1832,13 +1908,8 @@ fn draw(s: &mut State, pm: &mut PixmapMut) {
         let r = s.on_screen(r);
         r.bottom() > header && r.y < height
     };
-    for card in &scene.cards {
-        if visible(*card, s) {
-            glass(s, pm, s.on_screen(*card), s.px(13.0) as f32, 0.8);
-        }
-    }
     for heading in &scene.headings {
-        let y = heading.y + header - s.scroll.round() as i32;
+        let y = heading.y + s.page_dy();
         if y + s.px(30.0) > header && y < height {
             s.draw_text(pm, heading.text, HEADING, heading.x + s.page_dx(heading.y), y, p.text);
         }
@@ -1858,7 +1929,7 @@ fn draw(s: &mut State, pm: &mut PixmapMut) {
         let line_h = s.line_h(note.font);
         let dx = s.page_dx(note.y);
         for (i, text) in note.lines.iter().enumerate() {
-            let y = note.y + header - s.scroll.round() as i32 + i as i32 * line_h;
+            let y = note.y + s.page_dy() + i as i32 * line_h;
             if y + line_h > header && y < height {
                 let x = if note.x < 0 { (width - s.measure(text, note.font).0) / 2 } else { note.x + dx };
                 s.draw_text(pm, text, note.font, x, y, p.tone(note.tone));
@@ -1877,20 +1948,31 @@ fn draw(s: &mut State, pm: &mut PixmapMut) {
     }
     s.scene = scene;
 
+    // A page coming in fades up from the background as it rises into place. Laying the
+    // background over it costs one fill, where fading every string and shape would cost many.
+    let left = s.page_left();
+    if left > 0.004 && !p.high_contrast {
+        let area = match &s.welcome {
+            Some(_) => IRect::new(rail_w(s), 0, width - rail_w(s), footer_top(s)),
+            None => IRect::new(s.px(NAV_W), header, width - s.px(NAV_W), height - header),
+        };
+        ui::fill_rect(pm, area, alpha(p.bg, left));
+    }
+
     if s.welcome.is_some() {
         draw_welcome_chrome(s, pm);
     } else {
         draw_scrollbar(s, pm);
-        draw_header(s, pm);
+        draw_strip(s, pm);
+        draw_nav(s, pm);
     }
 }
 
 fn control_radius(s: &State, c: &Control) -> f32 {
     match c.kind {
-        Kind::Toggle(_) | Kind::Segments { .. } | Kind::Button { .. } | Kind::Primary { .. } => c.rect.h as f32 / 2.0,
-        Kind::ToolKey(_) => s.px(8.0) as f32,
-        Kind::Picker(_) | Kind::BarPicker(_) => s.px(8.0) as f32,
-        _ => s.px(9.0) as f32,
+        Kind::Toggle(_) => c.rect.h as f32 / 2.0,
+        Kind::Segments { .. } => s.px(RADIUS + 1.0) as f32,
+        _ => s.px(RADIUS) as f32,
     }
 }
 
@@ -1901,15 +1983,17 @@ fn draw_row(s: &mut State, pm: &mut PixmapMut, row: &Row, header: i32, height: i
     if r.bottom() <= header || r.y >= height {
         return;
     }
+    // A hairline over every row: under the heading for the first, between rows for the rest.
+    let pad = s.px(ROW_PAD);
+    let thin = s.px(1.0).max(1);
+    ui::fill_rect(pm, IRect::new(r.x + pad, r.y - thin, r.w - 2 * pad, thin), p.line(0.08));
     if let Some(ctl) = row.ctl {
         let lit = s.hover_row == Some(ctl) && s.thumb_grab.is_none();
         let shown = s.anims.follow(Key::Hover(ctl), if lit { 1.0 } else { 0.0 }, HOVER);
         if shown > 0.004 {
-            let inner = IRect::new(r.x, r.y + s.px(1.0), r.w, r.h - s.px(2.0));
-            let radius = s.px(9.0) as f32;
+            let inner = IRect::new(r.x, r.y + s.px(3.0), r.w, r.h - s.px(6.0));
             let (x, y, w, h) = rect_f(inner);
-            fill_rr(pm, x, y, w, h, radius, p.ink(0.04 * 0.7 * shown));
-            stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), p.line(0.1 * 0.7 * shown));
+            fill_rr(pm, x, y, w, h, s.px(RADIUS) as f32, p.ink(0.035 * shown));
         }
     }
     let label_y = if row.desc.is_empty() { r.y + (r.h - s.line_h(LABEL)) / 2 } else { r.y + s.px(11.0) };
@@ -1919,7 +2003,7 @@ fn draw_row(s: &mut State, pm: &mut PixmapMut, row: &Row, header: i32, height: i
     }
     s.draw_text(pm, &row.label, LABEL, label_x, label_y, p.text);
     if !row.caps.is_empty() {
-        draw_cap_groups(s, pm, &row.caps, row.caps_right + (label_x - row.label_x), r.y + r.h / 2, if row.caps_on { 1.0 } else { 0.4 });
+        draw_cap_groups(s, pm, &row.caps, row.caps_right + (label_x - row.label_x), r.y + row.caps_dy, if row.caps_on { 1.0 } else { 0.4 });
     }
     let line_h = s.line_h(SMALL);
     for (i, text) in row.desc.iter().enumerate() {
@@ -1935,29 +2019,38 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
     let pressed = matches!(s.pressed, Some((ctl, _)) if ctl == c.ctl) && hovered;
     match &c.kind {
         Kind::Toggle(on) => {
-            let k = s.anims.follow(Key::Slide(c.ctl), if *on { 1.0 } else { 0.0 }, Motion::Spring);
-            let press = s.anims.follow(Key::Pressed(c.ctl), if pressed { 1.0 } else { 0.0 }, QUICK_FADE);
-            let track = mix(p.ink(0.13), p.accent, k);
+            let k = s.anims.follow(Key::Slide(c.ctl), if *on { 1.0 } else { 0.0 }, GLIDE).clamp(0.0, 1.0);
+            let press = s.anims.follow(Key::Pressed(c.ctl), if pressed { 1.0 } else { 0.0 }, PRESS);
+            let row_lit = s.anims.value(Key::Hover(c.ctl));
+            // Off: a quiet track that firms up a little under the pointer. On: the accent.
+            let off = p.ink(if p.dark { 0.16 } else { 0.14 } + 0.04 * row_lit);
+            let track = mix(over(p.bg, off), p.accent, k);
             fill_rr(pm, x, y, w, h, h / 2.0, track);
             if p.high_contrast {
                 stroke_rr(pm, x, y, w, h, h / 2.0, 1.0, p.text);
             }
-            let inset = 3.0 * s.scale;
+            let inset = 2.0 * s.scale;
             let knob_h = h - 2.0 * inset;
-            let knob_w = knob_h + 4.0 * s.scale * press;
+            // Pressing stretches the knob toward where it's going.
+            let knob_w = knob_h + 3.0 * s.scale * press;
             let kx = x + inset + k * (w - 2.0 * inset - knob_w);
-            fill_rr(pm, kx, y + inset, knob_w, knob_h, knob_h / 2.0, mix(p.ink(0.8), p.on_accent, k));
+            let knob_off = if p.dark { rgb(0xE4, 0xE4, 0xE8) } else { rgb(0xFF, 0xFF, 0xFF) };
+            fill_rr(pm, kx, y + inset, knob_w, knob_h, knob_h / 2.0, mix(knob_off, p.on_accent, k));
         }
         Kind::Segments { segs, selected, seg_w } => {
-            fill_rr(pm, x, y, w, h, h / 2.0, p.ink(0.05));
-            if p.high_contrast {
-                stroke_rr(pm, x, y, w, h, h / 2.0, 1.0, p.text);
-            }
+            let radius = control_radius(s, c);
+            fill_rr(pm, x, y, w, h, radius, p.ink(if p.dark { 0.045 } else { 0.04 }));
+            stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), p.line(if p.high_contrast { 1.0 } else { 0.06 }));
             let inset = s.px(SEG_INSET) as f32;
-            let at = s.anims.follow(Key::Slide(c.ctl), *selected as f32, Motion::Spring);
+            let glide = s.anims.follow(Key::Slide(c.ctl), *selected as f32, GLIDE);
+            // High contrast swaps the label colours at once, so the fill moves at once too.
+            let at = if p.high_contrast { *selected as f32 } else { glide };
             let (pill_x, pill_h) = (x + inset + at * *seg_w as f32, h - 2.0 * inset);
-            fill_rr(pm, pill_x, y + inset, *seg_w as f32, pill_h, pill_h / 2.0, if p.high_contrast { p.accent } else { p.ink(0.11) });
-            stroke_rr(pm, pill_x, y + inset, *seg_w as f32, pill_h, pill_h / 2.0, s.scale.max(1.0).round(), p.line(0.06));
+            let pill_r = (radius - inset).max(2.0);
+            // The chosen part: a raised face, lighter on dark and white on light.
+            let face = if p.high_contrast { p.accent } else if p.dark { over(p.bg, p.ink(0.11)) } else { rgb(0xFF, 0xFF, 0xFF) };
+            fill_rr(pm, pill_x, y + inset, *seg_w as f32, pill_h, pill_r, face);
+            stroke_rr(pm, pill_x, y + inset, *seg_w as f32, pill_h, pill_r, s.scale.max(1.0).round(), p.line(if p.dark { 0.06 } else { 0.1 }));
             for (i, seg) in segs.iter().enumerate() {
                 let cell = IRect::new(r.x + s.px(SEG_INSET) + i as i32 * seg_w, r.y + s.px(SEG_INSET), *seg_w, r.h - 2 * s.px(SEG_INSET));
                 let lit = s.anims.follow(Key::HoverPart(c.ctl, i), if s.hover == Some((c.ctl, i)) { 1.0 } else { 0.0 }, QUICK_FADE);
@@ -1989,11 +2082,13 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
         }
         Kind::Button { label, ghost } => {
             let lit = s.anims.follow(Key::Hover(c.ctl), if hovered { 1.0 } else { 0.0 }, QUICK_FADE);
-            let base = if *ghost { 0.0 } else { 0.07 };
-            let fill = if pressed { 0.15 } else { base + (0.11 - base) * lit };
-            fill_rr(pm, x, y, w, h, h / 2.0, p.ink(fill));
+            let press = s.anims.follow(Key::Pressed(c.ctl), if pressed { 1.0 } else { 0.0 }, PRESS);
+            let radius = control_radius(s, c);
+            let base = if *ghost { 0.0 } else { 0.05 };
+            let fill = base + (0.085 - base) * lit + 0.04 * press;
+            fill_rr(pm, x, y, w, h, radius, p.ink(fill));
             if !*ghost || lit > 0.0 {
-                stroke_rr(pm, x, y, w, h, h / 2.0, s.scale.max(1.0).round(), p.line(0.06 * if *ghost { lit } else { 1.0 }));
+                stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), p.line((0.09 + 0.03 * lit) * if *ghost { lit } else { 1.0 }));
             }
             let text = if matches!(c.ctl, Ctl::Chip(_)) { format!("+ {label}") } else { label.to_string() };
             let font = if matches!(c.ctl, Ctl::Chip(_) | Ctl::ResetToolKeys) { CAP } else { STRONG };
@@ -2004,10 +2099,17 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
         }
         Kind::Primary { label } => {
             let lit = s.anims.follow(Key::Hover(c.ctl), if hovered { 1.0 } else { 0.0 }, QUICK_FADE);
-            let fill = if pressed { mix(p.accent, rgb(0, 0, 0), 0.16) } else { mix(p.accent, rgb(0xFF, 0xFF, 0xFF), 0.1 * lit) };
-            fill_rr(pm, x, y, w, h, h / 2.0, fill);
+            let press = s.anims.follow(Key::Pressed(c.ctl), if pressed { 1.0 } else { 0.0 }, PRESS);
+            let radius = control_radius(s, c);
+            // Hover and press move the fill away from its text colour, so the label only gains contrast.
+            let away = if p.on_accent.r > 128 { rgb(0, 0, 0) } else { rgb(0xFF, 0xFF, 0xFF) };
+            // High contrast keeps the system's own highlight pair exactly.
+            let fill = if p.high_contrast { p.accent } else { mix(p.accent, away, 0.1 * lit + 0.14 * press) };
+            fill_rr(pm, x, y, w, h, radius, fill);
             if p.high_contrast {
-                stroke_rr(pm, x, y, w, h, h / 2.0, 1.0, p.text);
+                // The colours stay exact, so the border shows hover and press: it doubles.
+                let thin = s.scale.max(1.0).round();
+                stroke_rr(pm, x, y, w, h, radius, if hovered || pressed { 2.0 * thin } else { thin }, p.text);
             }
             s.draw_text_centered(pm, label, STRONG, r, p.on_accent);
         }
@@ -2032,9 +2134,9 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
         Kind::Recorder(slot) => {
             let listening = s.recording == Some(*slot);
             let lit = s.anims.follow(Key::Hover(c.ctl), if hovered || listening { 1.0 } else { 0.0 }, QUICK_FADE);
-            let radius = s.px(9.0) as f32;
-            fill_rr(pm, x, y, w, h, radius, p.ink(0.05 + 0.04 * lit));
-            let border = if listening { alpha(p.accent, 0.85) } else { p.line(0.06) };
+            let radius = control_radius(s, c);
+            fill_rr(pm, x, y, w, h, radius, p.ink(0.03 + 0.03 * lit));
+            let border = if listening { alpha(p.accent, 0.85) } else { p.line(0.07 + 0.04 * lit) };
             stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), border);
             let pad = s.px(10.0);
             if listening {
@@ -2065,25 +2167,25 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
         Kind::ToolKey(i) => {
             let listening = s.tool_listening == Some(*i);
             let lit = s.anims.follow(Key::Hover(c.ctl), if hovered || listening { 1.0 } else { 0.0 }, QUICK_FADE);
-            let radius = s.px(8.0) as f32;
-            // A key: a darker edge under its face.
-            fill_rr(pm, x, y + s.scale, w, h, radius, p.ink(0.10 + 0.04 * lit));
-            fill_rr(pm, x, y, w, h - s.scale * 1.5, radius, over(over(p.bg, p.ink(0.04)), p.ink(0.08 + 0.05 * lit)));
-            let border = if listening { alpha(p.accent, 0.9) } else { p.line(0.08) };
+            let radius = control_radius(s, c);
+            fill_rr(pm, x, y, w, h, radius, p.ink(0.05 + 0.035 * lit));
+            let border = if listening { alpha(p.accent, 0.9) } else { p.line(0.09 + 0.04 * lit) };
             stroke_rr(pm, x, y, w, h, radius, if listening { (1.5 * s.scale).max(1.5) } else { s.scale.max(1.0).round() }, border);
             if listening {
                 s.draw_text_centered(pm, "?", STRONG, r, p.accent);
             } else {
                 let letter = s.settings.tool_keys.key(Tool::ALL[*i]).to_string();
-                s.draw_text_centered(pm, &letter, Font { px: 14.0, weight: 600 }, r, p.text);
+                s.draw_text_centered(pm, &letter, Font { px: 13.0, weight: 600 }, r, p.text);
             }
         }
         Kind::Field(field) => {
             let editing = s.editing == Some(*field);
             let lit = s.anims.follow(Key::Hover(c.ctl), if hovered && !editing { 1.0 } else { 0.0 }, QUICK_FADE);
-            let radius = s.px(9.0) as f32;
-            fill_rr(pm, x, y, w, h, radius, p.ink(if editing { 0.09 } else { 0.05 + 0.03 * lit }));
-            stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), if editing { p.line(0.24) } else { p.line(0.06) });
+            let focus = s.anims.follow(Key::Pressed(c.ctl), if editing { 1.0 } else { 0.0 }, HOVER);
+            let radius = control_radius(s, c);
+            // Editing, its fill matches the text box laid over it.
+            fill_rr(pm, x, y, w, h, radius, if editing { edit_background(&p) } else { p.ink(0.035 + 0.025 * lit) });
+            stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), mix(p.line(0.09 + 0.04 * lit), alpha(p.accent, 0.9), focus));
             if editing && !s.preview {
                 return;
             }
@@ -2143,13 +2245,10 @@ fn draw_picker(s: &mut State, pm: &mut PixmapMut, c: &Control, r: IRect, chosen:
         };
         let ty = if top { y + pad } else { y + h - pad - toast_h };
         if i == chosen {
-            fill_rr(pm, tx, ty, toast_w, toast_h, toast_h / 2.0, p.accent);
-        } else if lit > 0.01 {
-            fill_rr(pm, tx, ty, toast_w, toast_h, toast_h / 2.0, p.ink(0.35 * lit));
+            fill_rr(pm, tx, ty, toast_w, toast_h, s.px(2.0) as f32, p.accent);
         } else {
-            let dot = s.px(4.0) as f32;
-            let (cx, cy) = (tx + toast_w / 2.0, ty + toast_h / 2.0);
-            fill_rr(pm, cx - dot / 2.0, cy - dot / 2.0, dot, dot, dot / 2.0, p.ink(0.22));
+            // Every spot shows the popup's shape, faint, and firmer under the pointer.
+            fill_rr(pm, tx, ty, toast_w, toast_h, s.px(2.0) as f32, p.ink(0.12 + 0.22 * lit));
         }
         let _ = spot;
     }
@@ -2206,19 +2305,16 @@ fn draw_bar_picker(s: &mut State, pm: &mut PixmapMut, c: &Control, r: IRect, cho
             _ => by,
         };
         if i == chosen {
-            fill_rr(pm, bx, by, bw, bh, thick / 2.0, p.accent);
-        } else if lit > 0.01 {
-            fill_rr(pm, bx, by, bw, bh, thick / 2.0, p.ink(0.35 * lit));
+            fill_rr(pm, bx, by, bw, bh, s.px(2.0) as f32, p.accent);
         } else {
-            let dot = s.px(4.0) as f32;
-            let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
-            fill_rr(pm, cx - dot / 2.0, cy - dot / 2.0, dot, dot, dot / 2.0, p.ink(0.22));
+            // Every place shows the bar, faint, and firmer under the pointer.
+            fill_rr(pm, bx, by, bw, bh, s.px(2.0) as f32, p.ink(0.12 + 0.22 * lit));
         }
     }
 }
 
-const CAP_H: f32 = 22.0;
-const CAP_PAD: f32 = 7.0;
+const CAP_H: f32 = 21.0;
+const CAP_PAD: f32 = 6.0;
 const CAP_GAP: f32 = 4.0;
 
 /// How wide one key cap is.
@@ -2248,11 +2344,12 @@ fn draw_caps(s: &State, pm: &mut PixmapMut, keys: &str, x: i32, middle_y: i32, o
         let label = hotkey::cap_label(key);
         let width = cap_width(s, key);
         let (fx, fy, fw, fh) = (at as f32, top as f32, width as f32, height as f32);
-        let radius = s.px(6.0) as f32;
-        fill_rr(pm, fx, fy + s.scale, fw, fh, radius, alpha(p.ink(0.14), opacity));
-        fill_rr(pm, fx, fy, fw, fh - s.scale, radius, alpha(over(over(p.bg, p.ink(0.07)), p.ink(0.1)), opacity));
-        stroke_rr(pm, fx, fy, fw, fh, radius, s.scale.max(1.0).round(), alpha(p.line(0.07), opacity));
-        s.draw_text_centered(pm, label, CAP, IRect::new(at, top, width, height - s.px(1.0)), alpha(p.text, opacity));
+        let radius = s.px(5.0) as f32;
+        // Flat: a faint face and a hairline edge, so a row of them reads as keys without
+        // shouting over the row's text.
+        fill_rr(pm, fx, fy, fw, fh, radius, alpha(over(p.bg, p.ink(0.07)), opacity));
+        stroke_rr(pm, fx, fy, fw, fh, radius, s.scale.max(1.0).round(), alpha(p.line(0.1), opacity));
+        s.draw_text_centered(pm, label, CAP, IRect::new(at, top, width, height), alpha(p.secondary, opacity));
         at += width + s.px(CAP_GAP);
     }
 }
@@ -2288,6 +2385,7 @@ fn draw_scrollbar(s: &mut State, pm: &mut PixmapMut) {
 
 thread_local! {
     static BAR_AWAKE: Cell<bool> = const { Cell::new(false) };
+    static NAV_LOGO: std::cell::RefCell<Option<(i32, tiny_skia::Pixmap)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn bar_awake(_s: &State) -> bool {
@@ -2310,24 +2408,11 @@ fn thumb(s: &State) -> Option<(i32, i32)> {
     Some((y, h))
 }
 
-fn current_tab(s: &State) -> usize {
-    if let Some(tab) = s.pinned_tab {
-        return tab;
-    }
-    let max = s.max_scroll();
-    if max > 0.0 && s.scroll_to >= max - 1.0 {
-        return TABS.len() - 1;
-    }
-    let read = s.scroll_to.round() as i32 + s.px(60.0);
-    (0..TABS.len()).rev().find(|t| s.scene.tab_tops[*t] <= read).unwrap_or(0)
-}
-
-fn tab_rects(s: &State) -> (IRect, Vec<IRect>) {
-    let inset = s.px(SEG_INSET);
-    let (tw, th) = (s.px(TAB_W), s.px(TAB_H));
-    let outer = IRect::new(s.px(MARGIN), s.px(TITLE_H), tw * TABS.len() as i32 + 2 * inset, th + 2 * inset);
-    let cells = (0..TABS.len()).map(|i| IRect::new(outer.x + inset + i as i32 * tw, outer.y + inset, tw, th)).collect();
-    (outer, cells)
+/// The pages in the column on the left, top to bottom.
+fn nav_rects(s: &State) -> Vec<IRect> {
+    let (inset, h) = (s.px(NAV_INSET), s.px(NAV_ITEM_H));
+    let top = s.px(78.0);
+    (0..TABS.len()).map(|i| IRect::new(inset, top + i as i32 * (h + s.px(2.0)), s.px(NAV_W) - 2 * inset, h)).collect()
 }
 
 fn caption_rects(s: &State) -> [(Ctl, IRect); 2] {
@@ -2336,15 +2421,141 @@ fn caption_rects(s: &State) -> [(Ctl, IRect); 2] {
     [(Ctl::Minimize, IRect::new(width - 2 * w, 0, w, h)), (Ctl::Close, IRect::new(width - w, 0, w, h))]
 }
 
-fn draw_header(s: &mut State, pm: &mut PixmapMut) {
+/// The strip along the top of the page: it hides what scrolls up under it, gets a line once
+/// something has, and carries "Saved", minimize and close.
+fn draw_strip(s: &mut State, pm: &mut PixmapMut) {
     let p = s.palette;
     let (width, _) = s.size();
     let header = s.header_h();
-    ui::fill_rect(pm, IRect::new(0, 0, width, header), p.bg);
-    let title_h = s.px(TITLE_H);
-    s.draw_text(pm, "Settings", TITLE, s.px(MARGIN + 4.0), (title_h - s.line_h(TITLE)) / 2 + s.px(4.0), p.text);
+    let nav = s.px(NAV_W);
+    ui::fill_rect(pm, IRect::new(nav, 0, width - nav, header), p.bg);
+    let divider = s.anims.follow(Key::Divider, if s.scroll > 0.5 { 1.0 } else { 0.0 }, SLOW_FADE);
+    if divider > 0.004 {
+        let thin = s.px(1.0).max(1);
+        ui::fill_rect(pm, IRect::new(nav, header - thin, width - nav, thin), p.line(0.08 * divider));
+    }
     draw_captions(s, pm);
-    draw_tabs_and_saved(s, pm);
+
+    // "Saved": a quiet word left of the window's buttons that shows at once and fades away.
+    let saved = s.anims.follow(Key::Saved, if s.saved_on { 1.0 } else { 0.0 }, SAVED_FADE);
+    if let (Some((text, alert)), true) = (s.saved.clone(), saved > 0.004) {
+        let (tw, th) = s.measure(&text, SMALL);
+        let icon = if alert { 0 } else { s.px(16.0) };
+        let x = width - 2 * s.px(CAPTION_W) - s.px(14.0) - tw - icon;
+        let middle = s.px(CAPTION_H) / 2;
+        let ink = alpha(if alert { p.warning } else { p.subtle }, saved);
+        if !alert {
+            let (cx, cy) = (x as f32 + s.px(5.0) as f32, middle as f32);
+            let u = s.scale;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - 4.0 * u, cy);
+            pb.line_to(cx - 1.2 * u, cy + 3.0 * u);
+            pb.line_to(cx + 4.2 * u, cy - 3.2 * u);
+            if let Some(path) = pb.finish() {
+                let stroke = Stroke { width: 1.5 * u, line_cap: LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+                pm.stroke_path(&path, &paint(ink), &stroke, Transform::identity(), None);
+            }
+        }
+        s.draw_text(pm, &text, SMALL, x + icon, middle - th / 2, ink);
+    }
+}
+
+/// The column on the left: Prism's mark and name, the pages, and the version at the foot. The
+/// page shown has a quiet fill that glides to the next one picked.
+fn draw_nav(s: &mut State, pm: &mut PixmapMut) {
+    let p = s.palette;
+    let (_, height) = s.size();
+    let nav = s.px(NAV_W);
+    let thin = s.px(1.0).max(1);
+    ui::fill_rect(pm, IRect::new(0, 0, nav, height), p.rail);
+    ui::fill_rect(pm, IRect::new(nav - thin, 0, thin, height), p.line(if p.dark { 0.06 } else { 0.08 }));
+
+    let mark = s.px(22.0);
+    let (mx, my) = (s.px(NAV_INSET + 10.0), s.px(30.0));
+    // The mark is the same each frame: drawn once per size, then reused.
+    NAV_LOGO.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(size, _)| *size != mark) {
+            let mut logo = render_dragged(mark as u32, 1.0);
+            logo.data_mut().chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            *cache = Some((mark, logo));
+        }
+        if let Some((_, logo)) = cache.as_ref() {
+            pm.draw_pixmap(mx, my, logo.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    });
+    let name_font = Font { px: 14.0, weight: 600 };
+    s.draw_text(pm, crate::util::APP_NAME, name_font, mx + mark + s.px(9.0), my + (mark - s.line_h(name_font)) / 2, p.text);
+
+    let items = nav_rects(s);
+    let step = items.get(1).map_or(0, |r| r.y - items[0].y) as f32;
+    let glide = s.anims.follow(Key::Slide(Ctl::Tab), s.page as f32, GLIDE);
+    // High contrast swaps the label's colour at once, so its fill moves at once too.
+    let at = if p.high_contrast { s.page as f32 } else { glide };
+    let first = items[0];
+    let (fx, fy, fw, fh) = (first.x as f32, first.y as f32 + at * step, first.w as f32, first.h as f32);
+    let radius = s.px(RADIUS) as f32;
+    let chosen = if p.high_contrast { p.accent } else { p.ink(if p.dark { 0.07 } else { 0.055 }) };
+    fill_rr(pm, fx, fy, fw, fh, radius, chosen);
+    for (i, r) in items.iter().enumerate() {
+        let lit = s.anims.follow(Key::HoverPart(Ctl::Tab, i), if s.hover == Some((Ctl::Tab, i)) && i != s.page { 1.0 } else { 0.0 }, HOVER);
+        if lit > 0.004 {
+            let (x, y, w, h) = rect_f(*r);
+            fill_rr(pm, x, y, w, h, radius, p.ink(0.04 * lit));
+        }
+        let color = if i == s.page {
+            if p.high_contrast { p.on_accent } else { p.text }
+        } else {
+            mix(p.subtle, p.text, lit * 0.7)
+        };
+        // One weight for every page, so a label doesn't change width as the fill arrives.
+        let font = BODY;
+        s.draw_text(pm, TABS[i], font, r.x + s.px(10.0), r.y + (r.h - s.line_h(font)) / 2, color);
+    }
+    if s.focus == Some(Ctl::Tab) && s.focus_ring {
+        let r = items[s.page].inflate(s.px(2.0));
+        let (x, y, w, h) = rect_f(r);
+        stroke_rr(pm, x, y, w, h, radius + s.px(2.0) as f32, (2.0 * s.scale).round().max(2.0), alpha(p.accent, 0.9));
+    }
+
+    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+    let vh = s.line_h(SMALL);
+    s.draw_text(pm, &version, SMALL, s.px(NAV_INSET + 10.0), height - s.px(20.0) - vh, p.muted);
+}
+
+/// Shows another page, where it was last scrolled to, rising and fading in.
+fn go_page(s: &mut State, page: usize) {
+    let page = page.min(TABS.len() - 1);
+    if page == s.page {
+        return;
+    }
+    // Whatever was half done on the page being left is finished first.
+    stop_recording(s);
+    if s.tool_listening.is_some() {
+        stop_tool_listening(s);
+        s.tool_note = None;
+    }
+    if s.editing.is_some() {
+        end_edit(s, true);
+    }
+    s.page_scroll[s.page] = s.scroll_to;
+    s.page = page;
+    s.hover = None;
+    s.hover_row = None;
+    if s.focus != Some(Ctl::Tab) {
+        s.focus = None;
+    }
+    // Only the layout: the frame that shows it comes with the page's fade.
+    s.scene = layout(s);
+    s.scene_stale = false;
+    s.scroll_to = s.page_scroll[page].clamp(0.0, s.max_scroll());
+    s.scroll = s.scroll_to;
+    let still = s.anims.still;
+    s.anims.map.insert(Key::Page, Anim { value: if still { 1.0 } else { 0.0 }, velocity: 0.0, target: 1.0, motion: PAGE_IN });
+    // Rows on the new page start unlit, not fading out from the last page's hover.
+    s.anims.map.retain(|k, _| !matches!(k, Key::Hover(_) | Key::HoverPart(..)) || matches!(k, Key::HoverPart(Ctl::Tab, _)));
+    place_edit(s);
+    animate(s);
 }
 
 /// Minimize and close, at the top right.
@@ -2371,70 +2582,6 @@ fn draw_captions(s: &mut State, pm: &mut PixmapMut) {
     }
 }
 
-fn draw_tabs_and_saved(s: &mut State, pm: &mut PixmapMut) {
-    let p = s.palette;
-    let (width, _) = s.size();
-    let header = s.header_h();
-    // "Saved": a quiet word at the end of the tab row that fades in and out.
-    let saved = s.anims.follow(Key::Saved, if s.saved_on { 1.0 } else { 0.0 }, SLOW_FADE);
-    if let (Some((text, alert)), true) = (s.saved.clone(), saved > 0.004) {
-        let (tw, th) = s.measure(&text, SMALL);
-        let icon = if alert { 0 } else { s.px(16.0) };
-        let (outer, _) = tab_rects(s);
-        let x = width - s.px(MARGIN) - tw - icon;
-        let middle = outer.y + outer.h / 2;
-        let ink = alpha(if alert { p.warning } else { p.muted }, saved);
-        if !alert {
-            let (cx, cy) = (x as f32 + s.px(5.0) as f32, middle as f32);
-            let u = s.scale;
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - 4.0 * u, cy);
-            pb.line_to(cx - 1.2 * u, cy + 3.0 * u);
-            pb.line_to(cx + 4.2 * u, cy - 3.2 * u);
-            if let Some(path) = pb.finish() {
-                let stroke = Stroke { width: 1.5 * u, line_cap: LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
-                pm.stroke_path(&path, &paint(ink), &stroke, Transform::identity(), None);
-            }
-        }
-        s.draw_text(pm, &text, SMALL, x + icon, middle - th / 2, ink);
-    }
-
-    // Tabs: a sliding pill over the four.
-    let (outer, cells) = tab_rects(s);
-    let (x, y, w, h) = rect_f(outer);
-    fill_rr(pm, x, y, w, h, h / 2.0, p.ink(0.05));
-    if p.high_contrast {
-        stroke_rr(pm, x, y, w, h, h / 2.0, 1.0, p.text);
-    }
-    let tab = current_tab(s);
-    let at = s.anims.follow(Key::Slide(Ctl::Tab), tab as f32, Motion::Spring);
-    let first = cells[0];
-    let pill_x = first.x as f32 + at * first.w as f32;
-    let (pw, ph) = (first.w as f32, first.h as f32);
-    fill_rr(pm, pill_x, first.y as f32, pw, ph, ph / 2.0, if p.high_contrast { p.accent } else { p.ink(0.11) });
-    stroke_rr(pm, pill_x, first.y as f32, pw, ph, ph / 2.0, s.scale.max(1.0).round(), p.line(0.06));
-    for (i, cell) in cells.iter().enumerate() {
-        let lit = s.anims.follow(Key::HoverPart(Ctl::Tab, i), if s.hover == Some((Ctl::Tab, i)) { 1.0 } else { 0.0 }, QUICK_FADE);
-        let color = if i == tab {
-            if p.high_contrast { p.on_accent } else { p.text }
-        } else {
-            mix(p.subtle, p.secondary, lit)
-        };
-        s.draw_text_centered(pm, TABS[i], Font { px: 13.0, weight: 600 }, *cell, color);
-    }
-    if s.focus == Some(Ctl::Tab) && s.focus_ring {
-        let r = outer.inflate(s.px(3.0));
-        let (x, y, w, h) = rect_f(r);
-        stroke_rr(pm, x, y, w, h, h / 2.0, (2.0 * s.scale).round().max(2.0), alpha(p.accent, 0.9));
-    }
-
-    // A line under the header, once something has scrolled up behind it.
-    let divider = s.anims.follow(Key::Divider, if s.scroll > 0.5 { 1.0 } else { 0.0 }, SLOW_FADE);
-    if divider > 0.004 {
-        ui::fill_rect(pm, IRect::new(0, header - s.px(1.0).max(1), width, s.px(1.0).max(1)), p.line(0.07 * divider));
-    }
-}
-
 // --- Hit testing ------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2455,13 +2602,17 @@ fn hit(s: &State, x: i32, y: i32) -> Hit {
         }
     }
     let header = s.header_h();
-    if y < header {
-        let (outer, cells) = tab_rects(s);
-        if outer.contains(x, y) {
-            let i = cells.iter().position(|c| c.contains(x, y) || (x < c.right() && c.x <= x)).unwrap_or(0);
-            return Hit::Control(Ctl::Tab, i.min(TABS.len() - 1));
+    if s.welcome.is_none() {
+        if x < s.px(NAV_W) {
+            return match nav_rects(s).iter().position(|r| r.contains(x, y)) {
+                Some(i) => Hit::Control(Ctl::Tab, i),
+                // The rest of the column moves the window.
+                None => Hit::Caption,
+            };
         }
-        return Hit::Caption;
+        if y < header {
+            return Hit::Caption;
+        }
     }
     let (width, _) = s.size();
     if x >= width - s.px(14.0) {
@@ -2548,7 +2699,6 @@ fn animate(s: &mut State) {
 }
 
 fn scroll_by(s: &mut State, delta: f32) {
-    s.pinned_tab = None;
     scroll_toward(s, s.scroll_to + delta);
 }
 
@@ -2571,12 +2721,6 @@ fn wake_bar(s: &mut State) {
     }
 }
 
-fn jump_to_tab(s: &mut State, tab: usize) {
-    let top = s.scene.tab_tops[tab.min(TABS.len() - 1)] - s.px(14.0);
-    scroll_toward(s, top as f32);
-    s.pinned_tab = Some(tab);
-}
-
 /// Scrolls so `r` (page coordinates) is in view.
 fn reveal(s: &mut State, r: IRect) {
     let margin = s.px(24.0) as f32;
@@ -2591,7 +2735,7 @@ fn reveal(s: &mut State, r: IRect) {
 
 fn activate(s: &mut State, ctl: Ctl, part: usize) {
     match ctl {
-        Ctl::Tab => jump_to_tab(s, part),
+        Ctl::Tab => go_page(s, part),
         Ctl::Minimize => unsafe {
             let _ = ShowWindow(s.hwnd, SW_MINIMIZE);
         },
@@ -2672,6 +2816,14 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
         Ctl::Notify => {
             let on = !s.settings.notify;
             commit(s, |settings| settings.notify = on);
+        }
+        Ctl::Accent => {
+            use prism_core::settings::Accent;
+            let accent = if part == 0 { Accent::Windows } else { Accent::Violet };
+            if accent != s.settings.accent {
+                commit(s, |settings| settings.accent = accent);
+                s.palette = s.palette.with_accent(accent);
+            }
         }
         Ctl::CheckUpdates => {
             let on = !s.settings.check_updates;
@@ -3133,8 +3285,8 @@ fn move_focus(s: &mut State, back: bool) {
 /// Left and Right on a set of choices.
 fn step_choice(s: &mut State, ctl: Ctl, by: i32) {
     if ctl == Ctl::Tab {
-        let tab = (current_tab(s) as i32 + by).clamp(0, TABS.len() as i32 - 1) as usize;
-        jump_to_tab(s, tab);
+        let page = (s.page as i32 + by).clamp(0, TABS.len() as i32 - 1) as usize;
+        go_page(s, page);
         return;
     }
     let Some(c) = s.control(ctl).cloned() else { return };
@@ -3170,8 +3322,8 @@ fn on_key(s: &mut State, vk: u16) -> bool {
 fn on_settings_key(s: &mut State, vk: u16, shift: bool, ctrl: bool, line: f32) -> bool {
     match vk {
         v if v == VK_TAB.0 && ctrl => {
-            let tab = (current_tab(s) + if shift { TABS.len() - 1 } else { 1 }) % TABS.len();
-            jump_to_tab(s, tab);
+            let page = (s.page + if shift { TABS.len() - 1 } else { 1 }) % TABS.len();
+            go_page(s, page);
         }
         v if v == VK_TAB.0 => move_focus(s, shift),
         v if v == VK_ESCAPE.0 => unsafe {
@@ -3193,6 +3345,11 @@ fn on_settings_key(s: &mut State, vk: u16, shift: bool, ctrl: bool, line: f32) -
                 s.focus_ring = true;
                 step_choice(s, ctl, by);
             }
+        }
+        // In the column of pages, reached by keyboard, Up and Down move between them. After a
+        // click they scroll the page, as anyone reading on would expect.
+        v if (v == VK_UP.0 || v == VK_DOWN.0) && s.focus == Some(Ctl::Tab) && s.focus_ring && s.welcome.is_none() => {
+            step_choice(s, Ctl::Tab, if v == VK_UP.0 { -1 } else { 1 });
         }
         v if v == VK_UP.0 => scroll_by(s, -line),
         v if v == VK_DOWN.0 => scroll_by(s, line),
@@ -3225,7 +3382,6 @@ fn on_mouse_move(s: &mut State, x: i32, y: i32) {
             let inset = s.px(8.0);
             let track = (height - s.header_h() - 2 * inset - th).max(1) as f32;
             let at = (y - grab - s.header_h() - inset) as f32 / track;
-            s.pinned_tab = None;
             s.scroll_to = (at * s.max_scroll()).clamp(0.0, s.max_scroll()).round();
             s.scroll = s.scroll_to;
             place_edit(s);
@@ -3315,7 +3471,8 @@ fn on_mouse_down(s: &mut State, x: i32, y: i32) {
                     let _ = SetFocus(Some(s.hwnd));
                 }
             }
-            if !matches!(ctl, Ctl::Minimize | Ctl::Close | Ctl::Tab) {
+            // A page clicked keeps the focus, so Tab goes on from it. Up and Down still scroll.
+            if !matches!(ctl, Ctl::Minimize | Ctl::Close) {
                 s.focus = Some(ctl);
             }
             unsafe {
@@ -3395,13 +3552,13 @@ fn create_edit_font(s: &State) -> HFONT {
     }
 }
 
-/// The text box's background: the field's fill over the card over the window.
+/// The text box's background: a field being edited, solid, so the native text box matches it.
 fn edit_background(p: &Palette) -> Rgba {
-    over(over(p.bg, p.ink(0.04 * 0.8)), p.ink(0.09))
+    over(p.bg, p.ink(0.06))
 }
 
 fn apply_palette(s: &mut State) {
-    s.palette = Palette::current();
+    s.palette = Palette::current().with_accent(s.settings.accent);
     s.anims.still = !motion_allowed();
     unsafe {
         if !s.edit_brush.is_invalid() {
@@ -3423,6 +3580,11 @@ fn apply_palette(s: &mut State) {
 }
 
 fn apply_scale(s: &mut State, dpi: u32) {
+    // Scroll positions are in pixels: keep each page at the same place in its content.
+    let ratio = dpi as f32 / 96.0 / s.scale;
+    s.scroll *= ratio;
+    s.scroll_to *= ratio;
+    s.page_scroll.iter_mut().for_each(|y| *y *= ratio);
     s.scale = dpi as f32 / 96.0;
     unsafe {
         if !s.edit_font.is_invalid() {
@@ -3815,7 +3977,13 @@ pub fn eats_key(message: &MSG) -> bool {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
-            move_focus(s, shift);
+            if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && s.welcome.is_none() {
+                // Ctrl+Tab changes page here too, as it does everywhere else in the window.
+                let page = (s.page + if shift { TABS.len() - 1 } else { 1 }) % TABS.len();
+                go_page(s, page);
+            } else {
+                move_focus(s, shift);
+            }
             true
         }
         k if k == VK_RETURN.0 => {
@@ -3888,7 +4056,8 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
             scroll: 0.0,
             scroll_to: 0.0,
             scroll_frame: None,
-            pinned_tab: None,
+            page: 0,
+            page_scroll: [0.0; 4],
             hover: None,
             hover_row: None,
             pressed: None,
@@ -3960,7 +4129,16 @@ pub fn preview(what: &str, out: &Path) -> i32 {
     let Some(hwnd) = build(settings, true, welcome_page.is_some()) else { return 3 };
     let Some(s) = state(hwnd) else { return 3 };
     if extras.contains(&"light") {
-        s.palette = LIGHT;
+        s.palette = LIGHT.with_accent(s.settings.accent);
+    }
+    // "narrow": as squeezed as on a 1280 pixel screen at 200%.
+    if extras.contains(&"narrow") {
+        let (_, h) = s.size();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, s.px(624.0), h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        resize_canvas(s);
+        s.scene_stale = true;
     }
     // Other apps to import from, before choosing a welcome page, as they add one: "import" is
     // Greenshot and Lightshot, as examples, and "found" is what's really on this computer.
@@ -3982,8 +4160,7 @@ pub fn preview(what: &str, out: &Path) -> i32 {
     match welcome_page {
         Some(page) => welcome_go(s, page),
         None => {
-            jump_to_tab(s, tab);
-            s.scroll = s.scroll_to;
+            go_page(s, tab);
         }
     }
     for extra in &extras {
@@ -4002,13 +4179,12 @@ pub fn preview(what: &str, out: &Path) -> i32 {
                 s.saved_on = true;
             }
             "end" => {
-                s.pinned_tab = None;
                 s.scroll_to = s.max_scroll();
                 s.scroll = s.scroll_to;
             }
             "hover" => {
-                // The first row of the tab, lit.
-                if let Some(row) = s.scene.rows.iter().find(|r| r.rect.y >= s.scene.tab_tops[tab]) {
+                // The first row of the page, lit.
+                if let Some(row) = s.scene.rows.first() {
                     s.hover_row = row.ctl;
                 }
                 s.near_bar = true;
@@ -4022,7 +4198,6 @@ pub fn preview(what: &str, out: &Path) -> i32 {
                 };
                 if let Some(by) = other.strip_prefix("scroll").and_then(|n| n.parse::<f32>().ok()) {
                     render(s);
-                    s.pinned_tab = None;
                     s.scroll_to = (s.scroll_to + by * s.scale).clamp(0.0, s.max_scroll());
                     s.scroll = s.scroll_to;
                 } else if let Some((x, y)) = other.strip_prefix("move").and_then(at) {
@@ -4052,9 +4227,6 @@ pub fn preview(what: &str, out: &Path) -> i32 {
     }
     if let Some(dump) = std::env::var_os("PRISM_DUMP") {
         let mut text = format!("scroll {} max {} height {}\n", s.scroll, s.max_scroll(), s.scene.height);
-        for c in &s.scene.cards {
-            text += &format!("card {c:?}\n");
-        }
         for r in &s.scene.rows {
             text += &format!("row {:?} {}\n", r.rect, r.label);
         }
@@ -4112,20 +4284,65 @@ mod tests {
     }
 
     #[test]
-    fn springs_and_fades_arrive() {
+    fn glides_and_fades_arrive_without_overshooting() {
         let mut anims = Anims::default();
         anims.follow(Key::Divider, 0.0, SLOW_FADE);
-        anims.follow(Key::Slide(Ctl::Tab), 0.0, Motion::Spring);
+        anims.follow(Key::Slide(Ctl::Tab), 0.0, GLIDE);
         anims.follow(Key::Divider, 1.0, SLOW_FADE);
-        anims.follow(Key::Slide(Ctl::Tab), 3.0, Motion::Spring);
+        anims.follow(Key::Slide(Ctl::Tab), 3.0, GLIDE);
         let mut overshot = false;
+        let mut frames = 0;
+        // At 60 Hz, a long frame for these.
         for _ in 0..200 {
             anims.last = Some(Instant::now() - Duration::from_millis(16));
             anims.tick();
-            overshot |= anims.value(Key::Slide(Ctl::Tab)) > 3.0;
+            overshot |= anims.value(Key::Slide(Ctl::Tab)) > 3.0 || anims.value(Key::Divider) > 1.0;
+            frames += 1;
+            if !anims.busy() {
+                break;
+            }
         }
-        assert!((anims.value(Key::Divider) - 1.0).abs() < 0.001);
-        assert!((anims.value(Key::Slide(Ctl::Tab)) - 3.0).abs() < 0.01);
-        assert!(overshot, "the spring overshoots a little, like ease-out-back");
+        assert_eq!(anims.value(Key::Divider), 1.0);
+        assert_eq!(anims.value(Key::Slide(Ctl::Tab)), 3.0);
+        assert!(!overshot, "nothing overshoots: motion eases out and stops");
+        // Settled well within half a second.
+        assert!(frames < 30, "took {frames} frames");
+    }
+
+    #[test]
+    fn a_glide_sent_somewhere_new_turns_without_a_jump() {
+        let mut anims = Anims::default();
+        anims.follow(Key::Slide(Ctl::Tab), 0.0, GLIDE);
+        anims.follow(Key::Slide(Ctl::Tab), 3.0, GLIDE);
+        for _ in 0..4 {
+            anims.last = Some(Instant::now() - Duration::from_millis(8));
+            anims.tick();
+        }
+        let before = anims.value(Key::Slide(Ctl::Tab));
+        anims.follow(Key::Slide(Ctl::Tab), 0.0, GLIDE);
+        anims.last = Some(Instant::now() - Duration::from_millis(3));
+        anims.tick();
+        let after = anims.value(Key::Slide(Ctl::Tab));
+        assert!((after - before).abs() < 0.2, "{before} to {after} in one 300 Hz frame");
+    }
+
+    #[test]
+    fn a_glide_sent_nearer_mid_flight_never_passes_it() {
+        // General to Saving, changed to Shortcuts 24 ms in: the fill stops at Shortcuts.
+        let mut anims = Anims::default();
+        anims.follow(Key::Slide(Ctl::Tab), 0.0, GLIDE);
+        anims.follow(Key::Slide(Ctl::Tab), 3.0, GLIDE);
+        for _ in 0..3 {
+            anims.last = Some(Instant::now() - Duration::from_millis(8));
+            anims.tick();
+        }
+        anims.follow(Key::Slide(Ctl::Tab), 1.0, GLIDE);
+        for _ in 0..60 {
+            anims.last = Some(Instant::now() - Duration::from_millis(4));
+            anims.tick();
+            let at = anims.value(Key::Slide(Ctl::Tab));
+            assert!(at <= 1.0 + 1e-4, "went past to {at}");
+        }
+        assert_eq!(anims.value(Key::Slide(Ctl::Tab)), 1.0);
     }
 }
