@@ -203,6 +203,11 @@ pub fn on_timer(id: usize) {
             let due = with(|u| u.last_check.is_none_or(|at| at.elapsed().map_or(true, |since| since >= DAY))).unwrap_or(false);
             if wanted && due {
                 begin(false);
+            } else if with(|u| !std::mem::replace(&mut u.cleaned, true)).unwrap_or(false) {
+                // Nothing is being looked for, so there's no first look to clear up at: what an
+                // earlier update left goes now. Here and not on a thread of its own, so it's
+                // over before a look asked for in Settings can bring anything down.
+                clean_up();
             }
         },
         PROMPT_TIMER => unsafe {
@@ -413,19 +418,22 @@ pub fn install() {
             });
             changed();
             // With the exe that works moved aside, what's said is how to get Prism back, and a
-            // popup has room for one line of it. So it's written down beside the exe as well,
-            // where it outlasts the popup, the next look for an update and Prism itself. The
-            // popup stays a while, and a click opens the note.
+            // popup has room for one line of it. So it's written down beside the exe, where it
+            // outlasts the popup, the next look for an update and Prism itself. The popup stays
+            // a while and says to click it, which opens the note.
             let exe = std::env::current_exe().unwrap_or_default();
-            let click = match stuck.then(|| write_note(&exe, &why)) {
-                Some(Some(note)) => crate::toast::Click::Open(note),
+            let (says, click) = match stuck.then(|| write_note(&exe, &why)) {
+                Some(Some(note)) => ("Click here to read what to do next.", crate::toast::Click::Open(note)),
                 // It couldn't be written, on a full disk for one. A click shows where the exes
                 // are, at least.
-                Some(None) => crate::toast::Click::Reveal([sibling(&exe, ".old"), staged.file.clone()].into_iter().find(|file| file.exists()).unwrap_or(exe)),
-                None => crate::toast::Click::None,
+                Some(None) => (
+                    "Click here to see where its files are now.",
+                    crate::toast::Click::Reveal([sibling(&exe, ".old"), staged.file.clone()].into_iter().find(|file| file.exists()).unwrap_or(exe)),
+                ),
+                None => (why.as_str(), crate::toast::Click::None),
             };
             let life = if stuck { crate::toast::ATTENTION_MS } else { crate::toast::LIFE_MS };
-            crate::toast::show_for("Couldn't update Prism", &why, None, None, click, life);
+            crate::toast::show_for("Couldn't update Prism", says, None, None, click, life);
         }
     }
 }
@@ -435,7 +443,7 @@ pub fn install() {
 const NOTE: &str = ".update.txt";
 
 /// Writes `why` down in a text file beside `exe`, and says where it is. It's cleared away
-/// with the other leftovers, once Prism has been started again and looks for an update.
+/// with the other leftovers, shortly after Prism is next started.
 fn write_note(exe: &Path, why: &str) -> Option<PathBuf> {
     let note = sibling(exe, NOTE);
     std::fs::write(&note, format!("{why}\r\n")).ok()?;

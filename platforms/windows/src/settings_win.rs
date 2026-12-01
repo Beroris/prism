@@ -107,6 +107,7 @@ const SNIPPING_ON: &str = "These capture a region with Prism instead of opening 
 const SNIPPING_OFF: &str = "Snipping Tool has these. Turn this on and they capture a region with Prism instead.";
 const SNIPPING_FAILED: &str = "Couldn't take Win+Shift+S from Snipping Tool, so only Print Screen opens Prism. Try turning this off and on again.";
 const SNIPPING_NOT_NOTED: &str = "Windows' own shortcut settings were left alone: Prism couldn't save a note of how they were set, to put them back later. Once its settings file can be written, turn this off and on again.";
+const SNIPPING_UNREAD: &str = "Windows' own shortcut settings were left alone: Windows wouldn't let Prism read how they're set, so there was nothing to note for putting them back later. Try turning this off and on again.";
 const SNIPPING_OWED: &str = "Windows wouldn't let its own shortcut settings be put back, so these may not open Snipping Tool yet. Prism tries again each time it starts.";
 const SNIPPING_WAITING: &str = "These capture a region with Prism. Over apps running as administrator, Win+Shift+S opens Snipping Tool until you sign out and back in once.";
 const SEARCH_ON: &str = "Windows turns Win+S off along with Win+Shift+S, so Prism opens Search for it.";
@@ -721,8 +722,9 @@ struct State {
     /// Read from the registry once, as it isn't part of the settings file.
     autostart: bool,
     snipping_failed: bool,
-    /// The keys weren't taken because the note of how Windows had them couldn't be saved.
-    snipping_unnoted: bool,
+    /// The keys weren't taken because how Windows had them couldn't be noted, and what
+    /// stopped it.
+    snipping_unnoted: Option<app::NotNoted>,
     scene: Scene,
     scene_stale: bool,
     anims: Anims,
@@ -737,6 +739,11 @@ struct State {
     hover: Option<(Ctl, usize)>,
     hover_row: Option<Ctl>,
     pressed: Option<(Ctl, usize)>,
+    /// Which of its two the update button was (see [`button_part`]) in the last picture drawn
+    /// of the window, or [`UNSEEN`] if it wasn't in view there. A click or a key press is of
+    /// what's on the screen, and the page as laid out can be ahead of that: what a screen
+    /// reader asks lays it out afresh without drawing it.
+    update_drawn: usize,
     thumb_grab: Option<i32>,
     near_bar: bool,
     tracking_leave: bool,
@@ -1327,6 +1334,48 @@ fn update_phase(s: &State) -> crate::update::Phase {
     PREVIEW_UPDATE.with(|p| p.borrow().clone()).unwrap_or_else(|| if s.preview { Phase::Idle } else { crate::update::phase() })
 }
 
+/// The update button's part (see `State::update_drawn`) when it was scrolled out of view in
+/// the last picture drawn, so nobody has seen what it says. No press is taken as one of it.
+const UNSEEN: usize = usize::MAX;
+
+/// What a press of the update button is to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UpdatePress {
+    Install,
+    Look,
+    OpenPage,
+    /// Already on its way.
+    Nothing,
+    /// The button has become the other one since it was pressed.
+    Stale,
+}
+
+/// What a press of the update button does, with the update at `phase`. Installing closes
+/// Prism, so it's done only when "Install now" is what was pressed, and looking for a version
+/// only when that was. Which of the two a press was made of comes with it as `part` (see
+/// [`button_part`]): a screen reader's from the node it asked, a click's and the keyboard's
+/// from the button in the picture on the screen (see `State::update_drawn`). The update
+/// moves on by itself, so by now the button may be the other one. Such a press is stale.
+fn update_press(part: usize, phase: &crate::update::Phase) -> UpdatePress {
+    use crate::update::Phase;
+    if part != usize::from(matches!(phase, Phase::Ready(_))) {
+        return UpdatePress::Stale;
+    }
+    match phase {
+        Phase::Ready(_) => UpdatePress::Install,
+        Phase::Idle | Phase::UpToDate | Phase::Failed(_) => UpdatePress::Look,
+        Phase::Available(_) => UpdatePress::OpenPage,
+        Phase::Checking | Phase::Downloading(_) | Phase::Installing => UpdatePress::Nothing,
+    }
+}
+
+/// Whether a key press is one to pass over: Enter or Space still held down, with the keyboard
+/// on the update button. The button changes under a held key, "Downloading…" into "Install
+/// now", and installing takes a press of its own.
+fn held_on_update(s: &State, vk: u16, repeat: bool) -> bool {
+    repeat && (vk == VK_RETURN.0 || vk == VK_SPACE.0) && s.focus == Some(Ctl::Update)
+}
+
 /// Updates: the switch for looking by itself, and where an update has got to, with what to do
 /// next on the right.
 fn update_rows(l: &mut Layout) {
@@ -1442,7 +1491,7 @@ fn import_or_undo(s: &mut State) {
         format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
     });
     s.snipping_failed = s.settings.replace_snipping && !applied.snipping_ok;
-    s.snipping_unnoted = s.settings.replace_snipping && applied.snipping_unnoted;
+    s.snipping_unnoted = applied.snipping_unnoted.filter(|_| s.settings.replace_snipping);
     s.restage();
 }
 
@@ -1473,7 +1522,8 @@ fn snipping_row(l: &mut Layout) {
     // and stops being so the moment Windows lets the settings be put back.
     let owed = !s.preview && !s.settings.replace_snipping && app::snipping_hand_back_owed();
     let (snip, snip_tone) = match (&s.print_screen_problem, s.snipping_failed, s.settings.replace_snipping) {
-        (_, true, true) if s.snipping_unnoted => (SNIPPING_NOT_NOTED.to_string(), Tone::Warning),
+        (_, true, true) if s.snipping_unnoted == Some(app::NotNoted::Unread) => (SNIPPING_UNREAD.to_string(), Tone::Warning),
+        (_, true, true) if s.snipping_unnoted.is_some() => (SNIPPING_NOT_NOTED.to_string(), Tone::Warning),
         (Some(problem), _, true) => (problem.clone(), Tone::Warning),
         (_, true, true) => (SNIPPING_FAILED.to_string(), Tone::Warning),
         (_, _, true) if waiting => (SNIPPING_WAITING.to_string(), Tone::Subtle),
@@ -1962,6 +2012,32 @@ fn render(s: &mut State) {
         draw(s, &mut pm);
     }
     s.canvas = Some(canvas);
+    s.update_drawn = match s.control(Ctl::Update) {
+        Some(c) if label_in_view(s, c) => button_part(c.ctl, &c.kind),
+        Some(_) => UNSEEN,
+        None => 0,
+    };
+}
+
+/// Whether the label of the button `c` is wholly in view, under the header and above the
+/// bottom edge: what it says can be read. A sliver of the button isn't enough, and the button
+/// itself may be cut off as long as every row of the label that has ink in it is on the screen.
+fn label_in_view(s: &State, c: &Control) -> bool {
+    let (Kind::Button { label, .. } | Kind::Primary { label }) = &c.kind else { return false };
+    let Some((top, bottom)) = label_ink(s, label, STRONG) else { return false };
+    let r = s.on_screen(c.rect);
+    // Placed as `draw_text_centered` places it.
+    let y = r.y + (r.h - s.measure(label, STRONG).1) / 2;
+    y + top >= s.header_h() && y + bottom <= s.size().1
+}
+
+/// The first row of `text`'s picture with ink in it, and the row after the last.
+fn label_ink(s: &State, text: &str, font: Font) -> Option<(i32, i32)> {
+    let mask = s.font.mask_weight(text, font.px * s.scale, font.weight)?;
+    let inked = |row: &u32| mask.data[(*row * mask.w) as usize..((*row + 1) * mask.w) as usize].iter().any(|&a| a > 0);
+    let top = (0..mask.h).find(inked)?;
+    let bottom = (0..mask.h).rev().find(inked)?;
+    Some((top as i32, bottom as i32 + 1))
 }
 
 fn draw(s: &mut State, pm: &mut PixmapMut) {
@@ -2719,6 +2795,11 @@ fn hit(s: &State, x: i32, y: i32) -> Hit {
                 let zone = s.measure("Reset", SMALL).0 + s.px(24.0);
                 usize::from(x >= r.right() - zone)
             }
+            // "Install now" is another button than the one in its place before it. A press
+            // only counts where it comes up on the part it went down on, so one held while
+            // the button changed isn't a click on the new one. And it's of the button that
+            // was drawn, which is the one that was seen.
+            _ if c.ctl == Ctl::Update => s.update_drawn,
             _ => 0,
         };
         return Hit::Control(c.ctl, part);
@@ -2744,7 +2825,7 @@ fn commit(s: &mut State, change: impl Fn(&mut Settings)) -> Applied {
     change(&mut s.settings);
     s.restage();
     if s.preview {
-        return Applied { saved: Saved::Yes, hotkey_problems: Vec::new(), snipping_ok: true, snipping_unnoted: false };
+        return Applied { saved: Saved::Yes, hotkey_problems: Vec::new(), snipping_ok: true, snipping_unnoted: None };
     }
     let applied = app::update_settings(&change);
     // The change is in effect either way. What's said is whether it will still be there next time.
@@ -2866,7 +2947,7 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
             let on = !s.settings.replace_snipping;
             let applied = commit(s, |settings| settings.replace_snipping = on);
             s.snipping_failed = on && !applied.snipping_ok;
-            s.snipping_unnoted = on && applied.snipping_unnoted;
+            s.snipping_unnoted = applied.snipping_unnoted.filter(|_| on);
             s.print_screen_problem = applied.hotkey_problems.iter().find(|(at, _)| *at == crate::app::PRINT_SCREEN_SLOT).map(|(_, problem)| {
                 format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
             });
@@ -2922,18 +3003,15 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
             let on = !s.settings.check_updates;
             commit(s, |settings| settings.check_updates = on);
         }
-        Ctl::Update => {
-            use crate::update::Phase;
-            if !s.preview {
-                match crate::update::phase() {
-                    Phase::Ready(_) => crate::update::install(),
-                    Phase::Idle | Phase::UpToDate | Phase::Failed(_) => crate::update::check_now(),
-                    Phase::Available(_) => crate::update::open_page(),
-                    // Already on its way.
-                    Phase::Checking | Phase::Downloading(_) | Phase::Installing => {}
-                }
-            }
-        }
+        Ctl::Update => match update_press(part, &update_phase(s)) {
+            // Dropped, and the page catches up.
+            UpdatePress::Stale => s.restage(),
+            _ if s.preview => {}
+            UpdatePress::Install => crate::update::install(),
+            UpdatePress::Look => crate::update::check_now(),
+            UpdatePress::OpenPage => crate::update::open_page(),
+            UpdatePress::Nothing => {}
+        },
         Ctl::QuickFinish => {
             let quick = QUICK[part.min(QUICK.len() - 1)].1;
             if quick != s.settings.quick_finish {
@@ -3421,11 +3499,12 @@ fn group_id(ctl: Ctl) -> i32 {
     NODE_CONTROL + ctl_number(ctl) * NODE_PARTS + NODE_PARTS - 1
 }
 
-/// Which part of its control a button is, to a screen reader. Nearly always the only one. The
-/// update button is the exception: it looks for a new version, and once one has come down it
-/// installs it instead, which closes Prism. Those are two different things to ask for, so they
-/// are two different nodes. A request made of the first is then never taken for the second:
-/// by the time it arrives, the node it was made of has gone.
+/// Which part of its control a button is. Nearly always the only one. The update button is
+/// the exception: it looks for a new version, and once one has come down it installs it
+/// instead, which closes Prism. Those are two different things to ask for, so they are two
+/// different parts, and to a screen reader two different nodes. A request made of the first
+/// is then never taken for the second (see [`update_press`]), whether it came from a screen
+/// reader, a click or the keyboard.
 fn button_part(ctl: Ctl, kind: &Kind) -> usize {
     usize::from(ctl == Ctl::Update && matches!(kind, Kind::Primary { .. }))
 }
@@ -3755,7 +3834,7 @@ fn accessible_act(s: &mut State, action: u32, id: i32) {
             // does now, and the page can be behind on that: the update moves on by itself, and
             // this window doesn't always hear of it at once, while it's being dragged for one.
             // A request that's out of date is dropped, and the page catches up.
-            if ctl == Ctl::Update && part != usize::from(matches!(update_phase(s), crate::update::Phase::Ready(_))) {
+            if ctl == Ctl::Update && update_press(part, &update_phase(s)) == UpdatePress::Stale {
                 s.restage();
                 return;
             }
@@ -3867,7 +3946,16 @@ fn on_settings_key(s: &mut State, vk: u16, shift: bool, ctrl: bool, line: f32) -
                 match s.control(ctl).map(|c| c.kind.clone()) {
                     Some(Kind::Segments { .. } | Kind::Picker(_) | Kind::BarPicker(_)) => {}
                     _ if ctl == Ctl::Tab => {}
-                    _ => activate(s, ctl, 0),
+                    // Out of view, nobody has seen what the update button says: the press
+                    // brings it into view, and the next one is of what's there.
+                    _ if ctl == Ctl::Update && s.update_drawn == UNSEEN => {
+                        if let Some(r) = s.control(ctl).map(|c| c.rect) {
+                            reveal(s, r);
+                        }
+                        s.restage();
+                    }
+                    // The update button as it was drawn: see `State::update_drawn`.
+                    _ => activate(s, ctl, if ctl == Ctl::Update { s.update_drawn } else { 0 }),
                 }
             }
         }
@@ -4377,7 +4465,8 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
                 return LRESULT(0);
             }
             WM_KEYDOWN => {
-                if on_key(s, wparam.0 as u16) {
+                let vk = wparam.0 as u16;
+                if held_on_update(s, vk, is_repeat(lparam)) || on_key(s, vk) {
                     return LRESULT(0);
                 }
             }
@@ -4633,7 +4722,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
             settings,
             autostart: if preview { false } else { crate::system::autostart_enabled() },
             snipping_failed: false,
-            snipping_unnoted: false,
+            snipping_unnoted: None,
             scene: Scene::default(),
             scene_stale: true,
             anims: Anims::default(),
@@ -4643,6 +4732,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
             page: 0,
             page_scroll: [0.0; 4],
             hover: None,
+            update_drawn: 0,
             hover_row: None,
             pressed: None,
             thumb_grab: None,
@@ -5121,10 +5211,11 @@ mod tests {
         }
         let _reset = Reset;
         let said = |s: &State, id: i32| accessible(s).0.nodes.into_iter().find(|node| node.id == id).map(|node| node.name);
+        // Laid out afresh and drawn, as the window is when it hears the update has moved on.
         let show = |s: &mut State, phase: Phase| {
             PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(phase));
             s.restage();
-            stage(s);
+            render(s);
         };
 
         // The page with the update on it.
@@ -5169,6 +5260,190 @@ mod tests {
         // And the page catches up there and then.
         stage(s);
         assert_eq!((said(s, look), said(s, install).as_deref()), (None, Some("Install now")));
+
+        // A click, or Enter with the keyboard on the button, is held to the same. What a press
+        // does goes by which button it was made of: only one of "Install now" installs, and
+        // only while there's something to install.
+        let (ready, failed) = (Phase::Ready("9.9.9".into()), Phase::Failed("Couldn't start the installer. Try again.".into()));
+        assert_eq!(update_press(1, &ready), UpdatePress::Install);
+        assert_eq!(update_press(0, &ready), UpdatePress::Stale);
+        assert_eq!(update_press(1, &failed), UpdatePress::Stale);
+        assert_eq!(update_press(0, &failed), UpdatePress::Look);
+        for (phase, does) in [
+            (Phase::Idle, UpdatePress::Look),
+            (Phase::UpToDate, UpdatePress::Look),
+            (Phase::Available("9.9.9".into()), UpdatePress::OpenPage),
+            (Phase::Checking, UpdatePress::Nothing),
+            (Phase::Downloading("9.9.9".into()), UpdatePress::Nothing),
+            (Phase::Installing, UpdatePress::Nothing),
+        ] {
+            assert_eq!((update_press(0, &phase), update_press(1, &phase)), (does, UpdatePress::Stale), "{phase:?}");
+        }
+
+        // With the page behind, a press is dropped and the page is to catch up.
+        show(s, Phase::UpToDate);
+        PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(ready.clone()));
+        assert!(!s.scene_stale);
+        activate(s, Ctl::Update, 0);
+        assert!(s.scene_stale, "the press was dropped");
+        // The other way too: "Install now" is on the page, and the download has gone.
+        show(s, ready.clone());
+        PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(failed.clone()));
+        activate(s, Ctl::Update, 1);
+        assert!(s.scene_stale, "the press was dropped");
+        // A press on a button that says what it does is let through, and the page stays.
+        show(s, ready.clone());
+        activate(s, Ctl::Update, 1);
+        assert!(!s.scene_stale);
+
+        // A click is of the button under the pointer as the mouse button went down. Held on
+        // "Downloading…" until the download is in, it comes up on another button, and that
+        // isn't a click on "Install now".
+        show(s, Phase::Downloading("9.9.9".into()));
+        let at = s.control(Ctl::Update).map(|c| s.on_screen(c.rect)).expect("the button");
+        let (x, y) = (at.x + at.w / 2, at.y + at.h / 2);
+        assert_eq!(hit(s, x, y), Hit::Control(Ctl::Update, 0));
+        on_mouse_down(s, x, y);
+        assert_eq!(s.pressed, Some((Ctl::Update, 0)));
+        show(s, ready.clone());
+        assert_eq!(hit(s, x, y), Hit::Control(Ctl::Update, 1), "another button is under the pointer now");
+        on_mouse_up(s, x, y);
+        assert!(s.pressed.is_none() && !s.scene_stale, "nothing was pressed, so nothing was asked of the page either");
+        // And if the page hasn't been drawn again by then, the press is dropped as above.
+        show(s, Phase::Downloading("9.9.9".into()));
+        on_mouse_down(s, x, y);
+        PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(ready.clone()));
+        on_mouse_up(s, x, y);
+        assert!(s.scene_stale, "the press was dropped");
+
+        // The page can also be laid out ahead of its picture: what a screen reader asks does
+        // that, and the window is drawn only once nothing else is waiting. A click or a key
+        // press that gets in between is of the button that's on the screen, "Downloading…",
+        // whatever the page has by then.
+        show(s, Phase::Downloading("9.9.9".into()));
+        PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(ready.clone()));
+        s.restage();
+        accessible_act(s, crate::a11y::ACT_SYNC, 0);
+        assert_eq!((said(s, look), said(s, install).as_deref()), (None, Some("Install now")), "the page has moved on");
+        assert!(!s.scene_stale);
+        assert_eq!(hit(s, x, y), Hit::Control(Ctl::Update, 0), "and the picture hasn't");
+        on_mouse_down(s, x, y);
+        on_mouse_up(s, x, y);
+        assert!(s.scene_stale, "the click was dropped");
+        stage(s);
+        s.focus = Some(Ctl::Update);
+        on_settings_key(s, VK_RETURN.0, false, false, 0.0);
+        assert!(s.scene_stale, "and so was the key press");
+        // Once it's drawn, "Install now" is the button a press is of.
+        render(s);
+        assert_eq!(hit(s, x, y), Hit::Control(Ctl::Update, 1));
+
+        // Scrolled out of view, with the keyboard still on it, the button is drawn as nothing:
+        // what it says by now hasn't been seen. Enter brings it into view instead of pressing
+        // it, and once it's drawn there the next Enter is of what it says.
+        // A window short enough for the page to scroll, as on a small screen.
+        let (w, _) = s.size();
+        unsafe {
+            let _ = SetWindowPos(s.hwnd, None, 0, 0, w, s.px(260.0), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        resize_canvas(s);
+        render(s);
+        let (header, height) = (s.header_h(), s.size().1);
+        let page_rect = s.control(Ctl::Update).map(|c| c.rect).expect("the button");
+        let hidden = |s: &State| s.on_screen(page_rect).bottom() <= header || s.on_screen(page_rect).y >= height;
+        let spot = [0.0, s.max_scroll()].into_iter().find(|&at| {
+            s.scroll_to = at;
+            s.scroll = at;
+            hidden(s)
+        });
+        assert!(spot.is_some(), "the button can be scrolled out of view");
+        // Only its edge in view, the label still out of it: not seen either.
+        let at = s.scroll;
+        let edge = if s.on_screen(page_rect).y >= height { s.px(4.0) as f32 } else { -(s.px(4.0) as f32) };
+        let sliver = [at + (s.on_screen(page_rect).y - height) as f32 + edge, at - (header - s.on_screen(page_rect).bottom()) as f32 + edge];
+        let sliver = if s.on_screen(page_rect).y >= height { sliver[0] } else { sliver[1] };
+        s.scroll_to = sliver;
+        s.scroll = sliver;
+        assert!(!hidden(s), "a sliver of it is in view");
+        render(s);
+        assert_eq!(s.update_drawn, UNSEEN, "but not its label");
+        // Cut off at the bottom edge with its label just in view, it's seen: what it says can
+        // be read, so a press is of it. A pixel further down, and it isn't.
+        let label = "Install now";
+        let (_, ink_bottom) = label_ink(s, label, STRONG).expect("its picture");
+        let ink_end = |s: &State| {
+            let r = s.on_screen(page_rect);
+            r.y + (r.h - s.measure(label, STRONG).1) / 2 + ink_bottom
+        };
+        let label_at_edge = s.scroll + (ink_end(s) - height) as f32;
+        for (by, seen) in [(0.0, true), (-1.0, false)] {
+            s.scroll_to = label_at_edge + by;
+            s.scroll = s.scroll_to;
+            assert_eq!(ink_end(s) - height, -(by as i32), "placed as meant");
+            assert!(s.on_screen(page_rect).bottom() > height, "the button itself is cut off");
+            render(s);
+            assert_eq!(s.update_drawn != UNSEEN, seen, "label {by} px past the edge");
+        }
+        s.scroll_to = at;
+        s.scroll = at;
+        render(s);
+        assert_eq!(s.update_drawn, UNSEEN);
+        assert_eq!(update_press(UNSEEN, &ready), UpdatePress::Stale);
+        s.focus = Some(Ctl::Update);
+        let before = s.scroll_to;
+        on_settings_key(s, VK_RETURN.0, false, false, 0.0);
+        assert_ne!(s.scroll_to, before, "brought into view, and nothing pressed");
+        s.scroll = s.scroll_to;
+        render(s);
+        assert!(!hidden(s));
+        assert_eq!(s.update_drawn, 1, "\"Install now\" is on the screen now");
+
+        // The same for a key held down on the button: only a press of its own counts.
+        s.focus = Some(Ctl::Update);
+        assert!(held_on_update(s, VK_RETURN.0, true) && held_on_update(s, VK_SPACE.0, true));
+        assert!(!held_on_update(s, VK_RETURN.0, false), "a fresh press goes through");
+        assert!(!held_on_update(s, VK_TAB.0, true), "other keys repeat as ever");
+        s.focus = Some(Ctl::CheckUpdates);
+        assert!(!held_on_update(s, VK_SPACE.0, true), "and so do these keys on other controls");
+        // The keyboard presses the button that's drawn: "Install now" as itself.
+        s.focus = Some(Ctl::Update);
+        PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(failed.clone()));
+        assert!(!s.scene_stale);
+        on_settings_key(s, VK_RETURN.0, false, false, 0.0);
+        assert!(s.scene_stale, "pressed as \"Install now\", which it no longer is, and dropped");
+    }
+
+    #[test]
+    fn why_snipping_tools_keys_were_left_alone_is_said_as_it_was() {
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        let switch = node_id(Ctl::Snipping, 0);
+        let said = |s: &State| accessible(s).0.nodes.into_iter().find(|node| node.id == switch).map(|node| node.help);
+        let page = (0..TABS.len()).find(|page| {
+            go_page(s, *page);
+            stage(s);
+            said(s).is_some()
+        });
+        assert!(page.is_some(), "no page has the switch");
+        // Turned on, and the keys weren't taken.
+        s.settings.replace_snipping = true;
+        s.snipping_failed = true;
+        let mut left_alone = |why: Option<app::NotNoted>| {
+            s.snipping_unnoted = why;
+            s.restage();
+            stage(s);
+            said(s).unwrap_or_default()
+        };
+        // Windows wouldn't say how they were set: nothing about Prism's own file.
+        let unread = left_alone(Some(app::NotNoted::Unread));
+        assert!(unread.ends_with(SNIPPING_UNREAD) && !unread.contains("settings file"), "{unread}");
+        // The note couldn't be saved: that's the file to look at.
+        let unsaved = left_alone(Some(app::NotNoted::Unsaved));
+        assert!(unsaved.ends_with(SNIPPING_NOT_NOTED) && unsaved.contains("settings file"), "{unsaved}");
+        // Noted, and Windows wouldn't give them up.
+        let failed = left_alone(None);
+        assert!(failed.ends_with(SNIPPING_FAILED), "{failed}");
     }
 
     /// A UI Automation client on a thread of its own, as a screen reader is in a process of its
