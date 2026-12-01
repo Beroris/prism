@@ -107,6 +107,7 @@ const SNIPPING_ON: &str = "These capture a region with Prism instead of opening 
 const SNIPPING_OFF: &str = "Snipping Tool has these. Turn this on and they capture a region with Prism instead.";
 const SNIPPING_FAILED: &str = "Couldn't take Win+Shift+S from Snipping Tool, so only Print Screen opens Prism. Try turning this off and on again.";
 const SNIPPING_NOT_NOTED: &str = "Windows' own shortcut settings were left alone: Prism couldn't save a note of how they were set, to put them back later. Once its settings file can be written, turn this off and on again.";
+const SNIPPING_OWED: &str = "Windows wouldn't let its own shortcut settings be put back, so these may not open Snipping Tool yet. Prism tries again each time it starts.";
 const SNIPPING_WAITING: &str = "These capture a region with Prism. Over apps running as administrator, Win+Shift+S opens Snipping Tool until you sign out and back in once.";
 const SEARCH_ON: &str = "Windows turns Win+S off along with Win+Shift+S, so Prism opens Search for it.";
 const SEARCH_OFF: &str = "Win+S does nothing. Search still opens from the taskbar, or with Win+Q.";
@@ -1319,6 +1320,13 @@ fn saving_page(l: &mut Layout) {
     l.end_section();
 }
 
+/// Where the update has got to, as this window shows it: a preview's stand-in, or the real
+/// thing as it is this moment.
+fn update_phase(s: &State) -> crate::update::Phase {
+    use crate::update::Phase;
+    PREVIEW_UPDATE.with(|p| p.borrow().clone()).unwrap_or_else(|| if s.preview { Phase::Idle } else { crate::update::phase() })
+}
+
 /// Updates: the switch for looking by itself, and where an update has got to, with what to do
 /// next on the right.
 fn update_rows(l: &mut Layout) {
@@ -1331,7 +1339,7 @@ fn update_rows(l: &mut Layout) {
         Ctl::CheckUpdates,
         s.settings.check_updates,
     );
-    let phase = PREVIEW_UPDATE.with(|p| p.borrow().clone()).unwrap_or_else(|| if s.preview { Phase::Idle } else { crate::update::phase() });
+    let phase = update_phase(s);
     let button = |label: &'static str| Kind::Button { label, ghost: false };
     let ready = |v: &str| format!("Prism {v} is ready. Installing takes a few seconds, then Prism opens again.");
     let (desc, tone, kind) = match &phase {
@@ -1461,12 +1469,16 @@ pub fn refresh() {
 fn snipping_row(l: &mut Layout) {
     let s = l.s;
     let waiting = !s.preview && s.settings.replace_snipping && app::snip_key_waiting();
+    // Asked of the app each time, as it's the app that knows: it's still so after a restart,
+    // and stops being so the moment Windows lets the settings be put back.
+    let owed = !s.preview && !s.settings.replace_snipping && app::snipping_hand_back_owed();
     let (snip, snip_tone) = match (&s.print_screen_problem, s.snipping_failed, s.settings.replace_snipping) {
         (_, true, true) if s.snipping_unnoted => (SNIPPING_NOT_NOTED.to_string(), Tone::Warning),
         (Some(problem), _, true) => (problem.clone(), Tone::Warning),
         (_, true, true) => (SNIPPING_FAILED.to_string(), Tone::Warning),
         (_, _, true) if waiting => (SNIPPING_WAITING.to_string(), Tone::Subtle),
         (_, _, true) => (SNIPPING_ON.to_string(), Tone::Subtle),
+        _ if owed => (SNIPPING_OWED.to_string(), Tone::Warning),
         _ => (SNIPPING_OFF.to_string(), Tone::Subtle),
     };
     l.caps = SNIPPING_KEYS.iter().map(|k| k.to_string()).collect();
@@ -3409,6 +3421,15 @@ fn group_id(ctl: Ctl) -> i32 {
     NODE_CONTROL + ctl_number(ctl) * NODE_PARTS + NODE_PARTS - 1
 }
 
+/// Which part of its control a button is, to a screen reader. Nearly always the only one. The
+/// update button is the exception: it looks for a new version, and once one has come down it
+/// installs it instead, which closes Prism. Those are two different things to ask for, so they
+/// are two different nodes. A request made of the first is then never taken for the second:
+/// by the time it arrives, the node it was made of has gone.
+fn button_part(ctl: Ctl, kind: &Kind) -> usize {
+    usize::from(ctl == Ctl::Update && matches!(kind, Kind::Primary { .. }))
+}
+
 /// What the window is showing, as it's being put together for a screen reader.
 #[derive(Default)]
 struct Spoken {
@@ -3536,7 +3557,8 @@ fn control_nodes(s: &State, out: &mut Spoken, c: &Control, row: Option<&Row>, at
                 _ if row.is_some() => (on_it.to_string(), format!("{label}. {desc}")),
                 _ => (on_it.to_string(), String::new()),
             };
-            out.act(Node::new(node_id(ctl, 0), Role::Button, name, rect).help(help).offscreen(off), ctl, 0);
+            let part = button_part(ctl, &c.kind);
+            out.act(Node::new(node_id(ctl, part), Role::Button, name, rect).help(help).offscreen(off), ctl, part);
         }
         Kind::Dropdown { label: chosen } => {
             out.act(Node::new(node_id(ctl, 0), Role::Button, format!("{label}: {chosen}"), rect).help(format!("{desc} Opens a list to choose from.")).offscreen(off), ctl, 0);
@@ -3676,6 +3698,7 @@ fn accessible(s: &State) -> (crate::a11y::Tree, Vec<(i32, Ctl, usize)>) {
             (Ctl::Tab, _) => s.page,
             (_, Some(Kind::Segments { selected, .. })) => *selected,
             (_, Some(Kind::Picker(spot) | Kind::BarPicker(spot))) => *spot,
+            (_, Some(kind)) => button_part(ctl, kind),
             _ => 0,
         };
         node_id(ctl, part)
@@ -3727,6 +3750,15 @@ fn accessible_act(s: &mut State, action: u32, id: i32) {
             look_at(s);
         }
         ACT_INVOKE => {
+            // The update button looks for a new version until one has come down, and from then
+            // on installs it, which closes Prism. So what was asked of it has to be what it
+            // does now, and the page can be behind on that: the update moves on by itself, and
+            // this window doesn't always hear of it at once, while it's being dragged for one.
+            // A request that's out of date is dropped, and the page catches up.
+            if ctl == Ctl::Update && part != usize::from(matches!(update_phase(s), crate::update::Phase::Ready(_))) {
+                s.restage();
+                return;
+            }
             // The captions and tabs act without taking the focus, as a click on them does.
             if !matches!(ctl, Ctl::Minimize | Ctl::Close) {
                 look_at(s);
@@ -5071,6 +5103,72 @@ mod tests {
         go_page(s, 0);
         accessible_act(s, ACT_INVOKE, node_id(Ctl::Magnifier, 0));
         assert_eq!(s.settings.magnifier, was);
+    }
+
+    #[test]
+    fn a_request_to_look_for_an_update_is_never_taken_for_one_to_install_it() {
+        use crate::update::Phase;
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        let (look, install) = (node_id(Ctl::Update, 0), node_id(Ctl::Update, 1));
+        // The stand-in for the update goes when the test ends, however it ends.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PREVIEW_UPDATE.with(|p| *p.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        let said = |s: &State, id: i32| accessible(s).0.nodes.into_iter().find(|node| node.id == id).map(|node| node.name);
+        let show = |s: &mut State, phase: Phase| {
+            PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(phase));
+            s.restage();
+            stage(s);
+        };
+
+        // The page with the update on it.
+        show(s, Phase::UpToDate);
+        let page = (0..TABS.len()).find(|page| {
+            go_page(s, *page);
+            stage(s);
+            said(s, look).is_some()
+        });
+        assert!(page.is_some(), "no page has the update button");
+        assert_eq!((said(s, look).as_deref(), said(s, install)), (Some("Check now"), None));
+        check_tree(s, "up to date");
+
+        // A new version has come down. The button installs it now, and is another node, so
+        // what a screen reader asked of "Check now" a moment ago finds nothing to press.
+        show(s, Phase::Ready("9.9.9".into()));
+        assert_eq!((said(s, look), said(s, install).as_deref()), (None, Some("Install now")));
+        check_tree(s, "ready");
+        s.focus = None;
+        accessible_act(s, crate::a11y::ACT_INVOKE, look);
+        assert_eq!(s.focus, None, "nothing was pressed");
+        // With the keyboard on the button, the focus is on the node that's there.
+        s.focus = Some(Ctl::Update);
+        assert_eq!(accessible(s).0.focus, Some(install));
+
+        // And the other way: the download was cleared away, and a late "Install now" does nothing.
+        show(s, Phase::Failed("Couldn't start the installer. Try again.".into()));
+        assert_eq!((said(s, look).as_deref(), said(s, install)), (Some("Try again"), None));
+        s.focus = None;
+        accessible_act(s, crate::a11y::ACT_INVOKE, install);
+        assert_eq!(s.focus, None, "nothing was pressed");
+
+        // The page can be behind: the update moves on by itself, and this window doesn't always
+        // hear of it at once. Then "Check now" is still the node the page has, and what's asked
+        // of it still isn't taken for "Install now".
+        show(s, Phase::UpToDate);
+        PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(Phase::Ready("9.9.9".into())));
+        assert_eq!(said(s, look).as_deref(), Some("Check now"), "the page hasn't caught up");
+        s.focus = None;
+        accessible_act(s, crate::a11y::ACT_INVOKE, look);
+        assert_eq!(s.focus, None, "nothing was pressed");
+        // And the page catches up there and then.
+        stage(s);
+        assert_eq!((said(s, look), said(s, install).as_deref()), (None, Some("Install now")));
     }
 
     /// A UI Automation client on a thread of its own, as a screen reader is in a process of its

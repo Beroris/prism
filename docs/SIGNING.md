@@ -53,9 +53,9 @@ A downloaded update always has to match the size and SHA-256 its release lists o
 | Signed, but this computer can't confirm it | Anything | Not installed. |
 | Either | A signature that doesn't hold | Not installed. |
 
-When an update is turned away, Prism says why, once, and points to the release page. It doesn't download that version again.
+When an update is turned away as it comes down, Prism says why and points to the release page, and doesn't download that version again for as long as it keeps running and that version stays the newest. Each time Prism is started it looks afresh, so it says so once more then. One that's turned away only when you choose to install it is cleared away and fetched again, since the copy on disk may be what was wrong.
 
-The row before last is a signed copy whose own signature doesn't check out where it's running: the file was changed, or the computer doesn't trust the certificate's authority and can't reach it. Such a copy doesn't update itself at all. Treating it as unsigned would let an unsigned update in.
+The row before last is a signed copy whose own signature doesn't check out where it's running: the file was changed, or the computer doesn't trust the certificate's authority and can't reach it. Such a copy doesn't update itself at all. Treating it as unsigned would let an unsigned update in. The same goes for a computer where Windows' signature checking isn't working at all, and reports nothing to check. Prism looks in the file itself for a signature, so a program that carries one is never taken for an unsigned one: either Windows vouches for it, or it doesn't hold.
 
 So once people are on a signed release, getting into the GitHub account isn't enough by itself to push them an update: the update also has to carry a signature Windows accepts, from the same publisher. How much that adds depends on who else can sign under that publisher's name, which is the thing to weigh about Azure Artifact Signing and SignPath Foundation below.
 
@@ -82,7 +82,7 @@ How much the pair pins down depends on the authority. One that issues a given na
 ### When the certificate changes
 
 - **Renewed, or reissued, by the same authority in the same name**: nothing to do. Both parts match, and updates carry on.
-- **A different name, or a different authority**: signed copies will not install that release by themselves. They say why, once, and point to the release page, and people download it by hand that one time. After that they're on the new publisher and updates carry on. There's no way round this from inside Prism, and there isn't meant to be: a copy can't tell a real move from an impostor's. Say so in that release's notes.
+- **A different name, or a different authority**: signed copies will not install that release by themselves. They say why and point to the release page, and people download it by hand that one time. After that they're on the new publisher and updates carry on. There's no way round this from inside Prism, and there isn't meant to be: a copy can't tell a real move from an impostor's. Say so in that release's notes.
 - **The authority replaces its root certificate**: the same as a different authority, for the same reason. It's rare, and authorities announce it well ahead.
 
 So choose a certificate, and an authority, you expect to stay with.

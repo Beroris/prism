@@ -19,7 +19,8 @@
 //!
 //! A fault in something that repeats, such as a timer, could otherwise fill the file and the
 //! screen: in one run only so many are written down, and popups about them are spaced out and
-//! stop after a few.
+//! stop after a few. Whatever was written down with no popup to go with it is mentioned at the
+//! next start.
 
 use crate::util::{APP_NAME, data_dir, now_stamp};
 use std::cell::Cell;
@@ -177,15 +178,20 @@ fn tell(title: &str, body: &str) {
     }
     let due = popup_due(POPUPS.get(), LAST_POPUP.get().map(|at| at.elapsed()));
     // Showing the popup is itself guarded: if that's what's broken, the file still has it.
-    let told = !due
-        || guard(|| {
-            crate::toast::show(title, body, None, None, crate::toast::Click::Open(file()));
-            LAST_POPUP.set(Some(Instant::now()));
-            POPUPS.set(POPUPS.get() + 1);
+    let went_up = due
+        && guard(|| {
+            let up = crate::toast::show_for(title, body, None, None, crate::toast::Click::Open(file()), crate::toast::LIFE_MS);
+            if up {
+                LAST_POPUP.set(Some(Instant::now()));
+                POPUPS.set(POPUPS.get() + 1);
+            }
+            up
         })
-        .is_some();
-    // Marked once for what's been written since the last mark, however often this is called.
-    if told && UNTOLD.swap(false, Ordering::Relaxed) {
+        .unwrap_or(false);
+    // Marked as seen only by a popup that went up, and once for all that's been written since
+    // the last mark. What's written while popups are held back may be some other fault than
+    // the one just said: it stays unmarked, for the next popup or the next start to mention.
+    if went_up && UNTOLD.swap(false, Ordering::Relaxed) {
         record(&format!("{SHOWN}\r\n"));
     }
     // What this thread had waiting has been said. Or the popup is what's broken, and asking
@@ -195,21 +201,25 @@ fn tell(title: &str, body: &str) {
 }
 
 /// At startup: if something went wrong in Prism's last run that nobody was told about, say so.
-/// Most often that's a crash that ended it. Returns whether it did.
+/// Most often that's a crash that ended it. Returns whether it did. If the popup can't be put
+/// up, it's left for the next start.
 pub fn report_last_run() -> bool {
     let Ok(text) = std::fs::read_to_string(file()) else { return false };
     if !unseen(&text) {
         return false;
     }
-    crate::toast::show(
+    let went_up = crate::toast::show_for(
         &format!("{APP_NAME} ran into a problem last time"),
         "Click to see what happened. Nothing has been sent anywhere.",
         None,
         None,
         crate::toast::Click::Open(file()),
+        crate::toast::LIFE_MS,
     );
-    record(&format!("{SHOWN}\r\n"));
-    true
+    if went_up {
+        record(&format!("{SHOWN}\r\n"));
+    }
+    went_up
 }
 
 #[cfg(test)]

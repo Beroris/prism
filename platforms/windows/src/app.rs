@@ -111,9 +111,10 @@ thread_local! {
     /// The settings window is listening for a new shortcut, so Prism's own are let go until it's
     /// done. Otherwise pressing Print Screen there would start a capture.
     static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Replace Snipping Tool was turned off since Prism started. Explorer only notices that it may
-    /// have Win+Shift+S and Win+S again when it next starts, so until then Prism holds them and
-    /// passes them on to Snipping Tool and Search.
+    /// Snipping Tool's keys were given back since Prism started, and they're Explorer's to have
+    /// again (see `passes_keys_on`). Explorer only notices that it may have Win+Shift+S and Win+S
+    /// when it next starts, so until then Prism holds them and passes them on to Snipping Tool
+    /// and Search.
     static HANDED_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The popup about the settings file not being writable has been shown since it last saved.
     static SAVE_FAILURE_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -263,13 +264,27 @@ impl App {
             // Windows is set by then is Prism's doing: it mustn't take the note's place.
             return true;
         }
-        self.settings.keys_before = Some(system::snipping_keys_now());
+        // If Windows won't say how they're set, there's nothing true to note.
+        let Some(now) = system::snipping_keys_now() else { return false };
+        self.settings.keys_before = Some(now);
         if self.save_settings() == Saved::Yes {
             return true;
         }
         self.settings.keys_before = None;
         false
     }
+}
+
+/// Whether giving Snipping Tool's keys back is still owed: Replace Snipping Tool is off, and
+/// the note of how Windows was set is still held. Windows refused when it was tried, or Prism
+/// stopped before it got that far.
+fn hand_back_owed(settings: &Settings) -> bool {
+    !settings.replace_snipping && settings.keys_before.is_some()
+}
+
+/// [`hand_back_owed`] as things stand, for the settings window to say so.
+pub fn snipping_hand_back_owed() -> bool {
+    with(|a| hand_back_owed(&a.settings)).unwrap_or(false)
 }
 
 /// What the settings window shows: the settings as they are now.
@@ -424,6 +439,7 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     // launcher runs instead, and the welcome waits for the next ordinary start.
     let welcome = !app.settings.onboarded && first_command.is_none();
     let replace_snipping = app.settings.replace_snipping;
+    let hand_back = hand_back_owed(&app.settings);
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     if let Some(e) = load_error {
@@ -432,6 +448,11 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
 
     let region_failed = failures.iter().any(|(id, _)| *id == HK_REGION);
     let mut reported = false;
+    if hand_back {
+        // The switch was turned off and Windows isn't back as it was. Tried again on every
+        // start until it is, so a refusal or a stop part-way doesn't leave it so for good.
+        apply_replace_snipping(false);
+    }
     if replace_snipping {
         // Re-assert on every start: Windows updates sometimes reset the Print Screen setting.
         apply_replace_snipping(true);
@@ -458,10 +479,12 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     }
     let failures: Vec<String> =
         failures.into_iter().filter(|(id, _)| !(reported && *id == HK_REGION)).map(|(_, m)| m).collect();
-    if !failures.is_empty() {
-        toast::show("Some shortcuts aren't available", &failures.join("; "), None, None, toast::Click::None);
-    } else if crate::crash::report_last_run() {
+    // What went wrong last time comes first: it's said once, and nowhere else. Shortcuts that
+    // are taken are said again at every start for as long as they are.
+    if crate::crash::report_last_run() {
         // Said so: the other news can wait for a start that didn't follow a crash.
+    } else if !failures.is_empty() {
+        toast::show("Some shortcuts aren't available", &failures.join("; "), None, None, toast::Click::None);
     } else if updated {
         toast::show(
             &format!("Updated to {APP_NAME} {}", env!("CARGO_PKG_VERSION")),
@@ -515,6 +538,8 @@ fn tray_tip(s: &Settings) -> String {
 /// Handing back: Windows is put right before the note is dropped, and a note that couldn't be
 /// acted on is kept for another try.
 fn apply_replace_snipping(on: bool) -> Takeover {
+    // Asked before the note is given back and forgotten.
+    let passes_on = with(|a| passes_keys_on(a.settings.keys_before)).unwrap_or(true);
     let changed = with(|a| {
         if on {
             if !a.note_keys_before() {
@@ -531,7 +556,7 @@ fn apply_replace_snipping(on: bool) -> Takeover {
     })
     .unwrap_or(Some(false));
     if !on {
-        HANDED_BACK.with(|h| h.set(true));
+        HANDED_BACK.with(|h| h.set(passes_on));
     }
     // The shortcuts themselves are Prism's for as long as it runs, whatever Windows' settings
     // say, and they go when it quits.
@@ -545,6 +570,14 @@ fn apply_replace_snipping(on: bool) -> Takeover {
         Some(changed) if changed && taken => Takeover::Done,
         Some(_) => Takeover::Failed,
     }
+}
+
+/// Whether, once Snipping Tool's keys are given back, Prism goes on holding Win+Shift+S and
+/// Win+S and passes them on until Explorer next starts (see `HANDED_BACK`). Only where they're
+/// Explorer's to have again. If the note says Explorer had been told to leave them alone before
+/// Prism came, it still is: they go back to doing nothing, as they did then.
+fn passes_keys_on(noted: Option<prism_core::settings::KeysBefore>) -> bool {
+    noted.is_none_or(|was| !was.win_s_off)
 }
 
 /// `prism.exe --restore-keys`, which the uninstaller runs: put Windows' Print Screen and Win+S
@@ -1253,5 +1286,33 @@ mod tests {
         // A file from before the note was kept counts as holding them.
         let old = keys_held(r#"{"schema_version": 1, "replace_snipping": true}"#).flatten();
         assert!(old.is_some_and(|settings| settings.keys_before.is_some()));
+    }
+
+    #[test]
+    fn a_hand_back_that_did_not_go_through_is_still_owed() {
+        let note = Some(prism_core::settings::KeysBefore::ASSUMED);
+        // Turned off with the note still held: Windows refused, or Prism stopped part-way. It
+        // survives being saved and read, so the next start finds it.
+        let stuck = Settings { replace_snipping: false, keys_before: note, ..Settings::default() };
+        assert!(hand_back_owed(&stuck));
+        let Loaded::Ok(read) = Settings::load(Some(&stuck.to_json())) else { panic!("it reads back") };
+        assert!(hand_back_owed(&read));
+        // Holding the keys isn't owing them back, and nor is never having taken them.
+        assert!(!hand_back_owed(&Settings { replace_snipping: true, keys_before: note, ..Settings::default() }));
+        assert!(!hand_back_owed(&Settings::default()));
+    }
+
+    #[test]
+    fn keys_windows_never_had_are_not_passed_on_to_it() {
+        use prism_core::settings::KeysBefore;
+        // Windows had Win+Shift+S and Win+S before Prism: once they're given back, Prism passes
+        // them on until Explorer has them again.
+        assert!(passes_keys_on(Some(KeysBefore { print_screen: Some(1), win_s_off: false })));
+        assert!(passes_keys_on(Some(KeysBefore::ASSUMED)));
+        // Explorer had been told to leave them alone before Prism came. They did nothing then,
+        // and do nothing again.
+        assert!(!passes_keys_on(Some(KeysBefore { print_screen: None, win_s_off: true })));
+        // Nothing noted is nothing taken: as it always was.
+        assert!(passes_keys_on(None));
     }
 }

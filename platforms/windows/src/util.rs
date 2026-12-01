@@ -113,7 +113,15 @@ pub fn data_dir_of(exe: &Path) -> PathBuf {
 
 /// Whether two copies of Prism, by where their exes are, keep their settings in the same place.
 pub fn share_settings(one: &Path, other: &Path) -> bool {
-    data_dir_of(one).to_string_lossy().eq_ignore_ascii_case(&data_dir_of(other).to_string_lossy())
+    let (one, other) = (data_dir_of(one), data_dir_of(other));
+    // As Windows itself names the two folders, where both are there to be named, so that one
+    // folder reached two ways (through a link, say) isn't taken for two. Both that way or
+    // neither: the two spellings don't compare.
+    let (one, other) = match (std::fs::canonicalize(&one), std::fs::canonicalize(&other)) {
+        (Ok(one), Ok(other)) => (one, other),
+        _ => (one, other),
+    };
+    one.to_string_lossy().eq_ignore_ascii_case(&other.to_string_lossy())
 }
 
 /// Where this copy's settings live (see [`data_dir_of`]). The folder may not be there yet:
@@ -137,17 +145,21 @@ pub fn data_dir() -> PathBuf {
 /// place, because something else has the old one open in a way that stops it being replaced,
 /// the old one is written over where it is. That isn't all-or-nothing, but by then the choice
 /// is that or not saving at all, and there's known to be room on the disk.
+///
+/// Either way it's on the disk when this says it worked, not just on its way there: what's
+/// saved here includes the note that has to outlive Prism stopping the moment after.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    let on_disk = |file: &Path| {
+        std::fs::File::create(file).and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+    };
     let temporary = temporary_beside(path);
-    let written = std::fs::File::create(&temporary).and_then(|mut file| {
-        file.write_all(bytes)?;
-        // On the disk before it replaces the real file, not just on its way there.
-        file.sync_all()
-    });
-    let result = written.and_then(|_| {
+    let result = on_disk(&temporary).and_then(|_| {
         // On Windows a rename replaces the file that's there in one step.
-        std::fs::rename(&temporary, path).or_else(|not_replaced| std::fs::write(path, bytes).map_err(|_| not_replaced))
+        std::fs::rename(&temporary, path).or_else(|not_replaced| on_disk(path).map_err(|_| not_replaced))
     });
     // Still there unless it took the real file's place.
     let _ = std::fs::remove_file(&temporary);
@@ -320,6 +332,30 @@ mod tests {
         assert!(!share_settings(portable, Path::new(r"D:\Other\Prism-1.2.0-Portable.exe")));
         // Mid-update, the copy that's running has been renamed out of the way.
         assert!(share_settings(portable, Path::new(r"D:\Tools\Prism-1.2.0-Portable.exe.old")));
+    }
+
+    #[test]
+    fn one_settings_folder_reached_two_ways_is_one() {
+        let dir = folder("linked");
+        let (here, there) = (dir.join("here"), dir.join("there"));
+        std::fs::create_dir_all(here.join("Prism settings")).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let (one, other) = (here.join("Prism-1.0.0-Portable.exe"), there.join("Prism-1.0.0-Portable.exe"));
+        assert!(!share_settings(&one, &other), "two folders, each with settings of its own");
+        // The second copy's settings folder is a link to the first's. A junction is the kind of
+        // link that needs no special rights to make.
+        let link = there.join("Prism settings");
+        let made = std::process::Command::new(std::env::var_os("ComSpec").expect("where cmd.exe is"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(here.join("Prism settings"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert!(share_settings(&one, &other));
+        // The link first, so that clearing up doesn't reach through it.
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

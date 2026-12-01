@@ -89,7 +89,8 @@ thread_local! {
 const CLASS: &str = "PrismToast";
 const LIFE_TIMER: usize = 1;
 const FADE_TIMER: usize = 2;
-const LIFE_MS: u32 = 3200;
+/// How long a popup stays when not pointed at, unless it's given longer.
+pub const LIFE_MS: u32 = 3200;
 /// For a popup that needs an answer, such as a capture that couldn't be saved.
 pub const ATTENTION_MS: u32 = 20_000;
 
@@ -198,8 +199,9 @@ pub fn show(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>,
     show_for(title, body, thumb, near, click, LIFE_MS);
 }
 
-/// [`show`], staying for `life` milliseconds when not pointed at.
-pub fn show_for(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>, click: Click, life: u32) {
+/// [`show`], staying for `life` milliseconds when not pointed at. Says whether it went up:
+/// Windows can refuse a window, and then there's nothing on the screen.
+pub fn show_for(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRect>, click: Click, life: u32) -> bool {
     let says = if body.trim().is_empty() { title.to_string() } else { format!("{title}. {}", body.lines().next().unwrap_or("")) };
     close();
     register();
@@ -219,7 +221,7 @@ pub fn show_for(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRe
     let card_w = (340.0 * s) as i32;
     let card_h = (thumb_box.1 as i32 + pad * 2).max((60.0 * s) as i32);
     let (w, h) = (card_w + margin * 2, card_h + margin * 2);
-    let Some(mut pm) = Pixmap::new(w as u32, h as u32) else { return };
+    let Some(mut pm) = Pixmap::new(w as u32, h as u32) else { return false };
     let card = IRect::new(margin, margin, card_w, card_h);
     {
         let mut m = pm.as_mut();
@@ -256,7 +258,7 @@ pub fn show_for(title: &str, body: &str, thumb: Option<&Image>, near: Option<IRe
     // tiny-skia drew in "BGRA via swapped colours", so the buffer is already what Windows wants.
     let work = IRect::new(work.left, work.top, work.right - work.left, work.bottom - work.top);
     let (x, y) = place(POSITION.with(|p| p.get()), work, (w, h), margin, (16.0 * s) as i32);
-    open_window(&pm, POINT { x, y }, (w, h), click, Vec::new(), life, says);
+    open_window(&pm, POINT { x, y }, (w, h), click, Vec::new(), life, says)
 }
 
 /// How long the offer to install an update stays when not pointed at.
@@ -347,8 +349,8 @@ pub fn preview_update(out: &std::path::Path, scale: f32) -> i32 {
 }
 
 /// Puts a drawn toast on the screen. `buttons` are where a click does something, in the window;
-/// with none, a click anywhere does `click`.
-fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, buttons: Vec<(IRect, Click)>, life: u32, says: String) {
+/// with none, a click anywhere does `click`. Says whether it's there.
+fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, buttons: Vec<(IRect, Click)>, life: u32, says: String) -> bool {
     unsafe {
         let class = wide(CLASS);
         let title = wide(&says);
@@ -366,7 +368,7 @@ fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, button
             Some(GetModuleHandleW(None).unwrap_or_default().into()),
             None,
         ) else {
-            return;
+            return false;
         };
         let dc = CreateCompatibleDC(None);
         let bmi = BITMAPINFO {
@@ -385,12 +387,17 @@ fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, button
         let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
             let _ = DeleteDC(dc);
             let _ = DestroyWindow(hwnd);
-            return;
+            return false;
         };
         std::ptr::copy_nonoverlapping(pm.data().as_ptr(), bits as *mut u8, pm.data().len());
         let old = SelectObject(dc, bmp.into());
         let live = Live { hwnd, dc, bmp, old, pos, size: SIZE { cx: w, cy: h }, alpha: 255, fading: false, click, buttons, life, says };
-        present(&live);
+        if !present(&live) {
+            // There's a window, with nothing of it to see: that isn't a popup that went up.
+            drop(live);
+            let _ = DestroyWindow(hwnd);
+            return false;
+        }
         let tree = accessible(&live);
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -400,6 +407,7 @@ fn open_window(pm: &Pixmap, pos: POINT, (w, h): (i32, i32), click: Click, button
         crate::a11y::publish(hwnd, tree);
         crate::a11y::announce(hwnd, &says);
     }
+    true
 }
 
 /// The popup for a screen reader: what it says, and a button for each thing a click does.
@@ -441,13 +449,15 @@ fn clicked(l: &Live, (x, y): (i32, i32)) -> Option<Click> {
     l.buttons.iter().find(|(r, _)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom()).map(|(_, c)| c.clone())
 }
 
-fn present(l: &Live) {
+/// Draws the popup on the screen as it now is. Says whether Windows took it.
+fn present(l: &Live) -> bool {
     unsafe {
         let screen = GetDC(None);
         let src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: l.alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(l.hwnd, Some(screen), Some(&l.pos), Some(&l.size), Some(l.dc), Some(&src), Default::default(), Some(&blend), ULW_ALPHA);
+        let drawn = UpdateLayeredWindow(l.hwnd, Some(screen), Some(&l.pos), Some(&l.size), Some(l.dc), Some(&src), Default::default(), Some(&blend), ULW_ALPHA).is_ok();
         ReleaseDC(None, screen);
+        drawn
     }
 }
 

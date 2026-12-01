@@ -6,7 +6,7 @@ use crate::util::{APP_NAME, wide, wide_path};
 use prism_core::settings::KeysBefore;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, WIN32_ERROR};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
@@ -31,19 +31,46 @@ fn open_key(path: &str, access: windows::Win32::System::Registry::REG_SAM_FLAGS)
     Some(key)
 }
 
-fn read_value(path: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
-    let key = open_key(path, KEY_READ)?;
-    let n = wide(name);
+/// What a registry value holds, when Windows will say: `Ok(None)` if it was never set, or the
+/// key it would be under isn't there at all. `Err` if there's no telling: Windows wouldn't
+/// let it be read, or there was more of it than fits here. That isn't the same as never set,
+/// and where the difference decides what gets written, this is what to ask.
+fn value_at(path: &str, name: &str) -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, ()> {
+    let (p, n) = (wide(path), wide(name));
+    let mut key = HKEY::default();
+    let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(p.as_ptr()), Some(0), KEY_READ, &mut key) };
+    if !answered(opened)? {
+        return Ok(None);
+    }
     let mut ty = REG_VALUE_TYPE::default();
     let mut buf = vec![0u8; 2048];
     let mut len = buf.len() as u32;
-    let r = unsafe { RegQueryValueExW(key, PCWSTR(n.as_ptr()), None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut len)) };
+    let read = unsafe { RegQueryValueExW(key, PCWSTR(n.as_ptr()), None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut len)) };
     unsafe {
         let _ = RegCloseKey(key);
     }
-    r.ok().ok()?;
+    if !answered(read)? {
+        return Ok(None);
+    }
     buf.truncate(len as usize);
-    Some((ty, buf))
+    Ok(Some((ty, buf)))
+}
+
+/// What Windows' answer about a key or a value comes to: it's there, it isn't, or (`Err`)
+/// there's no telling.
+fn answered(status: WIN32_ERROR) -> Result<bool, ()> {
+    if status == ERROR_SUCCESS {
+        Ok(true)
+    } else if status == ERROR_FILE_NOT_FOUND {
+        Ok(false)
+    } else {
+        Err(())
+    }
+}
+
+/// [`value_at`], for where not knowing and never set come to the same.
+fn read_value(path: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+    value_at(path, name).ok().flatten()
 }
 
 fn exe_command() -> String {
@@ -78,12 +105,17 @@ pub fn set_autostart(on: bool) {
 }
 
 /// Windows' "Use the Print screen key to open Snipping Tool" setting as it stands: its value,
-/// or `None` if it has never been set.
-fn printscreen_setting() -> Option<u32> {
-    match read_value(KEYBOARD_KEY, SNIP_VALUE) {
+/// or `None` if it has never been set. `Err` if Windows won't say (see [`value_at`]).
+fn printscreen_setting_read() -> Result<Option<u32>, ()> {
+    Ok(match value_at(KEYBOARD_KEY, SNIP_VALUE)? {
         Some((ty, b)) if ty == REG_DWORD && b.len() >= 4 => Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         _ => None,
-    }
+    })
+}
+
+/// [`printscreen_setting_read`], for where not knowing and never set come to the same.
+fn printscreen_setting() -> Option<u32> {
+    printscreen_setting_read().ok().flatten()
 }
 
 /// Whether Windows sends Print Screen to Snipping Tool. Never set means on from Windows 11:
@@ -97,13 +129,19 @@ pub fn snipping_owns_printscreen() -> bool {
 
 /// Set the Print Screen setting to `value`, or take it away again (`None`).
 fn set_printscreen_setting(value: Option<u32>) -> bool {
+    // Taking away what isn't there is done already, even where the key it would be under
+    // can't be opened to write to, or has gone. Asked of the value itself, whatever kind it
+    // is: one that isn't a number is still there to be taken away.
+    if value.is_none() && matches!(value_at(KEYBOARD_KEY, SNIP_VALUE), Ok(None)) {
+        return true;
+    }
     let Some(key) = open_key(KEYBOARD_KEY, KEY_SET_VALUE) else { return false };
     let name = wide(SNIP_VALUE);
     let ok = unsafe {
         match value {
             Some(value) => RegSetValueExW(key, PCWSTR(name.as_ptr()), Some(0), REG_DWORD, Some(&value.to_le_bytes())).is_ok(),
-            // Already gone is as good as taken away.
-            None => RegDeleteValueW(key, PCWSTR(name.as_ptr())).is_ok() || printscreen_setting().is_none(),
+            // Already gone is as good as taken away, and Windows says when that's so.
+            None => answered(RegDeleteValueW(key, PCWSTR(name.as_ptr()))).is_ok(),
         }
     };
     unsafe {
@@ -113,8 +151,12 @@ fn set_printscreen_setting(value: Option<u32>) -> bool {
 }
 
 /// How Windows' Print Screen and Win+S settings are right now: what to note before taking them.
-pub fn snipping_keys_now() -> KeysBefore {
-    KeysBefore { print_screen: printscreen_setting(), win_s_off: explorer_s_keys_off() }
+/// `None` if Windows won't say how either is set: a note made anyway would say it had never
+/// been set, and what's really there would be written over.
+pub fn snipping_keys_now() -> Option<KeysBefore> {
+    let print_screen = printscreen_setting_read().ok()?;
+    let letters = disabled_hotkeys_read().ok()?;
+    Some(KeysBefore { print_screen, win_s_off: letters.chars().any(|c| c.eq_ignore_ascii_case(&'S')) })
 }
 
 /// Take Print Screen and the Win+S keys from Windows for Prism. This changes Windows' settings
@@ -158,7 +200,8 @@ fn with_letter(letters: &str, letter: char, on: bool) -> String {
 /// have them again (`false`). Explorer reads this when it starts, so it takes effect at the next
 /// sign-in or Explorer restart.
 fn set_explorer_s_keys_off(off: bool) -> bool {
-    let now = disabled_hotkeys();
+    // The other letters are written back along with this one, so they have to be known.
+    let Ok(now) = disabled_hotkeys_read() else { return false };
     let next = with_letter(&now, 'S', off);
     if next == now {
         return true;
@@ -180,14 +223,10 @@ fn set_explorer_s_keys_off(off: bool) -> bool {
     ok
 }
 
-/// The letters in Explorer's `DisabledHotkeys`, or none if it isn't set.
-fn disabled_hotkeys() -> String {
-    read_string(ADVANCED_KEY, DISABLED_HOTKEYS).unwrap_or_default()
-}
-
-/// Whether Explorer is leaving the Win+S shortcuts alone.
-fn explorer_s_keys_off() -> bool {
-    disabled_hotkeys().chars().any(|c| c.eq_ignore_ascii_case(&'S'))
+/// The letters in Explorer's `DisabledHotkeys`, or none if it isn't set. `Err` if Windows won't
+/// say (see [`value_at`]).
+fn disabled_hotkeys_read() -> Result<String, ()> {
+    Ok(value_at(ADVANCED_KEY, DISABLED_HOTKEYS)?.and_then(text_of).unwrap_or_default())
 }
 
 #[link(name = "ntdll")]
@@ -267,7 +306,11 @@ pub fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
 
 /// A text value under `HKEY_CURRENT_USER\path`.
 pub fn read_string(path: &str, name: &str) -> Option<String> {
-    let (ty, bytes) = read_value(path, name)?;
+    text_of(read_value(path, name)?)
+}
+
+/// A registry value as text, if text is what it holds.
+fn text_of((ty, bytes): (REG_VALUE_TYPE, Vec<u8>)) -> Option<String> {
     if ty != REG_SZ && ty != windows::Win32::System::Registry::REG_EXPAND_SZ {
         return None;
     }
@@ -359,6 +402,22 @@ mod tests {
         assert_eq!(with_letter("sV", 'S', false), "V");
         assert_eq!(with_letter("S", 'S', false), "");
         assert_eq!(with_letter("V", 'S', false), "V");
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_read_is_not_taken_for_one_never_set() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA};
+        // Windows saying a value, or the key it would be under, isn't there: never set.
+        assert_eq!(answered(ERROR_SUCCESS), Ok(true));
+        assert_eq!(answered(ERROR_FILE_NOT_FOUND), Ok(false));
+        // Anything else is no telling: not allowed to look, or more there than was read.
+        // Nothing is noted from that, and nothing is written over it.
+        assert_eq!(answered(ERROR_ACCESS_DENIED), Err(()));
+        assert_eq!(answered(ERROR_MORE_DATA), Err(()));
+        // And through Windows itself, under a key every profile has: a value nobody set, and
+        // a key that isn't there.
+        assert_eq!(value_at("Software", "Prism test: no such value"), Ok(None));
+        assert_eq!(value_at("Software\\Prism test: no such key", "Anything"), Ok(None));
     }
 
     #[test]

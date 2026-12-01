@@ -947,7 +947,10 @@ impl IRawSelectionItem_Impl for Item_Impl {
     }
 
     unsafe fn AddToSelection(&self) -> HRESULT {
-        done(|| self.ask(ACT_INVOKE))
+        // One at a time, and one always is: there's nothing to add to. Asked of the one that's
+        // chosen already, it's done. Asked of another, it would have to take the first one's
+        // place, which is what `Select` is for.
+        done(|| if self.read(|_, node| matches!(node.role, Role::Choice(true) | Role::Tab(true)))? { Ok(()) } else { Err(not_possible()) })
     }
 
     unsafe fn RemoveFromSelection(&self) -> HRESULT {
@@ -1368,6 +1371,25 @@ mod tests {
             assert_eq!(refused.code(), HRESULT(UIA_E_INVALIDOPERATION as i32), "node {id}");
         }
         assert!(values().iter().all(|waiting| waiting.hwnd != hwnd.0 as isize), "and nothing is left waiting for it");
+        forget(hwnd);
+    }
+
+    #[test]
+    fn a_choice_is_not_added_to_the_one_already_made() {
+        let hwnd = HWND(0x735e as *mut _);
+        publish(hwnd, tree());
+        let of = now(hwnd).unwrap();
+        let refused = HRESULT(UIA_E_INVALIDOPERATION as i32);
+        unsafe {
+            // The one that's chosen: adding it changes nothing, and that's fine.
+            let chosen: IRawSelectionItem = Item { of, id: 4 }.into();
+            assert_eq!(chosen.AddToSelection(), S_OK);
+            // Another: one at a time, so it isn't added, and it doesn't quietly take over.
+            let other: IRawSelectionItem = Item { of, id: 5 }.into();
+            assert_eq!(other.AddToSelection(), refused);
+            // And the chosen one can't be let go of: one always is.
+            assert_eq!(chosen.RemoveFromSelection(), refused);
+        }
         forget(hwnd);
     }
 
