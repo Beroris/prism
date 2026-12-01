@@ -14,8 +14,10 @@
 //!   to read the rest of itself from the same file, by name, after Prism has quit to be
 //!   replaced, and nothing holds the file for it then.
 //! - The portable copy swaps its own exe for the new one under the same name, so shortcuts to it
-//!   keep working, and starts it. If it won't start, the old exe is put back. Whatever else
-//!   goes wrong on the way, there's an exe under Prism's name at the end of it.
+//!   keep working, and starts it. If it won't start, the old exe is put back, as a copy if it
+//!   can't be moved. Failing that the new one stays under the name, and only if that can't be
+//!   done either is neither of them under it: Prism then says where both exes are, and neither
+//!   is deleted.
 //! - Any other copy, such as a build from source, links to the release page instead.
 //!
 //! The check asks GitHub for the latest release and nothing else. Downloads come only from
@@ -35,7 +37,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
-use windows::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle};
+use windows::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_APP};
 use windows::core::PCWSTR;
@@ -201,6 +203,11 @@ pub fn on_timer(id: usize) {
             let due = with(|u| u.last_check.is_none_or(|at| at.elapsed().map_or(true, |since| since >= DAY))).unwrap_or(false);
             if wanted && due {
                 begin(false);
+            } else if with(|u| !std::mem::replace(&mut u.cleaned, true)).unwrap_or(false) {
+                // Nothing is being looked for, so there's no first look to clear up at: what an
+                // earlier update left goes now. Here and not on a thread of its own, so it's
+                // over before a look asked for in Settings can bring anything down.
+                clean_up();
             }
         },
         PROMPT_TIMER => unsafe {
@@ -398,7 +405,7 @@ pub fn install() {
             changed();
             crate::app::run(crate::app::Command::Quit);
         }
-        Err(NotStarted { why, keep }) => {
+        Err(NotStarted { why, keep, stuck }) => {
             // Whatever is there isn't going to be run: clear it away, and look again next time.
             if !keep {
                 let _ = std::fs::remove_file(&staged.file);
@@ -410,9 +417,37 @@ pub fn install() {
                 u.last_check = None;
             });
             changed();
-            crate::toast::show("Couldn't update Prism", &why, None, None, crate::toast::Click::None);
+            // With the exe that works moved aside, what's said is how to get Prism back, and a
+            // popup has room for one line of it. So it's written down beside the exe, where it
+            // outlasts the popup, the next look for an update and Prism itself. The popup stays
+            // a while and says to click it, which opens the note.
+            let exe = std::env::current_exe().unwrap_or_default();
+            let (says, click) = match stuck.then(|| write_note(&exe, &why)) {
+                Some(Some(note)) => ("Click here to read what to do next.", crate::toast::Click::Open(note)),
+                // It couldn't be written, on a full disk for one. A click shows where the exes
+                // are, at least.
+                Some(None) => (
+                    "Click here to see where its files are now.",
+                    crate::toast::Click::Reveal([sibling(&exe, ".old"), staged.file.clone()].into_iter().find(|file| file.exists()).unwrap_or(exe)),
+                ),
+                None => (why.as_str(), crate::toast::Click::None),
+            };
+            let life = if stuck { crate::toast::ATTENTION_MS } else { crate::toast::LIFE_MS };
+            crate::toast::show_for("Couldn't update Prism", says, None, None, click, life);
         }
     }
+}
+
+/// The end of the name of the note an update leaves beside Prism's exe when it couldn't be
+/// finished or undone: see [`write_note`].
+const NOTE: &str = ".update.txt";
+
+/// Writes `why` down in a text file beside `exe`, and says where it is. It's cleared away
+/// with the other leftovers, shortly after Prism is next started.
+fn write_note(exe: &Path, why: &str) -> Option<PathBuf> {
+    let note = sibling(exe, NOTE);
+    std::fs::write(&note, format!("{why}\r\n")).ok()?;
+    Some(note)
 }
 
 /// The new version's release page, with its notes.
@@ -445,20 +480,30 @@ fn fetch(kind: Kind, d: &Download) -> Result<Staged, NotStaged> {
     let cant_save = |folder: &Path| format!("Couldn't save the update in {}.", folder.display());
     let folder = destination.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder).map_err(|_| cant_save(folder))?;
-    let partial = sibling(&destination, ".part");
-    std::fs::write(&partial, &body).map_err(|_| cant_save(folder))?;
-    let _ = std::fs::remove_file(&destination);
-    if std::fs::rename(&partial, &destination).is_err() {
-        let _ = std::fs::remove_file(&partial);
-        return Err(cant_save(folder).into());
-    }
-    // Checked where it now is, on the disk, rather than as it came over the network: that file
-    // is what will be installed. And signed by whoever signed this copy, when this copy is.
-    if let Err(why) = checked(&destination, d.size, &d.sha256, crate::signature::own(), false) {
-        let _ = std::fs::remove_file(&destination);
-        return Err(why);
-    }
+    // Checked on the disk rather than as it came over the network: that file is what will be
+    // installed. And signed by whoever signed this copy, when this copy is.
+    save_download(&destination, &body, |file| checked(file, d.size, &d.sha256, crate::signature::own(), false).map(drop))?;
     Ok(Staged { file: destination, size: d.size, sha256: d.sha256.clone() })
+}
+
+/// Puts a download, `body`, at `destination`. It's written to a file beside it first and
+/// checked there, with `check`. Only one that passes takes the place of what was at
+/// `destination`, and in one step. One that doesn't pass, or can't be moved, is cleared away
+/// if it can be, and whatever was at `destination` is still there: after an update that
+/// couldn't be undone, that may be the only copy of the new version there is.
+fn save_download(destination: &Path, body: &[u8], check: impl FnOnce(&Path) -> Result<(), NotStaged>) -> Result<(), NotStaged> {
+    let folder = destination.parent().unwrap_or(Path::new("."));
+    let cant_save = || NotStaged::Failed(format!("Couldn't save the update in {}.", folder.display()));
+    let partial = sibling(destination, ".part");
+    let saved = std::fs::write(&partial, body)
+        .map_err(|_| cant_save())
+        .and_then(|()| check(&partial))
+        // On Windows a rename replaces the file that's there.
+        .and_then(|()| std::fs::rename(&partial, destination).map_err(|_| cant_save()));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    saved
 }
 
 /// Whether `body` is the file the release lists: the size and SHA-256 GitHub gives for it, both
@@ -662,14 +707,17 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 #[derive(Debug, PartialEq)]
 struct NotStarted {
     why: String,
-    /// Leave the download where it is. Set when it may be the only copy of the new version
-    /// that's left: see [`swap_back`].
+    /// Leave the download where it is. Set when it wasn't what went wrong, and when it may be
+    /// the only copy of the new version that's left: see [`not_started`].
     keep: bool,
+    /// The exe that works is no longer under Prism's name. What's said is then how to get
+    /// Prism back, and it's written down as well: see [`write_note`].
+    stuck: bool,
 }
 
 impl From<String> for NotStarted {
     fn from(why: String) -> NotStarted {
-        NotStarted { why, keep: false }
+        NotStarted { why, keep: false, stuck: false }
     }
 }
 
@@ -682,7 +730,8 @@ impl From<&str> for NotStarted {
 /// Starts installing the downloaded version, once it has been checked again: its size, its
 /// SHA-256 and its signature, all through one hold on the file that's kept until Windows has
 /// been given it to run. Prism quits straight after. If this fails, the copy that's running
-/// is as a rule still the one in place, and the download is cleared away to be fetched again.
+/// is as a rule still the one in place. The download is cleared away to be fetched again,
+/// unless it's still wanted: see [`NotStarted`].
 fn start_install(kind: Kind, staged: &Staged) -> Result<(), NotStarted> {
     let own = crate::signature::own();
     let why = |not_staged| match not_staged {
@@ -706,69 +755,171 @@ fn start_install(kind: Kind, staged: &Staged) -> Result<(), NotStarted> {
             // run is the one that was checked, with no moment in between when it could be
             // another.
             let held = checked(&staged.file, staged.size, &staged.sha256, own, true).map_err(why)?;
-            swap_in(&exe, &held)?;
-            let started = std::process::Command::new(&exe).args([AFTER_UPDATE_ARG, &std::process::id().to_string(), "--background"]).spawn();
-            if started.is_err() {
-                // Put back as it was, so that this copy is still the one in place.
-                let undone = swap_back(&exe, &held, &staged.file);
-                drop(held);
-                return Err(match undone {
-                    // Trying again fetches the new version again.
-                    Undone::Yes => "Couldn't start the new version. Try again.".into(),
-                    Undone::NewInPlace => NotStarted { why: "Couldn't start the new version. Quit Prism and open it again to use it.".into(), keep: true },
-                    Undone::Neither => NotStarted {
-                        why: format!("Couldn't start the new version, or put this one back under its name. The new version is at {}.", staged.file.display()),
-                        keep: true,
-                    },
-                });
-            }
+            let failed = match swap_in(&exe, &held) {
+                // The download is whole and where it was, whichever step of the swap failed.
+                Err((what, undone)) => Some((what, undone, true)),
+                Ok(()) => match std::process::Command::new(&exe).args([AFTER_UPDATE_ARG, &std::process::id().to_string(), "--background"]).spawn() {
+                    Ok(_) => None,
+                    // Put back as it was, so that this copy is still the one in place.
+                    Err(_) => Some(("Couldn't start the new version", swap_back(&exe, &held, &staged.file), false)),
+                },
+            };
             drop(held);
+            if let Some((what, undone, whole)) = failed {
+                return Err(not_started(what, undone, whole, &exe, &staged.file));
+            }
         }
         Kind::Other => return Err("This copy of Prism can't update itself.".into()),
     }
     Ok(())
 }
 
+/// What to say after a swap that didn't go through, and whether the download stays. `what`
+/// went wrong, without its full stop, and `undone` is where that left things. `whole` says
+/// the download wasn't what went wrong, so it's kept for the next try. It's kept as well
+/// whenever the old exe isn't back under its name: it may then be the only way forward, and
+/// what's said is how to get Prism back, in full.
+fn not_started(what: &str, undone: Undone, whole: bool, exe: &Path, staged: &Path) -> NotStarted {
+    let old = sibling(exe, ".old");
+    let (why, needed) = match undone {
+        Undone::Yes => (format!("{what}. Try again."), false),
+        // Trying again would do here too, but not in this run: the exe that's running is in
+        // the way of the next swap for as long as it runs.
+        Undone::Copied => (format!("{what}. Quit Prism and open it again before trying once more."), false),
+        // The same, for a try that got no further than that exe. Nothing has moved, so
+        // whatever an earlier try said about where the exes are still holds.
+        Undone::InTheWay => (format!("{what}: {} is in the way. Quit Prism and open it again before trying once more.", old.display()), false),
+        Undone::NewInPlace => (
+            format!(
+                "{what}, or put this one back. Quit Prism and open it again to use the new one. If it won't open, delete it: this one is at {}, and opens once \".old\" is taken off the end of its name.",
+                old.display()
+            ),
+            true,
+        ),
+        Undone::Neither => (
+            format!(
+                "{what}, and neither version is under Prism's name now. The new version is at {}, and this one at {}: take what comes after \".exe\" off the end of either name to open it.",
+                staged.display(),
+                old.display()
+            ),
+            true,
+        ),
+    };
+    NotStarted { why, keep: whole || needed, stuck: needed }
+}
+
 /// Puts the new version, `held`, where `exe` is, keeping the old one as "….old" until it has
 /// quit. Windows lets a running exe be renamed, though not deleted. `held` is a hold that can
 /// move the file (see [`hold`]), and still has it afterwards.
-fn swap_in(exe: &Path, held: &std::fs::File) -> Result<(), String> {
+///
+/// The name may be empty to begin with: an earlier try that couldn't be undone leaves it so
+/// (see [`swap_back`]), with the exe that's running as "….old". Then there's nothing to move
+/// aside, and that "….old" is left alone.
+///
+/// If it can't be done, the new version is still where it was, and what comes back is which
+/// step failed, without its full stop, and where the old exe is now.
+fn swap_in(exe: &Path, held: &std::fs::File) -> Result<(), (&'static str, Undone)> {
     let old = sibling(exe, ".old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|_| "Couldn't make room for the new version.".to_string())?;
-    if !move_held(held, exe) {
-        let _ = std::fs::rename(&old, exe);
-        return Err("Couldn't put the new version in place.".into());
+    // If there's no telling, it's taken to be there: the worst of that is a try that fails.
+    let aside = exe.try_exists().unwrap_or(true);
+    if aside {
+        let _ = std::fs::remove_file(&old);
+        // Nothing has changed if this fails. An "….old" that's still there is what's in the way.
+        std::fs::rename(exe, &old).map_err(|_| ("Couldn't make room for the new version", if old.exists() { Undone::InTheWay } else { Undone::Yes }))?;
     }
-    Ok(())
+    if move_held(held, exe) {
+        return Ok(());
+    }
+    // The name was empty to begin with, or the old exe has just been moved out of it, and
+    // goes back.
+    Err(("Couldn't put the new version in place", if aside { old_back(exe) } else { Undone::Neither }))
 }
 
-/// How undoing a swap went: see [`swap_back`].
+/// Where the old exe is after a swap that didn't go through: see [`swap_in`] and [`swap_back`].
 #[derive(Debug, PartialEq, Eq)]
 enum Undone {
     /// As it was before: the old exe under its name, the new one where it was downloaded to.
     Yes,
+    /// The same, but what's under the name is a copy of the old exe: the one that's running
+    /// is still beside it as "….old", and stays until Prism has been started again.
+    Copied,
+    /// Nothing has moved, because an "….old" that can't be cleared away is where the old exe
+    /// would go. As a rule that's the exe that's running, left there by an earlier try that
+    /// ended as [`Undone::Copied`] or [`Undone::NewInPlace`]. It goes once Prism has been
+    /// started again.
+    InTheWay,
     /// The new exe is under Prism's name, so opening Prism runs it. The old one is "….old".
     NewInPlace,
-    /// Nothing is under Prism's name. The new exe is where it was downloaded to.
+    /// Neither is under Prism's name, where as a rule there's now nothing at all. The new exe
+    /// is where it was downloaded to, and the old one is "….old".
     Neither,
 }
 
 /// Undoes [`swap_in`], for a new version that wouldn't start: the new exe, still `held`, goes
 /// back to `staged`, where it was downloaded to, and the old one gets its name back.
 ///
-/// What matters most is that there's an exe under Prism's name afterwards. If the new one can't
-/// be moved out, it stays. If the old one then won't take its name back, the new one is moved
-/// in again rather than leaving the name empty.
+/// What matters most is that there's an exe under Prism's name afterwards, and the old one
+/// rather than the new, which has just failed to start. If the new one can't be moved out, it
+/// stays. If the old one then can't be renamed back, a copy of it is put under the name. If
+/// that can't be done either, the new one is moved in again rather than leaving the name empty.
 fn swap_back(exe: &Path, held: &std::fs::File, staged: &Path) -> Undone {
     if !move_held(held, staged) {
         return Undone::NewInPlace;
     }
-    // The name is free again, and the old exe is the running one, which Windows lets be renamed.
-    if std::fs::rename(sibling(exe, ".old"), exe).is_ok() {
+    match old_back(exe) {
+        Undone::Neither if move_held(held, exe) => Undone::NewInPlace,
+        undone => undone,
+    }
+}
+
+/// Gives the old exe, "….old", its name back, once the name is free: by renaming it, or
+/// failing that with a copy of it. [`Undone::Neither`] if neither can be done.
+fn old_back(exe: &Path) -> Undone {
+    let old = sibling(exe, ".old");
+    // It's the exe that's running, which Windows lets be renamed.
+    if std::fs::rename(&old, exe).is_ok() {
         return Undone::Yes;
     }
-    if move_held(held, exe) { Undone::NewInPlace } else { Undone::Neither }
+    // Something else has it open in a way that stops it being renamed, a virus scanner say.
+    // Reading it is usually still allowed, and a copy under the name does as well. The one
+    // that's running is cleared away like any other leftover, once Prism has been started
+    // again and looks for an update.
+    if copy_new(&old, exe) { Undone::Copied } else { Undone::Neither }
+}
+
+/// Puts a copy of `from` at `to`, where there must be nothing yet: whatever may have turned
+/// up there in the meantime is never written over. A copy that stops part-way is marked to go,
+/// by the hold it was written through, so that what goes is that copy and nothing else. It's
+/// gone as soon as nothing has it open.
+fn copy_new(from: &Path, to: &Path) -> bool {
+    let Ok(mut source) = std::fs::File::open(from) else { return false };
+    let Ok(mut copy) = new_file(to) else { return false };
+    let whole = std::io::copy(&mut source, &mut copy).is_ok() && copy.sync_all().is_ok();
+    if !whole {
+        delete_held(&copy);
+    }
+    whole
+}
+
+/// Makes a file at `to`, where there must be nothing yet, to write to. Until it's let go,
+/// nothing else can write to it, move it or delete it, and this hold on it can delete it: see
+/// [`delete_held`].
+fn new_file(to: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    std::fs::OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE | DELETE).share_mode(SHARE_READ).open(to)
+}
+
+/// Deletes the file that `held` is, by the handle and not by its name: what goes is the very
+/// file that's open. `held` must be a hold that can delete it (see [`new_file`]). The file is
+/// gone once the hold is let go.
+fn delete_held(held: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32;
+    unsafe { SetFileInformationByHandle(HANDLE(held.as_raw_handle()), FileDispositionInfo, std::ptr::from_ref(&gone).cast(), size).is_ok() }
 }
 
 /// Run first thing at startup, before Prism checks it's the only copy. After a portable update
@@ -796,11 +947,11 @@ fn wait_for_exit(pid: u32, ms: u32) {
     }
 }
 
-/// Clears what an update left: the old portable exe, a download that never finished, and the
-/// Setup that ran.
+/// Clears what an update left: the old portable exe, a download that never finished, a note
+/// about one that couldn't be undone, and the Setup that ran.
 fn clean_up() {
     if let Ok(exe) = std::env::current_exe() {
-        for suffix in [".old", ".new", ".new.part"] {
+        for suffix in [".old", ".new", ".new.part", NOTE] {
             let leftover = sibling(&exe, suffix);
             if leftover.exists() {
                 let _ = std::fs::remove_file(leftover);
@@ -936,8 +1087,9 @@ mod tests {
         // A new version that can't be moved into place: the one that was there goes back.
         std::fs::write(&new, b"newer").unwrap();
         let cannot_move = hold(&new, false).unwrap();
-        assert!(swap_in(&exe, &cannot_move).is_err());
+        assert_eq!(swap_in(&exe, &cannot_move), Err(("Couldn't put the new version in place", Undone::Yes)));
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::read(&new).unwrap(), b"newer", "the download is where it was");
         drop(cannot_move);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -966,8 +1118,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The old exe can't be renamed back. Two of the three ways that can end are staged here.
+    /// The third, with nothing under the name, needs the same move to work and then fail
+    /// within one call, which a test can't arrange: what's said then, and what a later try
+    /// does, are tested below.
     #[test]
-    fn there_is_always_an_exe_under_the_name() {
+    fn when_the_old_exe_cannot_be_moved_back_a_copy_of_it_or_the_new_one_has_the_name() {
         let dir = folder("swap-stuck");
         let exe = dir.join("Prism-1.0.0-Portable.exe");
         let new = sibling(&exe, ".new");
@@ -977,13 +1133,172 @@ mod tests {
         let held = hold(&new, true).unwrap();
         swap_in(&exe, &held).unwrap();
         // Something else has the old exe open, a virus scanner say, so it can't be renamed back.
+        // It can still be read, so a copy of it goes under the name: the old version, which
+        // works, rather than the new one, which has just failed to start.
         let scanner = hold(&old, false).unwrap();
-        assert_eq!(swap_back(&exe, &held, &new), Undone::NewInPlace);
-        // The new one went back in rather than leave the name empty, and nothing is lost.
-        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(swap_back(&exe, &held, &new), Undone::Copied);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         assert_eq!(std::fs::read(&old).unwrap(), b"old");
-        assert!(!new.exists());
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
         drop((scanner, held));
+
+        // It can't even be read. Then the new one goes back in rather than leave the name
+        // empty, and nothing is lost.
+        std::fs::remove_file(&exe).unwrap();
+        let held = hold(&new, true).unwrap();
+        assert!(move_held(&held, &exe));
+        let locked = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap()
+        };
+        assert_eq!(swap_back(&exe, &held, &new), Undone::NewInPlace);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert!(!new.exists());
+        drop(locked);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_put_under_the_name_never_writes_over_what_is_there() {
+        let dir = folder("copy-new");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::write(&from, b"old").unwrap();
+        assert!(copy_new(&from, &to));
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        // Something else got there first: it's left exactly as it is, and isn't cleared away.
+        std::fs::write(&to, b"someone else's").unwrap();
+        assert!(!copy_new(&from, &to));
+        assert_eq!(std::fs::read(&to).unwrap(), b"someone else's");
+        // Nothing to copy from: nothing is left behind.
+        std::fs::remove_file(&to).unwrap();
+        assert!(!copy_new(&dir.join("missing"), &to));
+        assert!(!to.exists());
+        // While a copy is being written nothing else can move it or put another file in its
+        // place, and one that has to be taken away again goes by the hold on it, not by name.
+        let copy = new_file(&to).unwrap();
+        assert!(std::fs::rename(&to, dir.join("elsewhere")).is_err(), "moved while it was being written");
+        assert!(std::fs::remove_file(&to).is_err(), "deleted while it was being written");
+        assert!(delete_held(&copy));
+        drop(copy);
+        assert!(!to.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_try_after_the_name_was_left_empty_fills_it_and_loses_nothing() {
+        // What an update that could neither start nor be undone leaves: no exe under the name,
+        // the one that's running as "….old", and the new one where it came down.
+        let dir = folder("swap-empty");
+        let exe = dir.join("Prism-1.0.0-Portable.exe");
+        let (new, old) = (sibling(&exe, ".new"), sibling(&exe, ".old"));
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let held = hold(&new, true).unwrap();
+        swap_in(&exe, &held).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old", "the running exe is left where it is");
+        drop(held);
+        // And a swap that fails leaves the download where it was, and says the name is empty:
+        // it may be the only new exe there is.
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let cannot_move = hold(&new, false).unwrap();
+        assert_eq!(swap_in(&exe, &cannot_move), Err(("Couldn't put the new version in place", Undone::Neither)));
+        drop(cannot_move);
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_running_exe_left_beside_the_name_holds_up_the_next_try_which_says_so() {
+        // After an update was undone with a copy, the exe that's running is still "….old" and
+        // can't be cleared out of the way. Something holding it open stands in for that here.
+        let dir = folder("swap-in-the-way");
+        let exe = dir.join("Prism-1.0.0-Portable.exe");
+        let (new, old) = (sibling(&exe, ".new"), sibling(&exe, ".old"));
+        for (file, body) in [(&exe, &b"copy of old"[..]), (&old, &b"old"[..]), (&new, &b"new"[..])] {
+            std::fs::write(file, body).unwrap();
+        }
+        let running = hold(&old, false).unwrap();
+        let held = hold(&new, true).unwrap();
+        assert_eq!(swap_in(&exe, &held), Err(("Couldn't make room for the new version", Undone::InTheWay)));
+        drop((running, held));
+        // Nothing moved.
+        assert_eq!(std::fs::read(&exe).unwrap(), b"copy of old");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_said_after_a_failed_swap_says_where_the_exes_are() {
+        let exe = Path::new(r"D:\Tools\Prism-1.0.0-Portable.exe");
+        let (new, old) = (sibling(exe, ".new"), sibling(exe, ".old"));
+        let (new_at, old_at) = (new.display().to_string(), old.display().to_string());
+        let said = |undone: Undone, whole: bool| not_started("Couldn't start the new version", undone, whole, exe, &new);
+        // Back as it was. The download goes, to be fetched again, unless it wasn't at fault.
+        assert_eq!(said(Undone::Yes, false), NotStarted { why: "Couldn't start the new version. Try again.".into(), keep: false, stuck: false });
+        assert_eq!(said(Undone::Yes, true), NotStarted { why: "Couldn't start the new version. Try again.".into(), keep: true, stuck: false });
+        // A copy has the name: the next try has to wait for Prism to be started again.
+        let copied = said(Undone::Copied, false);
+        assert!(!copied.keep && !copied.stuck && copied.why.contains("Quit Prism and open it again before trying"), "{}", copied.why);
+        // A try that got no further than the exe that's running, left beside the name. It
+        // says what's in the way, and nothing has moved.
+        let in_the_way = said(Undone::InTheWay, true);
+        assert!(in_the_way.keep && !in_the_way.stuck && in_the_way.why.contains(&old_at) && in_the_way.why.contains("Quit Prism and open it again"), "{}", in_the_way.why);
+        // The old exe isn't under its name. The download is kept whatever else, and the message
+        // says where each exe is and how to open it.
+        let new_in_place = said(Undone::NewInPlace, false);
+        assert!(new_in_place.keep && new_in_place.stuck && new_in_place.why.contains(&old_at), "{}", new_in_place.why);
+        let neither = said(Undone::Neither, false);
+        assert!(neither.keep && neither.stuck && neither.why.contains(&old_at) && neither.why.contains(&new_at), "{}", neither.why);
+    }
+
+    #[test]
+    fn how_to_get_prism_back_is_written_down_beside_it() {
+        let dir = folder("note");
+        let exe = dir.join("Prism-1.0.0-Portable.exe");
+        let (new, old) = (sibling(&exe, ".new"), sibling(&exe, ".old"));
+        let stuck = not_started("Couldn't start the new version", Undone::Neither, false, &exe, &new);
+        let note = write_note(&exe, &stuck.why).unwrap();
+        assert_eq!(note, sibling(&exe, NOTE));
+        // All of it, which a popup has no room for: where both exes are.
+        let text = std::fs::read_to_string(&note).unwrap();
+        assert!(text.contains(&old.display().to_string()) && text.contains(&new.display().to_string()), "{text}");
+        // With nowhere to write it there's no note, and the popup still says what it can.
+        assert_eq!(write_note(&dir.join("missing").join("Prism.exe"), "anything"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_download_that_cannot_take_a_kept_ones_place_leaves_it_there() {
+        let dir = folder("save-download");
+        let new = dir.join("Prism-1.0.0-Portable.exe.new");
+        let passes = |_: &Path| Ok(());
+        assert!(save_download(&new, b"first", passes).is_ok());
+        // Fetched again: it takes the first one's place.
+        assert!(save_download(&new, b"second", passes).is_ok());
+        assert_eq!(std::fs::read(&new).unwrap(), b"second");
+        // One that's turned away never does. It's checked beside the kept one, on the disk,
+        // before it's put anywhere, and then cleared away.
+        let refused = save_download(&new, b"third", |beside| {
+            assert_eq!(std::fs::read(beside).unwrap(), b"third");
+            assert_eq!(std::fs::read(&new).unwrap(), b"second", "not replaced before the check");
+            Err(NotStaged::Refused("Signed by somebody else.".into()))
+        });
+        assert!(matches!(refused, Err(NotStaged::Refused(_))));
+        assert_eq!(std::fs::read(&new).unwrap(), b"second");
+        assert!(!sibling(&new, ".part").exists());
+        // Something has the kept one open, so it can't be replaced. It's still there, whole,
+        // and nothing is left beside it.
+        let busy = hold(&new, false).unwrap();
+        assert!(matches!(save_download(&new, b"fourth", passes), Err(NotStaged::Failed(_))));
+        drop(busy);
+        assert_eq!(std::fs::read(&new).unwrap(), b"second");
+        assert!(!sibling(&new, ".part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1006,6 +1321,15 @@ mod tests {
         // A copy signed by somebody else doesn't.
         let other = Signature::Signed { subject: "CN=Somebody Else".into(), authority: "0".repeat(64) };
         assert!(matches!(checked(file, size, &sha256, &other, false), Err(NotStaged::Refused(_))));
+        // And it passes where a download is really checked: beside where it's going, under a
+        // name that doesn't end in ".exe". Only then does it take the place of what was there.
+        let dir = folder("signed-download");
+        let destination = dir.join("Prism-9.9.9-Setup.exe");
+        std::fs::write(&destination, b"kept").unwrap();
+        assert!(save_download(&destination, &body, |beside| checked(beside, size, &sha256, &own, false).map(drop)).is_ok());
+        assert_eq!(std::fs::read(&destination).unwrap(), body);
+        assert!(matches!(save_download(&destination, &body, |beside| checked(beside, size, &sha256, &other, false).map(drop)), Err(NotStaged::Refused(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The portable update, with a real program standing in for the new version: it's held,

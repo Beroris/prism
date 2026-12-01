@@ -82,25 +82,82 @@ pub fn of_open(file: &std::fs::File, path: &Path) -> Signature {
     let nobody = HWND(INVALID_HANDLE_VALUE.0);
     unsafe {
         let status = WinVerifyTrust(nobody, &mut policy, &mut data as *mut _ as *mut _);
-        let last = GetLastError().0;
-        // The ways Windows says "nothing here is signed": no signature, or not a kind of file
-        // that carries one.
-        let unsigned = [TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_PROVIDER_UNKNOWN];
+        let reason = GetLastError().0;
         let signature = if status == 0 {
             // Trusted, so there is a signer. If Windows can't say who, it isn't taken on trust.
             signer(data.hWVTStateData).map_or(Signature::Invalid, |(subject, authority)| Signature::Signed { subject, authority })
-        } else if status == TRUST_E_NOSIGNATURE.0 {
-            // "No signature" also covers a file that couldn't be looked at. The reason says which.
-            if unsigned.iter().any(|e| e.0 as u32 == last) { Signature::Unsigned } else { Signature::Invalid }
-        } else if unsigned.iter().any(|e| e.0 == status) {
-            Signature::Unsigned
         } else {
-            Signature::Invalid
+            unverified(status, reason, || carries_signature(file))
         };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(nobody, &mut policy, &mut data as *mut _ as *mut _);
         signature
     }
+}
+
+/// What it comes to when Windows didn't vouch for a file: not signed, or signed in a way that
+/// doesn't hold. `status` is what `WinVerifyTrust` gave back, and `reason` the error it left.
+/// `carries` says whether the file has a signature inside it at all (see [`carries_signature`]),
+/// and is only asked when it matters.
+///
+/// Windows saying it found nothing to check isn't enough to call a file unsigned. It says the
+/// same when its own signature checking isn't working, and a signed copy of Prism that took that
+/// for "not signed" would let an unsigned update in. So a program that does carry a signature
+/// is never read as unsigned: if Windows couldn't make the signature out, it doesn't hold here.
+fn unverified(status: i32, reason: u32, carries: impl FnOnce() -> Option<bool>) -> Signature {
+    // The ways Windows says "nothing here is signed": no signature, or not a kind of file that
+    // carries one.
+    let nothing_signed = [TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_PROVIDER_UNKNOWN];
+    let found_nothing = if status == TRUST_E_NOSIGNATURE.0 {
+        // "No signature" also covers a file that couldn't be looked at. The reason says which.
+        nothing_signed.iter().any(|e| e.0 as u32 == reason)
+    } else {
+        nothing_signed.iter().any(|e| e.0 == status)
+    };
+    // Not signed only if the file could be read and has nothing in it. If it couldn't be read,
+    // there's no saying, and that isn't taken on trust either.
+    if found_nothing && carries() == Some(false) { Signature::Unsigned } else { Signature::Invalid }
+}
+
+/// Whether `file` is a Windows program with a signature inside it, whatever that signature is
+/// worth: whether its header lists a certificate table. This is read from the file itself and
+/// asks nothing of Windows' signature checking. A file that isn't a program carries none.
+/// `None` only if the file can't be read, which is not knowing either way.
+fn carries_signature(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::fs::FileExt;
+    // Whether all of `into` was there to read. Less is a file that ends first: not a program.
+    let read = |at: u64, into: &mut [u8]| file.seek_read(into, at).ok().map(|n| n == into.len());
+    let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    // The old DOS header, which says where the real one starts.
+    let mut dos = [0u8; 0x40];
+    if !read(0, &mut dos)? || !dos.starts_with(b"MZ") {
+        return Some(false);
+    }
+    let pe = u64::from(u32_at(&dos, 0x3c));
+    // "PE\0\0", a header of 20 bytes, and then the one the tables are listed in, which starts
+    // by saying which of two layouts it has: 32-bit or 64-bit.
+    let mut start = [0u8; 26];
+    if !read(pe, &mut start)? || !start.starts_with(b"PE\0\0") {
+        return Some(false);
+    }
+    let optional = pe + 24;
+    let tables: u64 = match u16::from_le_bytes([start[24], start[25]]) {
+        0x10b => 96,
+        0x20b => 112,
+        _ => return Some(false),
+    };
+    // How many tables it lists, just before the list. The certificate table is the fifth.
+    let mut count = [0u8; 4];
+    if !read(optional + tables - 4, &mut count)? || u32::from_le_bytes(count) < 5 {
+        return Some(false);
+    }
+    // Each entry is where the table is and how big. With nothing signed, both are zero, so
+    // either one set is taken for a signature.
+    let mut entry = [0u8; 8];
+    if !read(optional + tables + 4 * 8, &mut entry)? {
+        return Some(false);
+    }
+    Some(u32_at(&entry, 0) != 0 || u32_at(&entry, 4) != 0)
 }
 
 /// From a verification that passed: who the signing certificate was issued to, and which root
@@ -229,6 +286,53 @@ mod tests {
         assert_eq!(of(Path::new(r"C:\no\such\file.exe")), Signature::Invalid);
         if std::env::var_os("PRISM_TEST_SIGNED_FILE").is_none() {
             assert_eq!(of(&std::env::current_exe().unwrap()), Signature::Unsigned);
+        }
+    }
+
+    #[test]
+    fn a_program_that_carries_a_signature_is_never_read_as_unsigned() {
+        let no_signature = TRUST_E_NOSIGNATURE.0;
+        let reason = |e: windows::core::HRESULT| e.0 as u32;
+        // Windows found nothing to check, and the file has nothing in it to check: not signed.
+        assert_eq!(unverified(no_signature, reason(TRUST_E_NOSIGNATURE), || Some(false)), Signature::Unsigned);
+        // Nor has a file that isn't a program at all.
+        assert_eq!(unverified(TRUST_E_SUBJECT_FORM_UNKNOWN.0, 0, || Some(false)), Signature::Unsigned);
+        // A file that couldn't be read might have had one: it isn't called unsigned.
+        assert_eq!(unverified(no_signature, reason(TRUST_E_NOSIGNATURE), || None), Signature::Invalid);
+        // Windows found nothing to check in a file that does carry a signature: its signature
+        // checking isn't working here, in whichever way it says so. Signed, and not vouched for.
+        assert_eq!(unverified(no_signature, reason(TRUST_E_NOSIGNATURE), || Some(true)), Signature::Invalid);
+        assert_eq!(unverified(no_signature, reason(TRUST_E_PROVIDER_UNKNOWN), || Some(true)), Signature::Invalid);
+        assert_eq!(unverified(TRUST_E_PROVIDER_UNKNOWN.0, 0, || Some(true)), Signature::Invalid);
+        assert_eq!(unverified(TRUST_E_SUBJECT_FORM_UNKNOWN.0, 0, || Some(true)), Signature::Invalid);
+        // "No signature" for some other reason is a file that couldn't be looked at.
+        assert_eq!(unverified(no_signature, 5, || Some(false)), Signature::Invalid);
+        // Anything else Windows says is a signature that doesn't hold, and the file isn't asked.
+        let bad_digest = 0x8009_6010_u32 as i32;
+        assert_eq!(unverified(bad_digest, 0, || panic!("not asked")), Signature::Invalid);
+    }
+
+    #[test]
+    fn whether_a_program_carries_a_signature_is_read_from_the_file() {
+        let carries = |path: &Path| carries_signature(&std::fs::File::open(path).unwrap());
+        // Not programs, so nothing signed in them: plain text, something that only starts like
+        // a program, and nothing at all.
+        let dir = std::env::temp_dir();
+        let text = dir.join(format!("prism-signature-test-{}-carries.txt", std::process::id()));
+        for not_a_program in [&b"plain text"[..], b"MZ and then the rest of a program", b""] {
+            std::fs::write(&text, not_a_program).unwrap();
+            assert_eq!(carries(&text), Some(false));
+        }
+        // One that can't be read says nothing either way: here, opened only for writing.
+        let unreadable = std::fs::OpenOptions::new().write(true).open(&text).unwrap();
+        assert_eq!(carries_signature(&unreadable), None);
+        drop(unreadable);
+        let _ = std::fs::remove_file(&text);
+        match std::env::var_os("PRISM_TEST_SIGNED_FILE") {
+            // The build's signing test: a signed file carries one.
+            Some(signed) => assert_eq!(carries(Path::new(&signed)), Some(true)),
+            // Otherwise this test's own exe is a program nobody signed.
+            None => assert_eq!(carries(&std::env::current_exe().unwrap()), Some(false)),
         }
     }
 
