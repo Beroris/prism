@@ -667,6 +667,27 @@ pub fn save_as_suggestion(w: u32, h: u32) -> (PathBuf, String) {
     (current_save_dir(), format!("{}.png", naming::format_name(&pattern, util::now_stamp(), w, h)))
 }
 
+/// The overlay's Save As: ask where to save a capture of this size, with the overlay's window
+/// as the dialog's parent where it can be one. Called from the overlay's thread; `answer` is
+/// called on the main one, with nothing if the dialog was closed or there's none to show.
+pub fn ask_where_to_save(parent: String, (w, h): (u32, u32), answer: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    on_main(move || {
+        let (dir, name) = save_as_suggestion(w, h);
+        // Shared, so it's answered even if the chooser can't be asked.
+        let answer = Rc::new(Cell::new(Some(answer)));
+        let chosen = answer.clone();
+        let asked = portal::save_file(&parent, "Save As", &dir, &name, move |path| {
+            if let Some(answer) = chosen.take() {
+                answer(path);
+            }
+        });
+        if !asked && let Some(answer) = answer.take() {
+            util::log("Save As needs the desktop's file chooser (xdg-desktop-portal), and there's none");
+            answer(None);
+        }
+    });
+}
+
 /// A capture that couldn't be saved where it was meant to go: ask where to put it instead. The
 /// notification that says it couldn't be saved does this when clicked. Closing the file chooser
 /// keeps the offer up.

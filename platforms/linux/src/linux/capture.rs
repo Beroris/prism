@@ -104,11 +104,25 @@ pub fn grab_monitors(with_pointer: bool) -> Option<Vec<(Monitor, Image)>> {
         Display::X11 => {
             let monitors = x11::monitors()?;
             let all = bounds(&monitors);
-            let desktop = x11::grab(all, with_pointer)?;
+            let desktop = x11::grab(all, with_pointer).or_else(|| stand_in(all))?;
             Some(monitors.iter().map(|m| (m.clone(), desktop.crop(m.rect.offset(-all.x, -all.y)))).collect())
         }
         Display::None => None,
     }
+}
+
+/// A made-up picture of the desktop, when `PRISM_STAND_IN_CAPTURE` is set and the X server
+/// won't give a real one: for trying the X11 windows under XWayland, whose root window has
+/// nothing of the screen in it.
+fn stand_in(all: IRect) -> Option<Image> {
+    std::env::var_os("PRISM_STAND_IN_CAPTURE")?;
+    let mut picture = Image::new(all.w as u32, all.h as u32);
+    for (at, px) in picture.data.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (at as u32 % picture.w, at as u32 / picture.w);
+        let squares = if (x / 64 + y / 64) % 2 == 0 { 52 } else { 64 };
+        px.copy_from_slice(&[squares + 24, squares + 8, squares, 255]);
+    }
+    Some(picture)
 }
 
 /// A PNG file's pixels as an `Image`.

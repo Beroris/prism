@@ -71,6 +71,20 @@ pub fn main() {
         // --selftest-surface [ms] : a dimmed, frozen picture of every monitor, until Esc.
         std::process::exit(surface::selftest(rest.first().and_then(|s| s.parse().ok()).unwrap_or(10_000)));
     }
+    if let Some(rest) = after("--selftest-clipboard") {
+        // --selftest-clipboard <target> [out] : what the clipboard gives for "image/png",
+        // "UTF8_STRING" or "TARGETS": how many bytes, and the bytes themselves into a file.
+        let target = rest.first().cloned().unwrap_or_else(|| "TARGETS".into());
+        let Some(bytes) = clipboard::read_back(&target) else {
+            println!("nothing as {target}");
+            std::process::exit(1);
+        };
+        println!("{} bytes as {target}", bytes.len());
+        if let Some(out) = rest.get(1) {
+            let _ = std::fs::write(out, &bytes);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--settings-ui") {
         std::process::exit(settings_ui::run(settings_ui::Page::General));
     }
