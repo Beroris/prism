@@ -109,7 +109,8 @@ To regenerate the icon, run `cargo run -p prism-core --example make_ico`.
 | Path | What |
 |---|---|
 | `crates/prism-core` | Platform-neutral: annotation model with undo, rendering (tiny-skia), stroke smoothing, blur, pixelate, PNG, settings, file naming. No OS calls. |
-| `platforms/windows` | The Windows app: Win32 + GDI. Tray, hotkeys, capture, overlay editor, clipboard, Windows OCR, toast. |
+| `crates/prism-overlay` | The capture overlay, also platform-neutral: choosing a region or window, the toolbar, drawing on the capture, the magnifier, and what a screen reader is told. Drawn in software; the app supplies a window, the screen's pixels and text. |
+| `platforms/windows` | The Windows app: Win32 + GDI. Tray, hotkeys, capture, the overlay's window, Settings, clipboard, Windows OCR, toast. |
 | `installer` | The setup wizard (Inno Setup), built by `scripts/package-windows.ps1`. |
 | `.github/workflows` | What GitHub builds and checks on every push to `main` and every pull request. |
 | `docs` | [Performance](docs/PERFORMANCE.md), [signing releases](docs/SIGNING.md) and the [roadmap](docs/ROADMAP.md), which also says what hasn't been tested. |

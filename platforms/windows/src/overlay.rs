@@ -838,6 +838,62 @@ mod tests {
         }
     }
 
+    /// Deal with the messages waiting for this thread's windows, for up to `ms` milliseconds
+    /// or until the overlay's window has gone.
+    fn pump(ms: u64) {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let mut msg = MSG::default();
+        while std::time::Instant::now() < until && current().is_some() {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// The real window on the real screen, frozen and then live: opened, a region dragged out,
+    /// a rectangle drawn in it, and Enter. Everything is posted to the overlay's own window, so
+    /// no key or click goes anywhere else, and nothing is copied or saved: there's no app
+    /// behind it to do that. It covers the screen for a moment each time, so it's run by hand:
+    ///
+    /// `cargo test -p prism-windows the_real_window -- --ignored`
+    #[test]
+    #[ignore = "covers the screen for a moment; run it by hand"]
+    fn the_real_window_opens_takes_a_region_and_closes() {
+        for live in [false, true] {
+            let opts = Options { live, ..Options::plain(crate::system::accent(Default::default(), true)) };
+            assert!(open(HWND::default(), opts), "the overlay opens (live: {live})");
+            let hwnd = current().expect("its window");
+            pump(150);
+            let post = |msg: u32, wp: usize, lp: LPARAM| unsafe {
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(wp), lp);
+            };
+            let vs = capture::virtual_screen();
+            let (x, y) = (vs.w / 2 - 200, vs.h / 2 - 150);
+            post(WM_MOUSEMOVE, 0, at(x, y));
+            post(WM_LBUTTONDOWN, 0, at(x, y));
+            post(WM_MOUSEMOVE, 0, at(x + 200, y + 150));
+            post(WM_MOUSEMOVE, 0, at(x + 400, y + 300));
+            post(WM_LBUTTONUP, 0, at(x + 400, y + 300));
+            pump(200);
+            assert!(current().is_some(), "choosing a region leaves it open (live: {live})");
+            post(WM_CHAR, 'r' as usize, LPARAM(0));
+            post(WM_LBUTTONDOWN, 0, at(x + 50, y + 50));
+            post(WM_MOUSEMOVE, 0, at(x + 150, y + 120));
+            post(WM_LBUTTONUP, 0, at(x + 150, y + 120));
+            pump(200);
+            assert!(current().is_some(), "drawing leaves it open (live: {live})");
+            post(WM_KEYDOWN, VK_RETURN.0 as usize, LPARAM(0));
+            pump(1000);
+            assert!(current().is_none(), "Enter finishes and the window goes (live: {live})");
+            assert_eq!((GONE.with(|gone| gone.borrow().len()), CALLS.get()), (0, 0), "and the overlay is freed");
+        }
+    }
+
     #[test]
     fn keys_are_told_apart_as_the_overlay_knows_them() {
         assert_eq!(key_of(VK_ESCAPE.0), Key::Escape);
