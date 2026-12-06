@@ -114,7 +114,7 @@ define_class!(
             crash::guarded(app::stop);
         }
 
-        // Opened again from Finder or Spotlight while running: there's no window to bring
+        // Opened again from Finder or a launcher while running: there's no window to bring
         // forward, so show the one a person opening an app expects to find.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
