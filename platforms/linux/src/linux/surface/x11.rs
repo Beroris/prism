@@ -139,6 +139,9 @@ struct X {
     /// Something has been shown, so there's a picture to answer an exposure with.
     drawn: bool,
     mapped: bool,
+    /// Taken off the screen for a while, as for a dialog that would open behind it. What's
+    /// painted meanwhile is kept and shown when it comes back.
+    hidden: bool,
     keyboard: Option<Keyboard>,
     cursors: Option<x11rb::cursor::Handle>,
     loaded: HashMap<Cursor, u32>,
@@ -230,6 +233,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         pixels,
         drawn: false,
         mapped: false,
+        hidden: false,
         cursors,
         loaded: HashMap::new(),
         cursor: Cursor::Arrow,
@@ -478,6 +482,10 @@ impl Session for X {
             unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr().add(at), self.pixels.map.add(at), row) };
         }
         self.drawn = true;
+        if self.hidden {
+            // Kept for when it's shown again.
+            return true;
+        }
         if !self.mapped {
             self.map();
         }
@@ -524,6 +532,7 @@ impl Session for X {
     }
 
     fn set_visible(&mut self, visible: bool) {
+        self.hidden = !visible;
         if visible && !self.mapped && self.drawn {
             // The picture comes back with the exposure that follows.
             self.map();
