@@ -84,6 +84,9 @@ thread_local! {
     static PAUSED: Cell<bool> = const { Cell::new(false) };
     /// The popup about the settings file not being writable has been shown since it last saved.
     static SAVE_FAILURE_SHOWN: Cell<bool> = const { Cell::new(false) };
+    /// Counts the reads of text: one that's still the latest a second after it began gets a
+    /// note saying it's under way.
+    static READING: Cell<u32> = const { Cell::new(0) };
     /// A capture that was asked for while Prism wasn't allowed to record the screen. It runs
     /// once it is.
     static WAITING: Cell<Option<Command>> = const { Cell::new(None) };
@@ -381,6 +384,12 @@ fn last_region(s: &Settings) -> Option<IRect> {
 pub fn run(cmd: Command) {
     with(|a| a.reload_if_changed());
     let Some(s) = with(|a| a.settings.clone()) else { return };
+    if cmd.captures() && overlay::is_open() {
+        // One capture at a time: the one that's open comes forward. Capturing the screen now
+        // would only capture the overlay.
+        overlay::bring_forward();
+        return;
+    }
     if cmd.captures() && !capture::has_permission() {
         // Nothing can be captured until the user allows it, which only they can do. Say so,
         // and take up the capture once they have.
@@ -393,6 +402,9 @@ pub fn run(cmd: Command) {
             // The last region, if it's still on a display; otherwise this is an ordinary capture.
             let preset = if cmd == Command::LastMarkup { last_region(&s) } else { None };
             let mode = if cmd == Command::Text { Mode::Text } else { Mode::Capture };
+            if mode == Mode::Text {
+                super::ocr::warm_up();
+            }
             toast::close();
             match overlay::open(&|| overlay_options(&s, mode, preset), finish) {
                 Ok(()) => {}
@@ -645,7 +657,18 @@ fn finish(done: Finished) {
         Outcome::CopyAndSave(img) => copy_job(img, true, dir, pattern, near),
         Outcome::Save(img) => save_job(img, Err((dir, pattern)), near),
         Outcome::SaveTo(img, path) => save_job(img, Ok(path), near),
-        Outcome::Ocr(img) => spawn(move || Job::Ocr { result: super::ocr::recognize(&img), near }),
+        Outcome::Ocr(img) => {
+            // Usually over in a blink. When it isn't (the first read after a new version takes
+            // seconds), say that it's under way rather than leave nothing on the screen.
+            let reading = READING.get() + 1;
+            READING.set(reading);
+            util::after(1.0, move || {
+                if READING.get() == reading {
+                    toast::show_for("Reading the text\u{2026}", "The first time takes a little longer.", None, near, toast::Click::None, toast::ATTENTION_MS);
+                }
+            });
+            spawn(move || Job::Ocr { result: super::ocr::recognize(&img), near });
+        }
         Outcome::Color(c) => {
             let hex = format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b);
             clipboard::set_text(&hex);
@@ -683,6 +706,10 @@ fn saved_elsewhere(title: &str, why: &str, path: PathBuf, thumb: &Image, near: O
 }
 
 fn job_done(job: Job) {
+    if matches!(job, Job::Ocr { .. } | Job::Crashed) {
+        // Whatever was being read has been: the note that it's under way isn't wanted now.
+        READING.set(READING.get() + 1);
+    }
     match job {
         Job::CopyReady { png, tiff, thumb, near, saved } => {
             let ok = clipboard::set_image(png.as_deref(), tiff.as_deref());

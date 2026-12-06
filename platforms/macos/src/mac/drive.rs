@@ -175,6 +175,21 @@ pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
     }));
     steps.push(Box::new(move || {
         say(picture("2-chosen").is_some(), "a region is chosen by dragging");
+        // The wheel changes the size: the toolbar's size dot, and so the frame, changes with it.
+        BEFORE.with(|before| *before.borrow_mut() = overlay::frame_of(0));
+        if let (Some(surface), Some(turn)) = (overlay::surface_of(0), super::wheel_event(true)) {
+            surface.deliver(&turn);
+        }
+    }));
+    steps.push(Box::new(move || {
+        let before = BEFORE.with(|before| before.borrow_mut().take());
+        say(before.zip(overlay::frame_of(0)).is_some_and(|(a, b)| apart(&a, &b) > 0.0), "the wheel changes the size");
+        // A right-click before anything is drawn chooses again, and a drag chooses a new region.
+        mouse(NSEventType::RightMouseDown, inside(0.5, 0.5), 1);
+        mouse(NSEventType::RightMouseUp, inside(0.5, 0.5), 1);
+        drag((left, top), (right, bottom));
+    }));
+    steps.push(Box::new(move || {
         // R for the rectangle, A for the arrow, each drawn with a drag.
         key(15, "r");
         drag(inside(0.1, 0.15), inside(0.4, 0.5));
@@ -248,6 +263,22 @@ pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
         let saved = newest_in(&folder);
         say(saved.is_some(), &format!("the capture is saved in the folder from Settings ({})", saved.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     }));
+    // --- A double-click on the region finishes as Return does.
+    steps.push(Box::new(move || {
+        app::update_settings(|s| s.enter_action = prism_core::settings::EnterAction::Save);
+        app::run(Command::Region);
+        drag((left, top), (right, bottom));
+        // V for Select, which is the tool a double-click finishes with.
+        key(9, "v");
+        let at = inside(0.5, 0.5);
+        mouse(NSEventType::LeftMouseDown, at, 1);
+        mouse(NSEventType::LeftMouseUp, at, 1);
+        mouse(NSEventType::LeftMouseDown, at, 2);
+        mouse(NSEventType::LeftMouseUp, at, 2);
+        say(!overlay::is_open(), "a double-click on the region finishes the capture");
+        app::update_settings(|s| s.enter_action = prism_core::settings::EnterAction::Copy);
+    }));
+    steps.push(Box::new(|| {}));
     // --- Save As: the panel comes up, and cancelling it goes back to the capture.
     steps.push(Box::new(move || {
         app::run(Command::Region);

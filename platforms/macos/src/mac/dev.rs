@@ -53,6 +53,20 @@ pub fn run(mtm: MainThreadMarker, args: &[String]) -> Option<i32> {
         }
         return Some(0);
     }
+    if args.iter().any(|a| a == "--selftest-crash") {
+        // --selftest-crash : panic on purpose, inside a guard as everything AppKit calls is, and
+        // check the note it leaves beside the settings.
+        let caught = super::crash::guard(|| -> u32 { panic!("a crash made on purpose, to check the note") });
+        let note = std::fs::read_to_string(super::crash::file()).unwrap_or_default();
+        let ok = caught.is_none() && note.contains("a crash made on purpose") && note.contains(env!("CARGO_PKG_VERSION")) && note.contains("dev.rs");
+        println!("{}{note}", if ok { "ok   a panic is caught and written down:\n" } else { "FAIL\n" });
+        return Some(if ok { 0 } else { 1 });
+    }
+    if args.iter().any(|a| a == "--login-item") {
+        // --login-item : whether this copy starts at login, as macOS has it.
+        println!("{:?}", super::system::autostart());
+        return Some(0);
+    }
     if args.iter().any(|a| a == "--selftest-settings") {
         // --selftest-settings : open Settings, use its controls, and check that each change
         // reaches the settings file, that a new shortcut is registered, and that a change made
@@ -237,6 +251,14 @@ pub fn pointer_event(surface: &Surface, kind: objc2_app_kit::NSEventType, at: (i
     .expect("an event")
 }
 
+/// One notch of the mouse wheel over a point of `surface`, up or down.
+pub fn wheel_event(up: bool) -> Option<objc2::rc::Retained<objc2_app_kit::NSEvent>> {
+    use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+    // Made, not posted: it only ever goes to Prism's own window.
+    let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, if up { 1 } else { -1 }, 0, 0)?;
+    objc2_app_kit::NSEvent::eventWithCGEvent(&event)
+}
+
 thread_local! {
     /// The modifier keys a scripted event says are held, as `NSEventModifierFlags` bits.
     pub static FLAGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -336,8 +358,15 @@ fn selftest_settings(mtm: MainThreadMarker) -> i32 {
     };
     super::util::after(0.5, move || {
         say(super::menubar_shown(), "Prism is in the menu bar");
+        let menu = super::menubar::titles();
+        say(
+            menu == ["Capture Region", "Capture Screen", "Copy Text from Screen", "-", "Open Screenshots Folder", "Settings\u{2026}", "-", "Quit Prism"],
+            &format!("its menu offers what the Windows tray menu does ({})", menu.join(", ")),
+        );
+        // Settings, chosen from the menu as a click would choose it.
+        super::menubar::choose(5);
+        say(settings_win::window_number().is_some(), "Settings opens from the menu");
         settings_win::open_at(Some(2));
-        say(settings_win::window_number().is_some(), "Settings opens");
         // The magnifier's switch, off. 11 and 13 are the tags Settings gives the controls.
         say(settings_win::press(11, 0) && on_disk()["magnifier"] == false, "turning a switch off is saved to the settings file");
         say(settings_win::press(13, 2) && on_disk()["quick_finish"] == "ctrl", "a choice from a pop-up menu is saved (finish straight away with Command)");

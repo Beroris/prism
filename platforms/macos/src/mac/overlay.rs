@@ -219,6 +219,15 @@ pub fn is_open() -> bool {
     OPEN.with(|open| open.borrow().is_some())
 }
 
+/// Bring the open capture back in front, with the keyboard.
+pub fn bring_forward() {
+    if let Some(open) = session()
+        && let Some(pane) = open.panes.get(open.owner.get().unwrap_or(0))
+    {
+        pane.surface.show();
+    }
+}
+
 /// The windows a click on `display` can pick, front to back, in its own pixels and clipped to it.
 fn windows_on(display: &Display) -> Vec<IRect> {
     let whole = IRect::new(0, 0, display.pixels.w, display.pixels.h);
@@ -231,12 +240,8 @@ fn windows_on(display: &Display) -> Vec<IRect> {
 /// surfaces are see-through over the running desktop, and each display is captured the moment
 /// a region is chosen on it.
 pub fn open(options: &dyn Fn() -> Options, done: fn(Finished)) -> Result<(), capture::Error> {
-    if let Some(open) = session() {
-        // Already up: bring it forward again.
-        let front = open.owner.get().unwrap_or(0);
-        if let Some(pane) = open.panes.get(front) {
-            pane.surface.show();
-        }
+    if is_open() {
+        bring_forward();
         return Ok(());
     }
     if !capture::has_permission() {

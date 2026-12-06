@@ -65,7 +65,8 @@ pub fn autostart() -> Autostart {
     match unsafe { SMAppService::mainAppService().status() } {
         SMAppServiceStatus::Enabled => Autostart::On,
         SMAppServiceStatus::RequiresApproval => Autostart::NeedsApproval,
-        SMAppServiceStatus::NotFound => Autostart::Unavailable,
+        // "Not found" is also what macOS says of an app it has never been asked about, so it
+        // counts as off: asking is how it gets found.
         _ => Autostart::Off,
     }
 }

@@ -36,6 +36,21 @@ pub fn recognize(img: &Image) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
+/// Get Vision ready ahead of the first real read, on a thread of its own. The first time a new
+/// copy of Prism reads text, macOS spends several seconds preparing its recognizer (13 seconds
+/// was measured). Started when the text overlay opens, most of that is over by the time a
+/// region has been chosen.
+pub fn warm_up() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("ocr-warm-up".into()).spawn(|| {
+            let mut blank = Image::new(64, 64);
+            blank.data.fill(255);
+            let _ = crate::mac::crash::guard(|| recognize(&blank));
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

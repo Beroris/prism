@@ -717,6 +717,9 @@ impl Surface {
 
     /// Give this window the keyboard, without bringing anything else forward.
     pub fn take_keyboard(&self) {
+        if self.window.isKeyWindow() {
+            return;
+        }
         self.window.makeKeyWindow();
         self.window.makeFirstResponder(Some(&self.view));
     }

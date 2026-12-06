@@ -165,6 +165,25 @@ pub fn remove() {
     }
 }
 
+/// The menu, if Prism is in the menu bar.
+fn shown_menu() -> Option<Retained<NSMenu>> {
+    let mtm = MainThreadMarker::new()?;
+    SHOWN.with(|shown| shown.borrow().as_ref().and_then(|shown| shown.item.menu(mtm)))
+}
+
+/// What the menu offers, top to bottom, with "-" for a dividing line.
+pub fn titles() -> Vec<String> {
+    let Some(menu) = shown_menu() else { return Vec::new() };
+    menu.itemArray().iter().map(|item| if item.isSeparatorItem() { "-".to_string() } else { item.title().to_string() }).collect()
+}
+
+/// Choose the menu's item at `index`, as a click on it would.
+pub fn choose(index: usize) {
+    if let Some(menu) = shown_menu() {
+        menu.performActionForItemAtIndex(index as isize);
+    }
+}
+
 /// Whether Prism is in the menu bar now.
 pub fn is_shown() -> bool {
     SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|shown| shown.item.isVisible()))
