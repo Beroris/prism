@@ -236,6 +236,9 @@ struct Portal {
     asking: Option<portal::Pending>,
     bound: Vec<String>,
     note: String,
+    /// The desktop won't take shortcuts from this copy of Prism at all, so the commands are
+    /// what there is to offer.
+    refused: bool,
     /// Called when `bound` or `note` has changed, so whatever shows them can catch up.
     changed: Option<Rc<dyn Fn()>>,
 }
@@ -273,7 +276,8 @@ impl Shortcuts {
 
     pub fn status(&self) -> Status {
         let portal = self.portal.borrow();
-        Status { how: self.how.as_str().to_string(), bound: portal.bound.clone(), note: portal.note.clone() }
+        let how = if portal.refused { How::Unavailable } else { self.how };
+        Status { how: how.as_str().to_string(), bound: portal.bound.clone(), note: portal.note.clone() }
     }
 
     /// Take these shortcuts, one for each of [`IDS`]; empty text is none. Returns the ones
@@ -400,7 +404,14 @@ impl Shortcuts {
 impl Portal {
     fn failed(&mut self, why: String) {
         self.asking = None;
-        self.note = format!("The desktop couldn't set the shortcuts: {why}.");
+        // The portal knows an app by its desktop entry, and gives shortcuts to nothing else.
+        // A copy run from a folder has none.
+        if why.contains("app id is required") {
+            self.refused = true;
+            self.note = format!("{} gives shortcuts only to installed apps, and this copy of Prism isn't installed.", session::desktop_name());
+        } else {
+            self.note = format!("The desktop couldn't set the shortcuts: {why}.");
+        }
     }
 
     /// Say that the keys or the note changed. Nothing of the state is held while it's said.

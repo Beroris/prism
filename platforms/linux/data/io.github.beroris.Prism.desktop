@@ -1,0 +1,29 @@
+[Desktop Entry]
+Type=Application
+Name=Prism
+GenericName=Screenshot Tool
+Comment=Capture the screen, mark it up and copy or save it
+Exec=prism
+Icon=io.github.beroris.Prism
+Terminal=false
+Categories=Utility;Graphics;
+Keywords=screenshot;capture;annotate;snip;region;
+StartupNotify=true
+StartupWMClass=io.github.beroris.Prism
+Actions=region;screen;text;settings;
+
+[Desktop Action region]
+Name=Capture region
+Exec=prism --region
+
+[Desktop Action screen]
+Name=Capture screen
+Exec=prism --screen
+
+[Desktop Action text]
+Name=Copy text from screen
+Exec=prism --text
+
+[Desktop Action settings]
+Name=Settings
+Exec=prism --settings
