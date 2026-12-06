@@ -5,8 +5,33 @@ edition.workspace = true
 license.workspace = true
 description = "Prism for Linux: one small tray process, on X11 and Wayland."
 
+[[bin]]
+name = "prism"
+path = "src/main.rs"
+
 # Everything this needs from Linux goes under this table, so the crate still builds, as an empty
 # program, where the whole workspace is checked on another system.
 [target.'cfg(target_os = "linux")'.dependencies]
 prism-core.workspace = true
+prism-overlay.workspace = true
 tiny-skia.workspace = true
+png.workspace = true
+serde_json.workspace = true
+# GLib's main loop and D-Bus for the resident part, Pango for text, GTK and libadwaita for
+# Settings. All of them are on any desktop that has a GTK 4 app installed.
+glib = "0.21"
+gio = "0.21"
+pango = "0.21"
+pangocairo = "0.21"
+cairo-rs = "0.21"
+gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+# The capture surface and the clipboard talk to the display server themselves.
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+calloop = "0.14"
+xkbcommon = { version = "0.9", default-features = false }
+x11rb = { version = "0.13", features = ["shm", "xfixes", "randr", "cursor", "resource_manager"] }
+rustix = { version = "1", features = ["fs", "mm", "event", "pipe", "process"] }
