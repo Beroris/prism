@@ -414,10 +414,6 @@ impl Session for Wl {
         &self.infos
     }
 
-    fn see_through(&self) -> bool {
-        self.see_through
-    }
-
     fn ready(&self, window: usize) -> bool {
         self.windows.get(window).is_some_and(|w| w.configured && !w.waiting_for_frame(Instant::now()))
     }

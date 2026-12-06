@@ -14,11 +14,6 @@ fn read(namespace: &str, key: &str) -> Option<glib::Variant> {
     reply.child_value(0).as_variant()
 }
 
-/// Whether the desktop asks for dark windows.
-pub fn dark() -> bool {
-    read("org.freedesktop.appearance", "color-scheme").and_then(|v| v.get::<u32>()) == Some(1)
-}
-
 /// The accent colour set in the desktop's own settings, where it has one.
 fn system_accent() -> Option<Rgba> {
     let (r, g, b) = read("org.freedesktop.appearance", "accent-color")?.get::<(f64, f64, f64)>()?;

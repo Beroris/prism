@@ -114,6 +114,8 @@ fn mods_of(held: KeyButMask) -> Mods {
 }
 
 /// Count the event's own key, if it's one of the held kind.
+// The keys go by xkb's own names, which aren't in capitals.
+#[allow(non_upper_case_globals)]
 fn with_key(mut mods: Mods, sym: u32, down: bool) -> Mods {
     use xkb::keysyms::*;
     match sym {
@@ -134,7 +136,6 @@ struct X {
     depth: u8,
     size: (i32, i32),
     infos: Vec<WindowInfo>,
-    see_through: bool,
     pixels: Pixels,
     /// Something has been shown, so there's a picture to answer an exposure with.
     drawn: bool,
@@ -229,7 +230,6 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         depth,
         size: (all.w, all.h),
         infos: vec![info],
-        see_through,
         pixels,
         drawn: false,
         mapped: false,
@@ -460,10 +460,6 @@ impl X {
 impl Session for X {
     fn windows(&self) -> &[WindowInfo] {
         &self.infos
-    }
-
-    fn see_through(&self) -> bool {
-        self.see_through
     }
 
     fn ready(&self, window: usize) -> bool {

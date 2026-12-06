@@ -191,6 +191,7 @@ impl PangoText {
     }
 
     /// The family Pango really draws `self.face` with, for checking that Geist was found.
+    #[cfg(test)]
     pub fn resolved_family(&self, weight: u32) -> Option<String> {
         use pango::prelude::*;
         let layout = self.layout("Prism", 16, weight);
@@ -249,7 +250,7 @@ mod tests {
         let mask = text.mask("Hg", 24.0, false).unwrap();
         assert_eq!((mask.w as i32, mask.h as i32), (w + 4, h + 2));
         assert_eq!(mask.data.len(), (mask.w * mask.h) as usize);
-        assert!(mask.data.iter().any(|v| *v == 255), "solid ink somewhere");
+        assert!(mask.data.contains(&255), "solid ink somewhere");
         assert!(mask.data.iter().filter(|v| **v == 0).count() > mask.data.len() / 4, "and empty space around it");
         // Nothing to draw gives no mask, and the same text twice gives the same one.
         assert!(text.mask("", 24.0, false).is_none());

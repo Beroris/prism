@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Windows the desktop shows through wherever a pixel isn't opaque. Asked for, not promised:
-    /// see [`Session::see_through`].
+    /// X11 needs a compositing manager and a 32-bit visual for it, and gives opaque windows
+    /// without them.
     pub see_through: bool,
     /// The desktop's word that the user asked for this just now (an activation token), which
     /// lets a Wayland compositor give the new window the keyboard.
@@ -124,9 +125,6 @@ pub trait Handler {
 /// A session's windows, and what can be asked of them.
 pub trait Session {
     fn windows(&self) -> &[WindowInfo];
-
-    /// Whether the windows really are see-through, as [`Options::see_through`] asked.
-    fn see_through(&self) -> bool;
 
     /// Whether the window will take a frame now. It won't while the screen hasn't yet shown the
     /// last one, which keeps drawing in step with the screen.

@@ -45,11 +45,6 @@ fn sender(bus: &gio::DBusConnection) -> String {
     bus.unique_name().map(|name| name.trim_start_matches(':').replace('.', "_")).unwrap_or_default()
 }
 
-/// Where the portal puts the session named by `token`.
-pub fn session_path(bus: &gio::DBusConnection, token: &str) -> String {
-    format!("{OBJECT}/session/{}/{token}", sender(bus))
-}
-
 /// The version of a portal's interface, or `None` if this desktop doesn't have it.
 pub fn version(bus: &gio::DBusConnection, iface: &str) -> Option<u32> {
     dbus::property(bus, DESKTOP, OBJECT, iface, "version")?.get::<u32>()
@@ -71,12 +66,15 @@ impl Pending {
     }
 }
 
+/// What's called with a request's answer.
+type Done = Box<dyn FnOnce(Result<glib::VariantDict, Failure>)>;
+
 /// Make a request, and hand its answer to `done` on this thread's main loop when it comes.
 /// `args` is given the request's token and builds the method's arguments around it.
 pub fn request(bus: &gio::DBusConnection, iface: &str, method: &str, args: impl FnOnce(&str) -> Variant, done: impl FnOnce(Result<glib::VariantDict, Failure>) + 'static) -> Pending {
     let token = token();
     let path = format!("{OBJECT}/request/{}/{token}", sender(bus));
-    let done: Rc<RefCell<Option<Box<dyn FnOnce(Result<glib::VariantDict, Failure>)>>>> = Rc::new(RefCell::new(Some(Box::new(done))));
+    let done: Rc<RefCell<Option<Done>>> = Rc::new(RefCell::new(Some(Box::new(done))));
     let listening: Rc<RefCell<Option<gio::SignalSubscription>>> = Rc::new(RefCell::new(None));
     let answered = {
         let (done, listening) = (done.clone(), listening.clone());

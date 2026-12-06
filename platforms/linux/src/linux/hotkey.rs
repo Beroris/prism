@@ -163,15 +163,6 @@ pub fn recorded(held: Held, keysym: u32) -> Result<String, String> {
     Ok(parts.join("+"))
 }
 
-/// Whether two shortcut texts mean the same keys, however they're written.
-pub fn same(a: &str, b: &str) -> bool {
-    match (parse(a), parse(b)) {
-        (Ok(Some(x)), Ok(Some(y))) => x == y,
-        (Ok(None), Ok(None)) => true,
-        _ => a.trim().eq_ignore_ascii_case(b.trim()),
-    }
-}
-
 /// A key's name as its key cap shows it.
 pub fn cap_label(part: &str) -> &str {
     match part {
@@ -610,14 +601,6 @@ mod tests {
         assert!(recorded(shift, 's' as u32).is_err(), "Shift+S types a capital S");
         assert!(recorded(none, 0xFFBE).is_err(), "F1 is help in most apps");
         assert!(recorded(Held { ctrl: true, ..Held::default() }, ';' as u32).is_err(), "keys parse can't read back");
-    }
-
-    #[test]
-    fn shortcuts_compare_by_their_keys() {
-        assert!(same("Ctrl+Alt+S", "alt + ctrl + s"));
-        assert!(same("Win+S", "Super+S"));
-        assert!(same("", " "));
-        assert!(!same("Ctrl+S", "Ctrl+Shift+S"));
     }
 
     #[test]

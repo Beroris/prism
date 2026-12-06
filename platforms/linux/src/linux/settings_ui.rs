@@ -661,6 +661,9 @@ fn is_modifier(keysym: u32) -> bool {
     matches!(keysym, 0xFFE1..=0xFFEE | 0xFE01..=0xFE13 | 0xFF7E | 0xFF7F)
 }
 
+/// A change to the settings that a key press asked for.
+type Edit = Box<dyn FnOnce(&mut Settings)>;
+
 /// A key pressed in the Settings window. While something is listening the key is its answer,
 /// and nothing else in the window gets it.
 fn key_pressed(ui: &Rc<Ui>, key: gdk::Key, code: u32, mods: gdk::ModifierType) -> glib::Propagation {
@@ -682,7 +685,7 @@ fn key_pressed(ui: &Rc<Ui>, key: gdk::Key, code: u32, mods: gdk::ModifierType) -
         return glib::Propagation::Stop;
     }
     // What to set, or why not.
-    let heard: Result<Box<dyn FnOnce(&mut Settings)>, String> = match what {
+    let heard: Result<Edit, String> = match what {
         Listening::Shortcut(slot) => {
             let keys = if bare && key == gdk::Key::BackSpace {
                 Ok(slot_text(&app::first_settings(), slot).to_string())
@@ -695,7 +698,7 @@ fn key_pressed(ui: &Rc<Ui>, key: gdk::Key, code: u32, mods: gdk::ModifierType) -
                 let known = std::iter::once(key.to_lower().into_glib()).chain(plain).find(|sym| hotkey::name_from_keysym(*sym).is_some());
                 hotkey::recorded(held, known.unwrap_or(keysym))
             };
-            keys.map(|keys| Box::new(move |s: &mut Settings| *slot_mut(s, slot) = keys) as Box<dyn FnOnce(&mut Settings)>)
+            keys.map(|keys| Box::new(move |s: &mut Settings| *slot_mut(s, slot) = keys) as Edit)
         }
         Listening::Tool(tool) => {
             let letter = key.to_unicode().map(|c| c.to_ascii_uppercase());
@@ -1147,8 +1150,8 @@ mod tests {
 
     #[test]
     fn every_shortcut_has_a_row_and_a_command() {
-        for slot in 0..hotkey::SLOTS {
-            assert_eq!(SWITCHES[slot], format!("--{}", hotkey::IDS[slot]));
+        for (slot, switch) in SWITCHES.iter().enumerate() {
+            assert_eq!(*switch, format!("--{}", hotkey::IDS[slot]));
             let mut settings = Settings::default();
             *slot_mut(&mut settings, slot) = "X".to_string();
             assert_eq!(slot_text(&settings, slot), "X");
