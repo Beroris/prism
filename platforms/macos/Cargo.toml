@@ -9,4 +9,26 @@ description = "Prism for macOS: AppKit, one small menu-bar process."
 # program, where the whole workspace is checked on another system.
 [target.'cfg(target_os = "macos")'.dependencies]
 prism-core.workspace = true
+prism-overlay.workspace = true
 tiny-skia.workspace = true
+serde_json.workspace = true
+# The bindings to Apple's frameworks, with only the parts of each that are used switched on.
+# Left at their defaults they'd bring a dozen more binding crates into the build.
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSGeometry", "NSIndexSet", "NSKeyValueCoding", "NSNotification", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSUserDefaults", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSActionCell", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSColor", "NSColorSpace", "NSControl", "NSCursor", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageCell", "NSImageRep", "NSImageView", "NSKeyValueBinding", "NSLayoutConstraint", "NSLayoutManager", "NSMenu", "NSMenuItem", "NSMenuItemCell", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard", "NSPasteboardItem", "NSPopUpButton", "NSPopUpButtonCell", "NSResponder", "NSRulerView", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSScroller", "NSSegmentedCell", "NSSegmentedControl", "NSSliderCell", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSStringDrawing", "NSSwitch", "NSTableCellView", "NSTableColumn", "NSTableHeaderView", "NSTableView", "NSText", "NSTextAttachment", "NSTextCheckingClient", "NSTextContainer", "NSTextField", "NSTextFieldCell", "NSTextInputClient", "NSTextInputContext", "NSTextStorage", "NSTextView", "NSTouch", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceLayout", "NSUserInterfaceValidation", "NSView", "NSVisualEffectView", "NSWindow", "NSWindowScripting", "NSWorkspace", "bitflags", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core", "objc2-uniform-type-identifiers", "std"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFData", "CFDate", "CFDictionary", "CFError", "CFNumber", "CFString", "CFURL", "objc2", "std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGAffineTransform", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGFont", "CGGeometry", "CGImage", "CGRemoteOperation", "CGWindow", "CGWindowLevel", "libc", "objc2", "std"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "CTLine", "CTStringAttributes", "objc2", "objc2-core-graphics", "std"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CAAnimation", "CALayer", "CAMediaTiming", "CATransaction", "objc2-core-foundation", "objc2-core-graphics", "std"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["IOSurface", "IOSurfaceRef", "IOSurfaceTypes", "ObjC", "libc", "objc2", "objc2-core-foundation", "objc2-foundation", "std"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "std"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNRequestRevisionProviding", "VNTypes", "objc2-core-foundation", "objc2-core-graphics", "std"] }
+objc2-service-management = { version = "0.3", default-features = false, features = ["SMAppService", "objc2", "objc2-foundation", "std"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["UTCoreTypes", "UTType", "std"] }
+
+# The tests read back the PNGs the app writes.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+png.workspace = true
