@@ -106,7 +106,7 @@ fn on_main(work: impl FnOnce() + Send + 'static) {
 /// What someone new starts with. The shortcuts differ from the ones in `prism-core`, which are
 /// chosen for Windows: Print Screen with Shift or Ctrl is the desktop's own screenshot key on
 /// GNOME, KDE and most others, and Prism mustn't fight it.
-fn first_settings() -> Settings {
+pub fn first_settings() -> Settings {
     let mut settings = Settings::default();
     settings.hotkeys.region = "Ctrl+Alt+S".into();
     settings.hotkeys.screen = "Ctrl+Alt+Shift+S".into();
@@ -340,7 +340,7 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
         });
     }
     if welcome {
-        settings_ui::open(settings_ui::Page::Welcome);
+        settings_ui::open(settings_ui::Page::Welcome, None);
     }
     if let Some(command) = first_command {
         glib::idle_add_local_once(move || guarded(|| run(command, token)));
@@ -472,8 +472,8 @@ pub fn run(cmd: Command, token: Option<String>) {
             // Nothing captured yet, or it was on a monitor that's gone: choose one.
             None => run(Command::Region, token),
         },
-        Command::Settings => settings_ui::open(settings_ui::Page::General),
-        Command::Welcome => settings_ui::open(settings_ui::Page::Welcome),
+        Command::Settings => settings_ui::open(settings_ui::Page::General, token),
+        Command::Welcome => settings_ui::open(settings_ui::Page::Welcome, token),
         Command::Quit => {
             with(|a| a.main_loop.quit());
         }
