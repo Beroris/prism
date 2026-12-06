@@ -16,6 +16,7 @@ mod overlay;
 mod portal;
 mod session;
 mod settings_ui;
+mod surface;
 mod text;
 mod tray;
 mod util;
@@ -65,6 +66,10 @@ pub fn main() {
         let script = rest.first().cloned().unwrap_or_else(|| "annotated".into());
         let out = rest.get(1).cloned().unwrap_or_else(|| "overlay.png".into());
         std::process::exit(selftest_render(&script, &out));
+    }
+    if let Some(rest) = after("--selftest-surface") {
+        // --selftest-surface [ms] : a dimmed, frozen picture of every monitor, until Esc.
+        std::process::exit(surface::selftest(rest.first().and_then(|s| s.parse().ok()).unwrap_or(10_000)));
     }
     if args.iter().any(|a| a == "--settings-ui") {
         std::process::exit(settings_ui::run(settings_ui::Page::General));
