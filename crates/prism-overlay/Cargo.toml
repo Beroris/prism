@@ -1,0 +1,10 @@
+[package]
+name = "prism-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The capture overlay, the same on every system: choosing a region, the toolbar, drawing. Drawn in software; the host supplies a window, the screen and text."
+
+[dependencies]
+prism-core.workspace = true
+tiny-skia.workspace = true
