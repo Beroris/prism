@@ -1,0 +1,12 @@
+[package]
+name = "prism-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Prism for macOS: AppKit, one small menu-bar process."
+
+# Everything this needs from macOS goes under this table, so the crate still builds, as an empty
+# program, where the whole workspace is checked on another system.
+[target.'cfg(target_os = "macos")'.dependencies]
+prism-core.workspace = true
+tiny-skia.workspace = true

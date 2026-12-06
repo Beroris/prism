@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/prism-core", "platforms/windows"]
+members = ["crates/prism-core", "platforms/windows", "platforms/macos", "platforms/linux"]
 
 [workspace.package]
 version = "1.3.1"
