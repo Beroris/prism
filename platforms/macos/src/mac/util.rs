@@ -159,6 +159,41 @@ pub fn on_main(work: impl FnOnce() + Send + 'static) {
     dispatch2::DispatchQueue::main().exec_async(work);
 }
 
+thread_local! {
+    /// Work for the main thread to do once it's back at its run loop: see [`later`].
+    static LATER: std::cell::RefCell<Vec<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `work` on the main thread once whatever is running now has returned to the run loop.
+/// For the main thread itself, to put off what mustn't happen in the middle of something: a
+/// window can't be freed from inside its own event.
+pub fn later(work: impl FnOnce() + 'static) {
+    LATER.with(|queue| queue.borrow_mut().push(Box::new(work)));
+    on_main(|| {
+        // Taken out first, so that work which asks for more work finds the queue free.
+        let waiting = LATER.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+        for work in waiting {
+            super::crash::guarded(work);
+        }
+    });
+}
+
+/// Run `work` on the main thread after `seconds`. Call from the main thread.
+pub fn after(seconds: f64, work: impl FnOnce() + 'static) {
+    use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
+    let work = std::cell::Cell::new(Some(work));
+    let fire = block2::RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+        if let Some(work) = work.take() {
+            super::crash::guarded(work);
+        }
+    });
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(seconds, false, &fire);
+        // In the common modes, so that it comes round while a menu or a panel is up too.
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+    }
+}
+
 /// The version of macOS, as "15.2".
 pub fn os_version() -> String {
     let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();

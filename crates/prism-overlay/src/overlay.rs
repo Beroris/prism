@@ -2099,6 +2099,13 @@ impl<H: Host> Overlay<H> {
         }
     }
 
+    /// Whether text is being typed onto the capture, so that what the keyboard types is text
+    /// and not the overlay's one-key shortcuts. A host whose system has input methods turns
+    /// them on while this is true, and leaves them out of the way otherwise.
+    pub fn typing(&self) -> bool {
+        self.editing.is_some()
+    }
+
     /// Whether the screen is still running under the overlay, not yet captured.
     pub fn is_live(&self) -> bool {
         self.live

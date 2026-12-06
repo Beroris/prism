@@ -272,7 +272,7 @@ pub fn register(id: u32, text: &str) -> Result<(), String> {
     HELD.with(|h| h.borrow_mut().insert(id, held as usize));
     // Registering works even for a shortcut macOS keeps for itself, and then macOS wins.
     if system_uses(chord) {
-        return Err(format!("{} is one of macOS's own shortcuts, which comes first. Choose another, or turn it off in System Settings, under Keyboard, Keyboard Shortcuts.", pretty(text)));
+        return Err(format!("{} is one of macOS\u{2019}s own shortcuts, which comes first. Choose another, or turn that one off in System Settings.", pretty(text)));
     }
     Ok(())
 }

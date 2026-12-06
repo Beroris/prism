@@ -55,6 +55,7 @@ fn geist() -> Option<&'static [Loaded; 3]> {
 
 /// Whether the interface is set in Geist. False only if it couldn't be loaded, and then
 /// everything is in the system font.
+#[cfg(test)]
 pub fn has_geist() -> bool {
     geist().is_some()
 }
@@ -216,6 +217,16 @@ impl CoreText {
     }
 }
 
+impl prism_overlay::Text for CoreText {
+    fn measure(&self, text: &str, px: f32, bold: bool) -> (i32, i32) {
+        CoreText::measure(self, text, px, bold)
+    }
+
+    fn mask(&self, text: &str, px: f32, bold: bool) -> Option<Rc<TextMask>> {
+        CoreText::mask(self, text, px, bold)
+    }
+}
+
 impl TextRaster for CoreText {
     fn raster(&self, text: &str, px: f32, bold: bool) -> Option<TextMask> {
         self.mask(text, px, bold).map(|m| TextMask { w: m.w, h: m.h, data: m.data.clone() })
@@ -238,7 +249,7 @@ mod tests {
     fn text_measures_by_its_lines() {
         let t = CoreText::new();
         let (w, h) = t.measure("Capture", 14.0, false);
-        assert!(w > 30 && w < 80 && h >= 14 && h < 24, "{w}x{h}");
+        assert!((31..80).contains(&w) && (14..24).contains(&h), "{w}x{h}");
         // An empty string is one blank line, and a trailing newline is one more.
         assert_eq!(t.measure("", 14.0, false), (0, h));
         assert_eq!(t.measure("Capture\n", 14.0, false), (w, 2 * h));
