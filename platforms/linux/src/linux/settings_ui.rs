@@ -355,6 +355,10 @@ fn settings_window(app: &adw::Application) -> adw::ApplicationWindow {
     stack.add_titled_with_icon(&capturing_page(&ui), Some("capturing"), "Capturing", "camera-photo-symbolic");
     stack.add_titled_with_icon(&saving_page(&ui), Some("saving"), "Saving", "folder-symbolic");
     refresh_keys(&ui);
+    // For looking at a page without clicking through to it.
+    if let Ok(page) = std::env::var("PRISM_SETTINGS_PAGE") {
+        stack.set_visible_child_name(&page);
+    }
 
     let switcher = adw::ViewSwitcher::new();
     switcher.set_stack(Some(&stack));
@@ -555,7 +559,6 @@ fn shortcuts_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
 
     let letters = group("Tool letters", Some("Click a letter, then press another. Giving a tool a letter another tool has swaps them. C, F and O are kept for the colour picker, the whole screen and copying text."));
     let reset = side_button("Reset to defaults");
-    reset.add_css_class("flat");
     reset.connect_clicked({
         let ui = ui.clone();
         move |_| {
@@ -564,7 +567,6 @@ fn shortcuts_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
             refresh_keys(&ui);
         }
     });
-    letters.set_header_suffix(Some(&reset));
     for tool in Tool::ALL {
         let line = row(tool.label(), "");
         let button = side_button("");
@@ -577,8 +579,13 @@ fn shortcuts_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
         letters.add(&line);
         ui.keys.borrow_mut().tools.push((tool, line, button));
     }
-    ui.keys.borrow_mut().reset_tools = Some(reset);
     page.add(&letters);
+    // Under the list, at its end: beside the heading it would squeeze the note there.
+    let foot = adw::PreferencesGroup::new();
+    reset.set_halign(gtk::Align::End);
+    foot.add(&reset);
+    page.add(&foot);
+    ui.keys.borrow_mut().reset_tools = Some(reset);
     page
 }
 
@@ -769,7 +776,7 @@ fn capturing_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
     selecting.add(&switch(ui, "Include the mouse pointer", "In region and screen captures.", s.capture_cursor, |s, on| s.capture_cursor = on));
     page.add(&selecting);
 
-    let chosen = group("After you select", None);
+    let chosen = group("After you select", Some("If there's no room for the toolbar where you put it, it moves to the other side."));
     let quick_says = |quick| match quick {
         QuickFinish::Off => "The toolbar always opens, ready to mark up.".to_string(),
         QuickFinish::Always => "Every capture finishes the moment it's chosen, with no marking up.".to_string(),
@@ -784,7 +791,8 @@ fn capturing_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
     };
     chosen.add(&choice(ui, "Pick up a tool", tools, s.auto_tool.filter(|tool| *tool != Tool::Select), tool_says, |s, tool| s.auto_tool = tool));
     let places: Vec<(String, ToolbarPlace)> = TOOLBAR_PLACES.iter().map(|(name, _, place)| (name.to_string(), *place)).collect();
-    let place_says = |place| format!("{} If there's no room there, it moves to the other side.", TOOLBAR_PLACES.iter().find(|(_, _, p)| *p == place).map_or("", |(_, says, _)| says));
+    // The line is kept short: a long one squeezes the list beside it down to a letter.
+    let place_says = |place| TOOLBAR_PLACES.iter().find(|(_, _, p)| *p == place).map_or("", |(_, says, _)| says).to_string();
     chosen.add(&choice(ui, "Where the toolbar goes", places, s.toolbar_place, place_says, |s, place| s.toolbar_place = place));
     page.add(&chosen);
 
@@ -1088,6 +1096,12 @@ fn welcome_window(app: &adw::Application) -> adw::ApplicationWindow {
             }
         }
     });
+
+    // For looking at a page without clicking through to it.
+    if let Some(page) = std::env::var("PRISM_SETTINGS_PAGE").ok().and_then(|page| page.parse::<u32>().ok()).filter(|page| *page < pages.n_pages()) {
+        let pages = pages.clone();
+        glib::idle_add_local_once(move || pages.scroll_to(&pages.nth_page(page), false));
+    }
 
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
