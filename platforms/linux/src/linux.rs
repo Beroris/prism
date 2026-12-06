@@ -16,6 +16,7 @@ mod overlay;
 mod portal;
 mod session;
 mod settings_ui;
+mod text;
 mod tray;
 mod util;
 
@@ -58,6 +59,12 @@ pub fn main() {
         let size = rest.first().and_then(|s| s.parse().ok()).unwrap_or(256);
         let out = rest.get(1).cloned().unwrap_or_else(|| "prism.png".into());
         std::process::exit(render_icon(size, &out));
+    }
+    if let Some(rest) = after("--selftest-render") {
+        // --selftest-render <script> <out.png> : draw the overlay off-screen in a scripted state.
+        let script = rest.first().cloned().unwrap_or_else(|| "annotated".into());
+        let out = rest.get(1).cloned().unwrap_or_else(|| "overlay.png".into());
+        std::process::exit(selftest_render(&script, &out));
     }
     if args.iter().any(|a| a == "--settings-ui") {
         std::process::exit(settings_ui::run(settings_ui::Page::General));
@@ -131,5 +138,18 @@ fn render_icon(size: u32, out: &str) -> i32 {
     if std::fs::write(out, png).is_err() {
         return 4;
     }
+    0
+}
+
+/// Render the overlay offscreen to a PNG, for checking the UI without taking over the screen.
+fn selftest_render(script: &str, out: &str) -> i32 {
+    let t = std::time::Instant::now();
+    let Some(img) = overlay::render_offscreen(script) else { return 2 };
+    let elapsed = t.elapsed();
+    let Ok(png) = prism_core::image::encode_png(&img) else { return 3 };
+    if std::fs::write(out, png).is_err() {
+        return 4;
+    }
+    let _ = std::fs::write(format!("{out}.txt"), format!("render {:?}\n", elapsed));
     0
 }
