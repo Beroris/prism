@@ -28,11 +28,12 @@ mod system;
 mod text;
 mod toast;
 mod tray;
-mod ui;
 mod update;
 mod util;
 
 use app::{COPYDATA_TAG, Command, MAIN_CLASS};
+// The drawing kit the overlay is drawn with, which Settings and the popups draw with too.
+use prism_overlay::ui;
 use util::wide;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};

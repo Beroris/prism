@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 prism-core.workspace = true
+prism-overlay.workspace = true
 tiny-skia.workspace = true
 windows-core = "0.62"
 

@@ -203,11 +203,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-overlay"
+version = "1.3.1"
+dependencies = [
+ "prism-core",
+ "tiny-skia",
+]
+
+[[package]]
 name = "prism-windows"
 version = "1.3.1"
 dependencies = [
  "embed-resource",
  "prism-core",
+ "prism-overlay",
  "tiny-skia",
  "windows",
  "windows-core",
