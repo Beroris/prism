@@ -10,3 +10,22 @@ description = "Prism for macOS: AppKit, one small menu-bar process."
 [target.'cfg(target_os = "macos")'.dependencies]
 prism-core.workspace = true
 tiny-skia.workspace = true
+serde_json.workspace = true
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-text = "0.3"
+objc2-quartz-core = "0.3"
+objc2-io-surface = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-core-media = "0.3"
+objc2-vision = "0.3"
+objc2-service-management = "0.3"
+
+# The tests read back the PNGs the app writes.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+png.workspace = true
