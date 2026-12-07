@@ -1,10 +1,10 @@
 name: CI
 
-# Builds, tests and packages Prism on every push to main and every pull request, on a clean
-# Windows machine. Nothing is published from here: a release is still made by hand, from a
-# build that was tried out first (see the README).
+# Builds, tests and packages Prism on every push to main and every pull request, on clean
+# Windows, macOS and Linux machines. Nothing is published from here: a release is still made by
+# hand, from a build that was tried out first (see the README).
 #
-# The installer and exe kept from each run are not signed. A throwaway certificate, made and
+# The Windows installer and exe kept from each run are not signed. A throwaway certificate, made and
 # trusted on the build machine only, checks that signing still works and that Prism tells a
 # signed file from a changed one. See docs/SIGNING.md.
 
@@ -30,7 +30,7 @@ env:
 
 jobs:
   build:
-    name: Test, lint and package
+    name: "Windows: test, lint and package"
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -116,7 +116,7 @@ jobs:
           retention-days: 14
 
   minimum-rust:
-    name: Build with the oldest supported Rust
+    name: "Windows: build with the oldest supported Rust"
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -130,3 +130,121 @@ jobs:
           $oldest = (Select-String -Path Cargo.toml -Pattern '^rust-version = "(.+)"').Matches[0].Groups[1].Value
           rustup toolchain install $oldest --profile minimal --no-self-update
           cargo "+$oldest" check --workspace --all-targets --locked
+
+  macos:
+    name: "macOS: test, lint and package"
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          # Both processors' targets, so the packaged app is one binary for Apple silicon and Intel.
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target aarch64-apple-darwin --target x86_64-apple-darwin --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: build-${{ runner.os }}-rust${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-${{ runner.os }}-rust${{ env.RUST_VERSION }}-
+
+      # The packages are named: the Windows app doesn't build here.
+      - name: Test
+        run: cargo test --locked -p prism-core -p prism-overlay -p prism-macos
+
+      - name: Lint
+        run: cargo clippy --locked -p prism-core -p prism-overlay -p prism-macos --all-targets -- -D warnings
+
+      - name: Build with the oldest supported Rust
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal --no-self-update
+          cargo "+$oldest" check --locked -p prism-macos --all-targets
+
+      - name: Package
+        run: sh scripts/package-macos.sh
+
+      - name: Check the packaged app starts and draws
+        run: |
+          # Draws the capture overlay to a picture, off screen, and exits. Nothing is captured,
+          # so it needs no Screen Recording permission.
+          dist/Prism.app/Contents/MacOS/Prism --selftest-render annotated "$RUNNER_TEMP/overlay.png"
+          test "$(wc -c < "$RUNNER_TEMP/overlay.png")" -gt 10000
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Prism-macOS-unsigned-build
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    name: "Linux: test, lint and package"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install what the build needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential pkg-config libgtk-4-dev libadwaita-1-dev libxkbcommon-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: build-${{ runner.os }}-rust${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-${{ runner.os }}-rust${{ env.RUST_VERSION }}-
+
+      # The packages are named: the Windows app doesn't build here.
+      - name: Test
+        run: cargo test --locked -p prism-core -p prism-overlay -p prism-linux
+
+      - name: Lint
+        run: cargo clippy --locked -p prism-core -p prism-overlay -p prism-linux --all-targets -- -D warnings
+
+      - name: Build with the oldest supported Rust
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal --no-self-update
+          cargo "+$oldest" check --locked -p prism-linux --all-targets
+
+      - name: Package
+        run: sh scripts/package-linux.sh
+
+      - name: Check the packaged program starts and draws
+        run: |
+          # The program out of the archive, drawing the capture overlay to a picture off screen.
+          # There is no display here, and it needs none for this.
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf dist/prism-*-linux-*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          "$RUNNER_TEMP/unpacked/prism" --version
+          "$RUNNER_TEMP/unpacked/prism" --selftest-render annotated "$RUNNER_TEMP/overlay.png"
+          test "$(wc -c < "$RUNNER_TEMP/overlay.png")" -gt 10000
+          dpkg-deb --info dist/prism_*.deb
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Prism-Linux-build
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
