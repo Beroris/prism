@@ -13,15 +13,19 @@ Prism is at version 1.3, for Windows 10 (1809 and later) and Windows 11. The [RE
 - An installer, a portable exe, and an updater that checks what it downloads
 - Screen reader support in Settings, the welcome, the capture toolbar and the popups
 
+There are macOS and Linux apps in the source as well, new and not in a release yet. They share the capture overlay with Windows, in `crates/prism-overlay`, and each has its own native shell: a menu-bar item and AppKit windows on macOS 14 and later, a tray icon and GTK windows on Linux, for X11 and Wayland. The [README](../README.md#on-macos-and-linux) says what they do differently. They're described further down, and what's said here up to that point is about Windows.
+
 ## How it's checked
 
-Automatically, on every push to `main` and every pull request (`.github/workflows/ci.yml`), on a clean Windows machine:
+Automatically, on every push to `main` and every pull request (`.github/workflows/ci.yml`). On a clean Windows machine:
 
 - The tests. `prism-core` covers the annotation model, rendering, smoothing, settings, file naming and the update feed. The Windows app covers shortcut parsing, the updater's checks, signatures, saving files (and where a capture goes when its folder can't be written to), what the uninstaller is told about Snipping Tool's keys, and what Settings and the capture toolbar tell a screen reader. One test opens Settings off screen and works it with a real UI Automation client, the way a screen reader does, and then reads it again from a separate process.
 - Clippy, with warnings as errors.
 - A build with the oldest Rust the project says it supports.
 - The installer and the portable exe, built and kept from each run.
 - Signing, with a throwaway certificate (see [SIGNING.md](SIGNING.md)).
+
+On clean macOS and Linux machines, the same run tests and lints each app with the shared crates, builds it with the oldest supported Rust, packages it, and starts the packaged program to draw the overlay off screen.
 
 By hand, before a release: the installer as a silent upgrade, an uninstall and a reinstall, and the updater against a local copy of a release.
 
@@ -51,11 +55,48 @@ In no promised order:
 - Scrolling capture
 - Signed releases
 
-## macOS
+## macOS and Linux
 
-`prism-core` has no OS code and would carry over unchanged. A macOS host needs:
+Both apps were built in December 2026, each on one machine, with nobody at the keyboard: the Mac's screen was locked, and nothing could press keys or click on the Linux laptop. So what follows separates what was seen to work from what is only written.
 
-- capture through ScreenCaptureKit, which needs the Screen Recording permission
-- an overlay NSWindow above everything, including the menu bar
-- Vision for OCR
-- NSPasteboard and a menu-bar item
+### What was checked
+
+On macOS (one Apple silicon MacBook):
+
+- The tests, and Clippy with warnings as errors.
+- A whole capture, driven by events handed to Prism's own windows: dragging a region, drawing, typing, undo, copy, save, Save As, live capture and copying text.
+- Settings, by using its controls and reading the settings file back.
+- Packaging: one app for Apple silicon and Intel, signed ad hoc, and a disk image.
+
+On Linux (one laptop: Ubuntu 26.04, GNOME on Wayland, one monitor at 1.33 scale):
+
+- The tests, and Clippy with warnings as errors.
+- On Wayland, a scripted capture through the app's real event path: choosing a region, drawing, typing in Geist, undo and redo, copy (the picture stayed on the clipboard after Prism quit), save and Save As. Also `--screen`, `--last` and `--last-markup`.
+- The X11 windows under XWayland, over a stand-in picture, since XWayland's screen can't be read: picking a window, drawing an arrow, save and Save As.
+- The tray icon and its menu, a second start handing its command over, every page of Settings and the welcome, and the start-at-sign-in switch in a test profile.
+- GNOME's dialog offering Prism's five shortcuts, for an installed copy.
+- The archive's `install.sh`, installing and uninstalling in a pretend home.
+
+### What hasn't been checked
+
+- **A real key press or click.** No shortcut has started a capture on either system, and nobody has dragged a region with a real mouse.
+- **A capture of a desktop somebody was looking at, on macOS.** The Mac's screen was locked throughout, and nobody has walked through the Screen Recording prompt from the welcome.
+- **A real X11 session.** Capturing the screen, grabbing keys and the overlay's grabs have only run under XWayland.
+- **More than one display**, on either. Each display gets its own overlay window on macOS and on Wayland, and that has only run with one.
+- **The Intel half of the Mac app**, Gatekeeper's first-open prompt, and the sign-in item.
+- **Installing the `.deb`**, which needs root.
+- **Other desktops.** KDE, and compositors with layer-shell such as Sway and Hyprland, have code written for them that has never run.
+- **Typing with an input method**, in the text tool.
+- **Recording a shortcut** by pressing it in Settings on Linux, and seeing a notification banner there (the call was checked; another banner covered it).
+- **Screen readers.** Settings and the welcome are native windows. The capture toolbar says nothing to VoiceOver or Orca.
+
+### What they don't do yet
+
+- Look for updates
+- Import other screenshot apps' settings
+- Keep settings beside a portable copy
+- Tell a screen reader about the capture toolbar
+- Live capture on Linux, which would be ScreenCast with PipeWire
+- An `.rpm` or an AppImage
+- A Developer ID signature and notarization for the Mac app
+- Go out in a release

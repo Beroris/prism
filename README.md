@@ -4,6 +4,8 @@
 
 A small, fast screenshot and annotation tool for Windows. Press Print Screen, drag a region or click a window, mark it up right there, and press Enter. It works on its own: nothing else needs to be installed.
 
+There are macOS and Linux apps too. They're new, they aren't in a release yet, and they've been tried far less than the Windows one. This page describes Prism on Windows; [On macOS and Linux](#on-macos-and-linux) says what's different there.
+
 ## What it does
 
 - **Region, window or screen.** Drag to select, or click to take the window under the cursor. Resize with the handles, or nudge with the arrow keys (Ctrl+arrows resize). F takes the whole monitor and Ctrl+A every monitor.
@@ -49,7 +51,32 @@ Change the shortcuts in Settings (right-click the tray icon, then Settings…): 
 
 Prism notes how Windows was set before it changes anything, and writes that note to its settings file first: if the note can't be saved, Windows' settings are left alone. Turn Replace Snipping Tool off, or uninstall Prism, and those settings go back to what the note says, not to Windows' defaults. If Windows won't let them be put back when you turn it off, Prism keeps the note, says so in Settings, and tries again each time it starts. There are two cases with no note to go by, and in both the keys go back to Windows' defaults instead: the switch was turned on in version 1.2.0 or earlier, which didn't keep one, or Prism's settings file can't be read when you uninstall. The portable exe has no uninstaller, so turn the setting off before you delete it, or run it once with `--restore-keys`. If it's already gone, turn **Use the Print screen key to open screen capture** back on in Windows Settings, under Accessibility, Keyboard. Then take the letter S out of the `DisabledHotkeys` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`, and sign out and back in.
 
+## On macOS and Linux
+
+Both apps share the capture itself with Windows: choosing a region, the toolbar, every drawing tool, the magnifier, undo and redo. So the keys inside a capture are the ones in the table above, with Command in place of Ctrl on a Mac. Around that, each is its own native app: a menu-bar item and AppKit windows on macOS, a tray icon and GTK windows on Linux.
+
+| | macOS | Linux |
+|---|---|---|
+| Runs on | macOS 14 or later, Apple silicon and Intel | X11 and Wayland, with GTK 4.12 and libadwaita 1.5 or later |
+| Capture a region or a window | ⇧⌘2 | Ctrl+Alt+S |
+| Capture the screen under the pointer | ⇧⌘1 | Ctrl+Alt+Shift+S |
+| Copy text from a region | ⌃⌥T | Ctrl+Alt+Shift+T |
+| The last region again / ready to mark up | ⌃⌥O / ⌃⌥⇧O | Ctrl+Alt+O / Ctrl+Alt+Shift+O |
+| Taking the screen | ScreenCaptureKit. macOS asks once for the Screen Recording permission, and the welcome takes you to it. | Straight from the X server on X11. On Wayland, through the desktop's screenshot portal, which took about 0.6 s on GNOME. |
+| Clicking a window to take it | Yes | On X11. Wayland doesn't tell an app where other windows are, so a click takes the monitor. |
+| Live capture | Yes | Not yet: the screen is always frozen |
+| Copy text (OCR) | Built in, through Vision. The first read after Prism starts took 13 to 23 s on the Mac it was measured on, and about a tenth of a second after that. | Needs Tesseract (`tesseract-ocr`) installed. Without it, Prism says so and gives the command. |
+| Shortcuts | Work everywhere | Work everywhere on X11. On Wayland they go through the desktop's global shortcuts portal, which GNOME offers only to an installed copy, and it asks you to confirm them once. A copy run from a folder shows the commands to bind by hand instead. |
+| Where it sits | The menu bar | The tray. GNOME needs the AppIndicator extension for that, which Ubuntu turns on. |
+| Settings are kept in | `~/Library/Application Support/Prism` | `~/.config/prism` |
+
+Not there on either yet: the update check, the importer for other screenshot apps' settings, a portable copy that keeps its settings beside itself, and anything said to a screen reader by the capture toolbar. Replace Snipping Tool is a Windows matter and has no counterpart.
+
+Neither has been used day to day by anyone yet, and neither has taken a capture from a real key press: they were checked by tests and by scripted captures. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
+
 ## Install
+
+### Windows
 
 Download **Prism-<version>-Setup.exe** from [Releases](https://github.com/Beroris/prism/releases/latest) and run it. It installs for you only, so it doesn't ask for admin rights, and adds Prism to the Start menu. Uninstall it from Settings → Apps like any other app; that also puts Print Screen and Win+Shift+S back as they were before Prism took them.
 
@@ -63,6 +90,19 @@ From a clone of this repo, these build and install it for you only:
 pwsh scripts/install-windows.ps1              # installs, adds a Start menu entry, starts it
 pwsh scripts/install-windows.ps1 -Uninstall   # removes it (add -Purge to delete settings too)
 ```
+
+### macOS and Linux
+
+There's no download for these yet, so build them from a clone of this repo ([Build](#build) has what you need first):
+
+```sh
+sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>.dmg to drag it to Applications from
+sh scripts/package-linux.sh   # dist/: a .deb, and a .tar.gz with an install.sh inside
+```
+
+On a Mac, the app isn't signed with a Developer ID, so the first time, right-click it and choose **Open**. It lives in the menu bar, with no Dock icon.
+
+On Debian or Ubuntu, `sudo apt install ./dist/prism_<version>_amd64.deb`. Anywhere else, unpack the `.tar.gz` and run `./install.sh`, which puts Prism in `~/.local` without root; `./install.sh --uninstall` takes it out again and leaves your settings. The program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
 
 ## Running it from other tools
 
@@ -78,9 +118,11 @@ prism.exe --quit
 prism.exe --restore-keys   # close Prism and give Print Screen and Win+Shift+S back to Windows, as they were
 ```
 
+On macOS the program is `Prism.app/Contents/MacOS/Prism`, and on Linux it's `prism`. Both take `--region`, `--screen`, `--text`, `--last`, `--last-markup`, `--settings`, `--welcome` and `--quit`, and neither has `--update` or `--restore-keys`.
+
 ## Resource use
 
-Measured on one desktop PC, on Windows 11 with a 2560×1440 monitor. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says what was measured, when, and on which version.
+On Windows. Measured on one desktop PC, on Windows 11 with a 2560×1440 monitor. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says what was measured, when, and on which version.
 
 | | |
 |---|---|
@@ -93,6 +135,8 @@ Measured on one desktop PC, on Windows 11 with a 2560×1440 monitor. [docs/PERFO
 
 You need Rust 1.88 or newer.
 
+On Windows:
+
 ```sh
 cargo build --release -p prism-windows        # target/release/prism.exe
 cargo test --workspace
@@ -100,7 +144,30 @@ cargo clippy --workspace --all-targets -- -D warnings
 pwsh scripts/package-windows.ps1             # dist/: the installer and the portable exe (needs Inno Setup 6)
 ```
 
-GitHub runs the same on every push to `main` and every pull request, on a clean Windows machine, and keeps the installer and portable exe it built (`.github/workflows/ci.yml`). Nothing is released from there.
+On macOS, with the Xcode command line tools:
+
+```sh
+cargo build --release -p prism-macos          # target/release/prism-macos
+cargo test -p prism-core -p prism-overlay -p prism-macos
+cargo clippy -p prism-macos --all-targets -- -D warnings
+sh scripts/package-macos.sh                   # dist/Prism.app and dist/Prism-<version>.dmg
+```
+
+The packaged app is one binary for Apple silicon and Intel if both targets are installed (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`), and for your Mac's own processor if not.
+
+On Linux, with the development packages of GTK 4, libadwaita and xkbcommon:
+
+```sh
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libxkbcommon-dev
+cargo build --release -p prism-linux          # target/release/prism-linux
+cargo test -p prism-core -p prism-overlay -p prism-linux
+cargo clippy -p prism-linux --all-targets -- -D warnings
+sh scripts/package-linux.sh                   # dist/: the .deb and the .tar.gz
+```
+
+`--workspace` is for Windows, where the macOS and Linux apps build as empty programs so that everything is checked in one go. On macOS and Linux, name the packages as above: the Windows app builds only on Windows.
+
+GitHub runs the same on every push to `main` and every pull request, on clean Windows, macOS and Linux machines, and keeps what each one packaged (`.github/workflows/ci.yml`). Nothing is released from there.
 
 To regenerate the icon, run `cargo run -p prism-core --example make_ico`.
 
@@ -111,18 +178,19 @@ To regenerate the icon, run `cargo run -p prism-core --example make_ico`.
 | `crates/prism-core` | Platform-neutral: annotation model with undo, rendering (tiny-skia), stroke smoothing, blur, pixelate, PNG, settings, file naming. No OS calls. |
 | `crates/prism-overlay` | The capture overlay, also platform-neutral: choosing a region or window, the toolbar, drawing on the capture, the magnifier, and what a screen reader is told. Drawn in software; the app supplies a window, the screen's pixels and text. |
 | `platforms/windows` | The Windows app: Win32 + GDI. Tray, hotkeys, capture, the overlay's window, Settings, clipboard, Windows OCR, toast. |
-| `installer` | The setup wizard (Inno Setup), built by `scripts/package-windows.ps1`. |
+| `platforms/macos` | The macOS app: AppKit. Menu-bar item, shortcuts, capture through ScreenCaptureKit, the overlay's window on each display, Settings, clipboard, Vision OCR, toast. |
+| `platforms/linux` | The Linux app, for X11 and Wayland. Tray icon, shortcuts, capture, the overlay's windows, Settings in GTK 4 and libadwaita, clipboard, OCR through Tesseract, notifications. |
+| `installer` | The Windows setup wizard (Inno Setup), built by `scripts/package-windows.ps1`. |
+| `scripts` | Packaging for each system, and the Windows install from source. |
 | `.github/workflows` | What GitHub builds and checks on every push to `main` and every pull request. |
 | `docs` | [Performance](docs/PERFORMANCE.md), [signing releases](docs/SIGNING.md) and the [roadmap](docs/ROADMAP.md), which also says what hasn't been tested. |
-| `assets/fonts` | Geist, the interface font, built into the exe (SIL Open Font License; see `Geist-LICENSE.txt`). |
-
-A macOS host would reuse `prism-core` as is. See [docs/ROADMAP.md](docs/ROADMAP.md).
+| `assets/fonts` | Geist, the interface font, built into the program (SIL Open Font License; see `Geist-LICENSE.txt`). |
 
 ## Privacy
 
-The only network access is the update check. Prism asks GitHub for its latest release, and if it's newer, downloads it from GitHub and checks it against the size and SHA-256 GitHub lists, before it's offered and again before it's run. Once releases are signed, an update will have to be signed by the same publisher too (the same name, under the same certificate authority), and to check that, Windows may fetch a certificate it's missing. Nothing about you or your captures is sent. You can turn the check off in Settings, under General. There's no account and no telemetry.
+The only network access is the update check. Prism asks GitHub for its latest release, and if it's newer, downloads it from GitHub and checks it against the size and SHA-256 GitHub lists, before it's offered and again before it's run. Once releases are signed, an update will have to be signed by the same publisher too (the same name, under the same certificate authority), and to check that, Windows may fetch a certificate it's missing. Nothing about you or your captures is sent. You can turn the check off in Settings, under General. There's no account and no telemetry. The macOS and Linux apps have no update check, so they don't use the network at all.
 
-Settings are in `%APPDATA%\Prism\settings.json`, or in the "Prism settings" folder beside the portable exe. Captures go only where you save or copy them. If one can't be saved there, Prism puts it in your Screenshots folder instead, or failing that in an "Unsaved captures" folder beside its settings, and tells you where. If something inside Prism goes wrong, it tries to write what happened, where in its code, and which version to `crash.txt` beside the settings (if that folder can't be written to, nothing is recorded). That file stays on your computer: attach it to a bug report if you'd like to.
+Settings are in `%APPDATA%\Prism\settings.json`, or in the "Prism settings" folder beside the portable exe. On macOS they're in `~/Library/Application Support/Prism`, and on Linux in `~/.config/prism`. Captures go only where you save or copy them. If one can't be saved there, Prism puts it in your Screenshots folder instead, or failing that in an "Unsaved captures" folder beside its settings, and tells you where. If something inside Prism goes wrong, it tries to write what happened, where in its code, and which version to `crash.txt` beside the settings (if that folder can't be written to, nothing is recorded). That file stays on your computer: attach it to a bug report if you'd like to.
 
 ## Support
 
