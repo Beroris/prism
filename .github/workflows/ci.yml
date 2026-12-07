@@ -232,10 +232,13 @@ jobs:
       - name: Check the packaged program starts and draws
         run: |
           # The program out of the archive, drawing the capture overlay to a picture off screen.
-          # There is no display here, and it needs none for this.
+          # There is no display here to take a picture of, so it draws over a plain white
+          # 1280x720 one: the two sizes as four bytes each, then the pixels.
           mkdir "$RUNNER_TEMP/unpacked"
           tar -xzf dist/prism-*-linux-*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
           "$RUNNER_TEMP/unpacked/prism" --version
+          { printf '\x00\x05\x00\x00\xd0\x02\x00\x00'; head -c $((1280 * 720 * 4)) /dev/zero | tr '\0' '\377'; } > "$RUNNER_TEMP/screen.bgra"
+          export PRISM_SELFTEST_BASE="$RUNNER_TEMP/screen.bgra" PRISM_SELFTEST_SCALE=1
           "$RUNNER_TEMP/unpacked/prism" --selftest-render annotated "$RUNNER_TEMP/overlay.png"
           test "$(wc -c < "$RUNNER_TEMP/overlay.png")" -gt 10000
           dpkg-deb --info dist/prism_*.deb
