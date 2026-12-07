@@ -18,7 +18,9 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 machine=$(uname -m)
 
 cargo build --release -p prism-linux
-program=target/release/prism
+# The build is named after its package, so a build of the whole workspace can't mistake it for
+# another system's. It is installed as plain "prism".
+program=target/release/prism-linux
 
 stage=target/package-linux
 rm -rf "$stage"

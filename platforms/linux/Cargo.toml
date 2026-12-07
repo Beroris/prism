@@ -5,10 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Prism for Linux: one small tray process, on X11 and Wayland."
 
-[[bin]]
-name = "prism"
-path = "src/main.rs"
-
 # Everything this needs from Linux goes under this table, so the crate still builds, as an empty
 # program, where the whole workspace is checked on another system.
 [target.'cfg(target_os = "linux")'.dependencies]
