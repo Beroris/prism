@@ -59,8 +59,8 @@ pub fn thumbnail(img: &Image, max_w: u32, max_h: u32) -> Image {
             }
             let n = (((y1 - y0) * (x1 - x0)) as u32).max(1);
             let at = (y as usize * w as usize + x as usize) * 4;
-            for c in 0..4 {
-                out.data[at + c] = (sum[c] / n) as u8;
+            for (c, total) in sum.iter().enumerate() {
+                out.data[at + c] = (total / n) as u8;
             }
         }
     }

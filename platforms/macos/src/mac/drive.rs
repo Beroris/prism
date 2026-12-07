@@ -19,7 +19,8 @@ const SHIFT: usize = 1 << 17;
 const COMMAND: usize = 1 << 20;
 
 thread_local! {
-    static OUT: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
+    // An Option, since an empty PathBuf can only be made in a constant from Rust 1.91 on.
+    static OUT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static FAILED: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -99,7 +100,7 @@ fn drag(from: (i32, i32), to: (i32, i32)) {
 fn picture(name: &str) -> Option<prism_core::Image> {
     let surface = overlay::surface_of(0)?;
     let shot = capture::grab_window(surface.window_number(), surface.scale()).ok()?;
-    write_png(&shot, &OUT.with(|out| out.borrow().join(format!("{name}.png"))));
+    write_png(&shot, &OUT.with(|out| out.borrow().as_deref().unwrap_or(Path::new("")).join(format!("{name}.png"))));
     Some(shot)
 }
 
@@ -116,7 +117,7 @@ fn live_picture(name: &str) {
         }
         over[3] = 255;
     }
-    write_png(&frame, &OUT.with(|out| out.borrow().join(format!("{name}.png"))));
+    write_png(&frame, &OUT.with(|out| out.borrow().as_deref().unwrap_or(Path::new("")).join(format!("{name}.png"))));
 }
 
 /// How far apart two pictures are, a pixel on average, on a scale of 0 to 255.
@@ -136,7 +137,7 @@ fn newest_in(dir: &Path) -> Option<PathBuf> {
 
 pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
     let _ = std::fs::create_dir_all(out);
-    OUT.with(|slot| *slot.borrow_mut() = out.to_path_buf());
+    OUT.with(|slot| *slot.borrow_mut() = Some(out.to_path_buf()));
     let saves = out.join("saved");
     let _ = std::fs::remove_dir_all(&saves);
     let application = crate::mac::application(mtm);
@@ -240,7 +241,7 @@ pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
         if let Some(number) = toast::window_number()
             && let Ok(shot) = capture::grab_window(number, 2.0)
         {
-            write_png(&shot, &OUT.with(|out| out.borrow().join("5-popup.png")));
+            write_png(&shot, &OUT.with(|out| out.borrow().as_deref().unwrap_or(Path::new("")).join("5-popup.png")));
         }
     }));
     // --- Pick what's under the pointer with a click, and save it.
