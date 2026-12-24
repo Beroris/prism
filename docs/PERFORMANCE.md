@@ -49,9 +49,13 @@ These need the overlay opened over the whole screen and timed, which hasn't been
 
 ## Where the overlay's memory goes
 
-The overlay holds four buffers the size of the virtual desktop: the capture, a dimmed copy, the capture with finished shapes, and the back buffer. All four are freed when it closes. On a 4K monitor that's about 130 MB for as long as the overlay is open.
+The overlay holds two pictures the size of the virtual desktop: the capture, and the frame it draws and sends to the screen. A third, the capture with the finished shapes on it, is made when the first shape is drawn. On a 4K monitor each is 32 MB. All of them are freed when the overlay closes.
 
-If that becomes a problem, there are two easy cuts. The dimmed copy could be computed per frame, which costs about 2 ms a frame. The committed layer could cover only the selection.
+The dimmed screen isn't kept. It's worked out where it's needed, as a frame is drawn. Each frame draws only what differs from the last one (see `platforms/windows/src/damage.rs`).
+
+## Measuring it again
+
+`platforms/windows/examples/measure.rs` works a built Prism from the outside: it presses the shortcut, moves the mouse and watches the screen. One build of it times any version alike. It takes over the desktop and replaces the settings of the portable copy it's given, so run it in a test machine. `crates/prism-core/examples/timings.rs` times the slow work on its own.
 
 ## Not measured
 

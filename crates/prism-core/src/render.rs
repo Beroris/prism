@@ -147,7 +147,7 @@ impl<'a> Canvas<'a> {
             Shape::Pixelate { a, b, block } => {
                 let r = self.local(IRect::spanning(a.x as i32, a.y as i32, b.x as i32, b.y as i32));
                 let (w, h) = (self.pixmap.width(), self.pixmap.height());
-                pixelate_region(self.pixmap.data_mut(), w, h, r, block.max(2.0) as u32);
+                pixelate_region(self.pixmap.data_mut(), w, h, r, block.max(2.0) as u32, self.origin);
             }
         }
     }

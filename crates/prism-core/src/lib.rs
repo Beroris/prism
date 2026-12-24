@@ -1,6 +1,7 @@
 //! Platform-neutral core of the screenshot tool: the annotation document, rendering, pixel
-//! operations, file naming and settings. It makes no OS calls and starts no threads; hosts own
-//! all of that.
+//! operations, file naming and settings. It makes no OS calls; hosts own all of that. The only
+//! threads it starts are the ones that share out work on a big picture, and they're done before
+//! the call returns.
 
 pub mod color;
 pub mod doc;

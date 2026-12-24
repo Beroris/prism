@@ -17,6 +17,7 @@ mod app;
 mod capture;
 mod clipboard;
 mod crash;
+mod damage;
 mod hotkey;
 mod import;
 mod keyhook;
