@@ -38,6 +38,17 @@ With 700 moves a millisecond apart, the ink ends 26 to 28 ms behind the pointer 
 
 The exe grew from 2,449,920 to 2,567,680 bytes.
 
+### The overlay shared with macOS and Linux
+
+Moving the overlay's drawing into `crates/prism-overlay`, which all three systems use, did not slow the pen on Windows. Three copies took turns for nine rounds in a virtual machine: the one before the move, the one after it, and the one before it again, to show how far the same program differs from itself. Each round had 300 single moves and 30 fast strokes of 700 moves.
+
+| Measurement | Before | After | Before, again |
+|---|---:|---:|---:|
+| Ink behind the pointer after a fast stroke, middle of 270 | 31.2 ms | 30.6 ms | 30.9 ms |
+| Mouse move to ink on the screen, middle of the nine rounds | 26.4 ms | 23.3 ms | 27.0 ms |
+
+The gaps are no bigger than the noise, so "after" isn't faster either. For the fast strokes, a slowdown of more than about 0.6 ms would have shown. Single moves varied more, because other virtual machines were busy, and rule out only a larger one. The exe went from 2,567,680 to 2,566,144 bytes.
+
 ## Measured on 2026-11-30, on version 1.3.0
 
 | Measurement | Result | How |
