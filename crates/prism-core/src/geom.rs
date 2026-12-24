@@ -79,6 +79,22 @@ impl IRect {
         }
         IRect::from_ltrb(self.x.min(o.x), self.y.min(o.y), self.right().max(o.right()), self.bottom().max(o.bottom()))
     }
+    /// What's left of it with `o` cut out: up to four rectangles that don't overlap.
+    pub fn minus(&self, o: &IRect) -> Vec<IRect> {
+        let cut = self.intersect(o);
+        if cut.is_empty() {
+            return if self.is_empty() { Vec::new() } else { vec![*self] };
+        }
+        [
+            IRect::from_ltrb(self.x, self.y, self.right(), cut.y),
+            IRect::from_ltrb(self.x, cut.y, cut.x, cut.bottom()),
+            IRect::from_ltrb(cut.right(), cut.y, self.right(), cut.bottom()),
+            IRect::from_ltrb(self.x, cut.bottom(), self.right(), self.bottom()),
+        ]
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .collect()
+    }
     pub fn inflate(&self, d: i32) -> IRect {
         IRect::new(self.x - d, self.y - d, self.w + 2 * d, self.h + 2 * d)
     }
@@ -145,6 +161,20 @@ impl FRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cutting_one_out_leaves_the_rest_once() {
+        let whole = IRect::new(0, 0, 10, 8);
+        for hole in [IRect::new(3, 2, 4, 3), IRect::new(-2, -2, 5, 20), IRect::new(4, 4, 50, 50), IRect::new(20, 20, 3, 3), whole] {
+            let left = whole.minus(&hole);
+            for y in 0..8 {
+                for x in 0..10 {
+                    let times = left.iter().filter(|r| r.contains(x, y)).count();
+                    assert_eq!(times, !hole.contains(x, y) as usize, "{x}, {y} without {hole:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn spanning_is_inclusive_and_order_free() {

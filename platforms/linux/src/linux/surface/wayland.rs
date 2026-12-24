@@ -14,6 +14,7 @@ use super::{Button, Clicks, Cursor, Event, Handler, Mods, Options, Scrolling, Se
 use crate::linux::capture::Monitor;
 use crate::linux::util::{APP_ID, APP_NAME};
 use prism_core::IRect;
+use prism_overlay::damage::gather;
 use smithay_client_toolkit as sctk;
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
@@ -59,7 +60,7 @@ struct Buffer {
     /// The compositor is still reading it.
     busy: bool,
     /// The part of it that's behind what the caller last showed.
-    stale: IRect,
+    stale: Vec<IRect>,
     _memory: OwnedFd,
 }
 
@@ -243,7 +244,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         if let (Some(token), Some(activation), true) = (&options.token, &wl.activation, wl.windows.is_empty()) {
             activation.activate::<Wl>(&surface, token.clone());
         }
-        let info = WindowInfo { rect: monitor.rect, scale: monitor.scale, monitors: vec![IRect::new(0, 0, monitor.rect.w, monitor.rect.h)] };
+        let info = WindowInfo { rect: monitor.rect, scale: monitor.scale, monitors: vec![prism_overlay::Monitor { rect: IRect::new(0, 0, monitor.rect.w, monitor.rect.h), scale: monitor.scale }] };
         wl.infos.push(info.clone());
         wl.windows.push(Win {
             info,
@@ -366,7 +367,7 @@ impl Wl {
         let format = if self.see_through { wl_shm::Format::Argb8888 } else { wl_shm::Format::Xrgb8888 };
         let wl = pool.create_buffer(0, width, height, width * 4, format, &self.qh, (window, w.buffers.len()));
         // All of a new buffer is behind.
-        w.buffers.push(Buffer { wl, pool, map: map.cast(), len, busy: false, stale: IRect::new(0, 0, width, height), _memory: memory });
+        w.buffers.push(Buffer { wl, pool, map: map.cast(), len, busy: false, stale: vec![IRect::new(0, 0, width, height)], _memory: memory });
         Some(w.buffers.len() - 1)
     }
 
@@ -418,36 +419,35 @@ impl Session for Wl {
         self.windows.get(window).is_some_and(|w| w.configured && !w.waiting_for_frame(Instant::now()))
     }
 
-    fn show(&mut self, window: usize, pixels: &[u8], dirty: IRect) -> bool {
+    fn show(&mut self, window: usize, pixels: &[u8], dirty: &[IRect]) -> bool {
         let Some(w) = self.windows.get_mut(window) else { return false };
         let (width, height) = (w.info.rect.w, w.info.rect.h);
         if !w.configured || pixels.len() != width as usize * height as usize * 4 {
             return false;
         }
-        let dirty = dirty.intersect(&IRect::new(0, 0, width, height));
+        let whole = IRect::new(0, 0, width, height);
+        let dirty: Vec<IRect> = dirty.iter().map(|r| r.intersect(&whole)).filter(|r| !r.is_empty()).collect();
         // Every buffer is now behind by this much more, whichever is filled.
         for b in &mut w.buffers {
-            b.stale = b.stale.union(&dirty);
+            gather(&mut b.stale, &dirty);
+        }
+        if dirty.is_empty() {
+            return true;
         }
         let Some(free) = self.free_buffer(window) else { return false };
         let w = &mut self.windows[window];
         let b = &mut w.buffers[free];
-        let fill = b.stale.union(&dirty);
-        if fill.is_empty() {
-            return true;
+        for area in std::mem::take(&mut b.stale) {
+            // Inside both: each area is inside the window, and both are the window's size.
+            unsafe { super::copy_area(pixels.as_ptr(), b.map, width, &area) };
         }
-        let row = fill.w.max(0) as usize * 4;
-        for y in fill.y..fill.bottom() {
-            let at = (y as usize * width as usize + fill.x as usize) * 4;
-            // Inside both: `fill` is inside the window, and both are the window's size.
-            unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr().add(at), b.map.add(at), row) };
-        }
-        b.stale = IRect::new(0, 0, 0, 0);
         b.busy = true;
         w.surface.attach(Some(&b.wl), 0, 0);
         // What differs from the frame on the screen is `dirty`; the rest of what was filled
         // only brought this buffer up to date.
-        w.surface.damage_buffer(dirty.x, dirty.y, dirty.w.max(0), dirty.h.max(0));
+        for area in &dirty {
+            w.surface.damage_buffer(area.x, area.y, area.w, area.h);
+        }
         w.surface.frame(&self.qh, w.surface.clone());
         w.frame_asked = Some(Instant::now());
         w.surface.commit();

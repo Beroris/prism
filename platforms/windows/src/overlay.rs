@@ -4,7 +4,7 @@
 //! Windows around it: the window and its messages, the DIB its frames are composed into and
 //! blitted from, and capturing the screen under it.
 
-use crate::capture;
+use crate::capture::{self, Dib};
 use crate::text::GdiText;
 use crate::util::{SendHwnd, wide};
 use prism_core::{IRect, Image};
@@ -14,15 +14,15 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, GdiFlush, HBITMAP, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, BeginPaint, BitBlt, EndPaint, GdiFlush, HDC, InvalidateRect, PAINTSTRUCT, RDW_INTERNALPAINT, RedrawWindow,
+    SRCCOPY, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetQueueStatus, GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetQueueStatus, GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
     IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, QS_INPUT, RegisterClassExW, SW_HIDE,
     SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED,
@@ -38,6 +38,7 @@ const CLASS: &str = "PrismOverlay";
 const CARET_TIMER: usize = 1;
 const ANIM_TIMER: usize = 2;
 const TIP_TIMER: usize = 3;
+const BRUSH_TIMER: usize = 4;
 /// Asks for the next animation frame.
 const WM_FRAME: u32 = WM_APP + 0x31;
 /// Asks for the Save As dialog, once the key press that wanted it has been dealt with.
@@ -71,6 +72,7 @@ fn timer_id(timer: Timer) -> usize {
     match timer {
         Timer::Caret => CARET_TIMER,
         Timer::Tip => TIP_TIMER,
+        Timer::Brush => BRUSH_TIMER,
     }
 }
 
@@ -89,14 +91,10 @@ pub struct Window {
 
 impl Host for Window {
     type Text = GdiText;
-    type Back = Back;
+    type Back = Dib;
 
     fn shown(&self) -> bool {
         !self.hwnd.is_invalid()
-    }
-
-    fn scale_at(&self, x: i32, y: i32) -> f32 {
-        crate::util::monitor_scale(crate::util::monitor_at(POINT { x, y }))
     }
 
     fn mods(&self) -> Mods {
@@ -108,20 +106,23 @@ impl Host for Window {
         self.shown() && motion_allowed()
     }
 
-    fn invalidate(&self, dirty: IRect) {
+    /// Windows sends one WM_PAINT for any number of these, once input is dealt with. What there
+    /// is to show isn't known until then, so it's sent with nothing marked as changed.
+    fn request_paint(&self) {
         // With no window there's nothing to paint. And no window is what Windows takes to mean
-        // every window there is, which must never be asked for.
+        // the whole desktop, which must never be asked for.
         if !self.shown() {
             return;
         }
-        let rc = RECT { left: dirty.x, top: dirty.y, right: dirty.right(), bottom: dirty.bottom() };
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
+            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INTERNALPAINT);
         }
     }
 
     /// A layered window gets no WM_PAINT: its frames go out with UpdateLayeredWindow.
-    fn present(&self, back: &Back, dirty: IRect) -> bool {
+    fn present(&self, back: &Dib, dirty: &[IRect]) -> bool {
+        // One area is all a layered window can be told of.
+        let dirty = dirty.iter().fold(IRect::default(), |all, r| all.union(r));
         let size = SIZE { cx: self.area.w, cy: self.area.h };
         let (src, dst) = (POINT { x: 0, y: 0 }, POINT { x: self.area.x, y: self.area.y });
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -236,57 +237,13 @@ impl Host for Window {
     }
 }
 
-/// The DIB frames are composed into, in a DC to blit from.
-pub struct Back {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
-    len: usize,
-}
-
-impl prism_overlay::Back for Back {
+impl prism_overlay::Back for Dib {
     fn pixels(&mut self) -> &mut [u8] {
         unsafe {
             // Anything GDI still has to do with the bitmap is done before it's written to.
             let _ = GdiFlush();
-            // The DIB is `len` bytes for as long as this lives.
-            std::slice::from_raw_parts_mut(self.bits, self.len)
-        }
-    }
-}
-
-fn make_back(w: i32, h: i32) -> Option<Back> {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        let old = SelectObject(dc, bmp.into());
-        Some(Back { dc, bmp, old, bits: bits as *mut u8, len: w.max(0) as usize * h.max(0) as usize * 4 })
-    }
-}
-
-impl Drop for Back {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp.into());
-            let _ = DeleteDC(self.dc);
+            // The bitmap is this size for as long as it lives.
+            std::slice::from_raw_parts_mut(self.bits, self.w.max(0) as usize * self.h.max(0) as usize * 4)
         }
     }
 }
@@ -374,10 +331,12 @@ pub fn open(main: HWND, opts: Options) -> bool {
     let t0 = std::time::Instant::now();
     let vs = capture::virtual_screen();
     let live = opts.live && opts.preset.is_none();
+    // The screen is captured by way of the back buffer, which is about to be drawn over anyway.
+    let Some(back) = Dib::new(vs.w, vs.h) else { return false };
     let base = if live {
         None
     } else {
-        match capture::grab(vs, opts.capture_cursor) {
+        match capture::grab_through(&back, vs, opts.capture_cursor) {
             Some(b) => Some(b),
             None => return false,
         }
@@ -409,10 +368,6 @@ pub fn open(main: HWND, opts: Options) -> bool {
         // Live, the screen is captured with the overlay still up: keep it out of the capture.
         // Windows before 10 version 2004 can't, so there it's hidden for the moment of capture.
         let unseen = live && can_exclude_from_capture(crate::system::windows_build()) && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
-        let Some(back) = make_back(vs.w, vs.h) else {
-            let _ = DestroyWindow(hwnd);
-            return false;
-        };
         let windows = capture::windows_front_to_back(hwnd, origin).into_iter().map(|w| w.rect).collect();
         let mouse = crate::util::cursor_pos();
         let setup = Setup {
@@ -432,6 +387,8 @@ pub fn open(main: HWND, opts: Options) -> bool {
         OPEN.with(|o| *o.borrow_mut() = Some(SendHwnd::new(hwnd)));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        // The frame is ready, so it goes on the screen now, before anything else waiting here.
+        let _ = UpdateWindow(hwnd);
         crate::util::force_foreground(hwnd);
         // Opened with a region already chosen, its toolbar fades in from here.
         let _ = PostMessageW(Some(hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
@@ -442,6 +399,7 @@ pub fn open(main: HWND, opts: Options) -> bool {
 
 fn cursor_id(cursor: Cursor) -> PCWSTR {
     match cursor {
+        Cursor::Arrow => IDC_ARROW,
         Cursor::Cross => IDC_CROSS,
         Cursor::Hand => IDC_HAND,
         Cursor::Move => IDC_SIZEALL,
@@ -543,16 +501,23 @@ unsafe fn save_as(hwnd: HWND) {
     }
 }
 
-/// WM_PAINT: compose what Windows wants painted, and blit it from the back buffer.
+/// WM_PAINT: bring the back buffer up to date, and blit what changed from it.
 unsafe fn paint(ov: &mut Overlay, hwnd: HWND) {
     unsafe {
+        for r in ov.paint() {
+            let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+            let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+        }
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
+        // Windows clips this to what changed, and to whatever it wanted painted besides: the
+        // back buffer always holds the whole frame.
         let rc = ps.rcPaint;
-        let r = IRect::from_ltrb(rc.left, rc.top, rc.right, rc.bottom);
-        ov.paint(r);
-        if let Some(back) = ov.back() {
-            let _ = BitBlt(dc, r.x, r.y, r.w, r.h, Some(back.dc), r.x, r.y, SRCCOPY);
+        if rc.right > rc.left
+            && rc.bottom > rc.top
+            && let Some(back) = ov.back()
+        {
+            let _ = BitBlt(dc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, Some(back.dc), rc.left, rc.top, SRCCOPY);
         }
         let _ = EndPaint(hwnd, &ps);
     }
@@ -681,6 +646,10 @@ unsafe fn dispatch(ov: &mut Overlay, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 ov.on_timer(Timer::Tip);
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == BRUSH_TIMER => {
+                ov.on_timer(Timer::Brush);
+                LRESULT(0)
+            }
             WM_CAPTURECHANGED => {
                 // Lost the mouse mid-drag (e.g. a system dialog): drop the drag cleanly.
                 if HWND(lp.0 as *mut _) != hwnd {
@@ -698,7 +667,7 @@ unsafe fn dispatch(ov: &mut Overlay, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 /// An overlay over the picture `base` that no window shows: for pictures of it, and for tests.
 fn offscreen(base: Image, origin: (i32, i32)) -> Option<Overlay> {
     let (w, h) = (base.w, base.h);
-    let back = make_back(w as i32, h as i32)?;
+    let back = Dib::new(w as i32, h as i32)?;
     let setup = Setup {
         host: Window { hwnd: HWND::default(), main: SendHwnd(0), area: IRect::new(origin.0, origin.1, w as i32, h as i32), unseen: false },
         text: GdiText::new(),
@@ -902,5 +871,57 @@ mod tests {
         assert_eq!(key_of(b'Z' as u16), Key::Letter('Z'));
         // A digit types something, but isn't a key the overlay takes on its own.
         assert_eq!(key_of(b'1' as u16), Key::Other);
+    }
+
+    #[test]
+    fn a_frame_only_blits_what_changed() {
+        let mut ov = overlay();
+        ov.compose_all();
+        assert!(ov.paint().is_empty(), "nothing has happened since");
+        ov.on_mouse_move(300, 300);
+        ov.paint();
+        ov.on_mouse_move(310, 300);
+        let changed: i64 = ov.paint().iter().map(|r| r.w as i64 * r.h as i64).sum();
+        assert!(changed > 0 && changed < 1600 * 900 / 4, "{changed} pixels for a small move of the pointer");
+    }
+
+    /// Pictures of the overlay in use, over a made-up page rather than the screen:
+    /// `PRISM_PICTURES=<folder> cargo test -p prism-windows pictures_to_look_at -- --ignored`
+    #[test]
+    #[ignore = "only draws pictures, for a person to look at"]
+    fn pictures_to_look_at() {
+        use prism_overlay::Back as _;
+        let Some(folder) = std::env::var_os("PRISM_PICTURES").map(std::path::PathBuf::from) else { return };
+        for (scale, w, h) in [(1.0, 1600, 900), (1.5, 2400, 1350)] {
+            for script in ["hover", "selecting", "chosen", "annotated", "palette", "draw", "text-mode", "toolbar-left", "toolbar-below-center", "keys", "brush", "brush-highlighter"] {
+                let mut page = Image::new(w, h);
+                for (i, p) in page.data.chunks_exact_mut(4).enumerate() {
+                    let (x, y) = ((i as u32 % w) as f32 / scale, (i as u32 / w) as f32 / scale);
+                    let card = (x as u32 - x as u32 % 400, y as u32 - y as u32 % 220);
+                    let (cx, cy) = (x - card.0 as f32, y - card.1 as f32);
+                    let words = cx > 40.0 && cx < 360.0 - (cy as u32 / 22 * 47 % 130) as f32 && (60.0..180.0).contains(&cy) && cy % 22.0 < 9.0 && !(cx as u32 / 6 + cy as u32 / 22 * 5).is_multiple_of(8);
+                    let v = if words { 90 } else if (20.0..380.0).contains(&cx) && (30.0..200.0).contains(&cy) { 255 } else { 232 };
+                    p.copy_from_slice(&[v, v, v, 255]);
+                }
+                let at = |n: f32| (n * scale) as i32;
+                let whole = IRect::new(0, 0, w as i32, h as i32);
+                let setup = Setup {
+                    host: Window { hwnd: HWND::default(), main: SendHwnd(0), area: whole, unseen: false },
+                    text: GdiText::new(),
+                    back: Dib::new(whole.w, whole.h).unwrap(),
+                    origin: (0, 0),
+                    size: (w, h),
+                    base: Some(page),
+                    monitors: vec![capture::Monitor { rect: whole, scale }],
+                    windows: vec![IRect::new(at(420.0), at(250.0), at(360.0), at(170.0))],
+                    mouse: (whole.w / 3, whole.h / 3),
+                };
+                let mut ov = Overlay::offscreen(setup, prism_core::Rgba::rgb(0x00, 0x78, 0xD4));
+                ov.scene(script);
+                ov.compose_all();
+                let picture = Image::from_bgra(w, h, ov.back_mut().unwrap().pixels().to_vec()).unwrap();
+                std::fs::write(folder.join(format!("{script}-{}.png", (scale * 100.0) as i32)), prism_core::image::encode_png(&picture).unwrap()).unwrap();
+            }
+        }
     }
 }

@@ -746,7 +746,8 @@ fn capture_now(rect: IRect, s: &Settings) {
 
 /// Results from worker threads.
 enum Job {
-    CopyReady { img: Image, png: Option<Vec<u8>>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
+    /// The capture ready for the clipboard. None if there wasn't the memory for it.
+    CopyReady { picture: Option<clipboard::Picture>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
     /// Saved, or not: then the capture comes back with the reason, so it can still be saved
     /// somewhere else rather than being lost.
     Saved { result: Result<Kept, (String, Image)>, thumb: Image, near: Option<IRect> },
@@ -925,13 +926,24 @@ fn finish(done: Finished) {
 /// Encode once on a worker; the PNG goes on the clipboard and, if asked, to a file.
 fn copy_job(main: SendHwnd, img: Image, save: bool, dir: PathBuf, pattern: String, near: Option<IRect>) {
     spawn(main, move || {
-        let png = prism_core::image::encode_png(&img);
+        // The PNG takes longest: the rest is done beside it.
+        let (png, thumb, picture) = std::thread::scope(|scope| {
+            let rest = scope.spawn(|| (toast::thumbnail(&img, 240, 150), clipboard::Picture::new(&img)));
+            let png = prism_core::image::encode_png(&img);
+            let (thumb, picture) = rest.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (png, thumb, picture)
+        });
+        let size = (img.w, img.h);
+        drop(img);
+        let picture = match (&png, picture) {
+            (Ok(png), Some(picture)) => Some(picture.with_png(png)),
+            (_, picture) => picture,
+        };
         let saved = save.then(|| match &png {
-            Ok(png) => save_or_keep(png, (img.w, img.h), &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
+            Ok(png) => save_or_keep(png, size, &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
             Err(e) => Err(e.clone()),
         });
-        let thumb = toast::thumbnail(&img, 240, 150);
-        Job::CopyReady { img, png: png.ok(), thumb, near, saved }
+        Job::CopyReady { picture, thumb, near, saved }
     });
 }
 
@@ -951,11 +963,11 @@ fn saved_elsewhere(title: &str, why: &str, path: PathBuf, thumb: &Image, near: O
 fn job_done(job: Job) {
     let Some(hwnd) = with(|a| a.hwnd) else { return };
     match job {
-        Job::CopyReady { img, png, thumb, near, saved } => {
-            let ok = clipboard::set_image(hwnd, &img, png.as_deref());
-            drop(img);
+        Job::CopyReady { picture, thumb, near, saved } => {
+            let why = if picture.is_some() { "Another app is holding the clipboard. Try again." } else { "There isn't enough memory for the picture. Close something and try again." };
+            let ok = picture.is_some_and(|picture| clipboard::set_image(hwnd, picture));
             match (ok, saved) {
-                (false, _) => toast::show("Couldn't copy", "Another app is holding the clipboard. Try again.", Some(&thumb), near, toast::Click::None),
+                (false, _) => toast::show("Couldn't copy", why, Some(&thumb), near, toast::Click::None),
                 (true, Some(Ok(Kept { path, instead_of: None }))) => {
                     notify("Copied and saved · click to show", &file_label(&path), Some(&thumb), near, toast::Click::Reveal(path))
                 }

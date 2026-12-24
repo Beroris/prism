@@ -339,7 +339,7 @@ fn draw_update(version: &str, s: f32) -> Option<Drawn> {
 pub fn preview_update(out: &std::path::Path, scale: f32) -> i32 {
     let Some((popup, _, _)) = draw_update("1.1.0", scale) else { return 3 };
     let Some(mut pm) = Pixmap::new(popup.width() + 40, popup.height() + 40) else { return 3 };
-    pm.fill(tiny_skia::Color::from_rgba8(0x60, 0x60, 0x66, 0xFF));
+    pm.fill(tiny_skia::Color::from_rgba8(0x60, 0x60, 0x60, 0xFF));
     pm.draw_pixmap(20, 20, popup.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     let Some(image) = Image::from_bgra(pm.width(), pm.height(), pm.take()) else { return 6 };
     match prism_core::image::encode_png(&image).map(|png| std::fs::write(out, png)) {

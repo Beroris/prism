@@ -39,6 +39,7 @@ use objc2_foundation::{NSArray, NSAttributedString, NSAttributedStringKey, NSDic
 use objc2_io_surface::{IOSurface, IOSurfaceLockOptions, IOSurfacePropertyKey, IOSurfacePropertyKeyBytesPerElement, IOSurfacePropertyKeyHeight, IOSurfacePropertyKeyPixelFormat, IOSurfacePropertyKeyWidth};
 use objc2_quartz_core::kCAFilterNearest;
 use prism_core::IRect;
+use prism_overlay::damage::gather;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -122,9 +123,9 @@ pub enum Event {
     ModsChanged(Mods),
     /// Text was typed.
     Text(String),
-    /// Something asked for with [`Surface::invalidate`] is due: compose this rectangle and
+    /// The paint asked for with [`Surface::request_paint`] is due: compose what changed and
     /// [`Surface::present`] it. Asked for many times before a frame, it comes once.
-    Paint(IRect),
+    Paint,
     /// The frame asked for with [`Surface::request_frame`].
     Frame,
     /// A timer started with [`Surface::start_timer`] came round.
@@ -153,9 +154,9 @@ struct State {
     buffers: [Retained<IOSurface>; 2],
     showing: Cell<usize>,
     /// For each buffer, the part of the picture it hasn't been given yet.
-    behind: [Cell<IRect>; 2],
+    behind: [RefCell<Vec<IRect>>; 2],
     /// Asked to be painted, and not yet handed out as an [`Event::Paint`].
-    dirty: Cell<IRect>,
+    paint_wanted: Cell<bool>,
     cursor: Cell<Cursor>,
     timers: RefCell<HashMap<u32, Retained<NSTimer>>>,
     frame_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -225,9 +226,8 @@ define_class!(
 
         #[unsafe(method(updateLayer))]
         fn update_layer(&self) {
-            let dirty = self.ivars().dirty.replace(IRect::default());
-            if !dirty.is_empty() {
-                self.emit(Event::Paint(dirty));
+            if self.ivars().paint_wanted.take() {
+                self.emit(Event::Paint);
             }
         }
 
@@ -635,8 +635,8 @@ impl Surface {
             buffers: [new_buffer(w, h)?, new_buffer(w, h)?],
             showing: Cell::new(0),
             // Neither has been given anything yet.
-            behind: [Cell::new(IRect::new(0, 0, w as i32, h as i32)), Cell::new(IRect::new(0, 0, w as i32, h as i32))],
-            dirty: Cell::new(IRect::default()),
+            behind: std::array::from_fn(|_| RefCell::new(vec![IRect::new(0, 0, w as i32, h as i32)])),
+            paint_wanted: Cell::new(false),
             cursor: Cell::new(Cursor::Cross),
             timers: RefCell::new(HashMap::new()),
             frame_timer: RefCell::new(None),
@@ -755,12 +755,12 @@ impl Surface {
         }
     }
 
-    /// Show the part `dirty` of `pixels`, the whole buffer, now.
-    pub fn present(&self, pixels: &[u8], dirty: IRect) -> bool {
+    /// Show the parts `dirty` of `pixels`, the whole buffer, now.
+    pub fn present(&self, pixels: &[u8], dirty: &[IRect]) -> bool {
         let state = self.view.ivars();
         let (w, h) = state.size;
         let whole = IRect::new(0, 0, w as i32, h as i32);
-        let dirty = dirty.intersect(&whole);
+        let dirty: Vec<IRect> = dirty.iter().map(|r| r.intersect(&whole)).filter(|r| !r.is_empty()).collect();
         if pixels.len() != w as usize * h as usize * 4 || state.closed.get() {
             return false;
         }
@@ -769,25 +769,26 @@ impl Surface {
         }
         // Into the buffer that isn't showing: what's new, and what it missed last time round.
         let next = 1 - state.showing.get();
-        let copy = dirty.union(&state.behind[next].get());
         let buffer = &state.buffers[next];
         if buffer.lockWithOptions_seed(IOSurfaceLockOptions(0), std::ptr::null_mut()) != 0 {
             return false;
         }
+        let mut behind = state.behind[next].take();
+        gather(&mut behind, &dirty);
         let stride = buffer.bytesPerRow() as usize;
-        let row = copy.w as usize * 4;
-        unsafe {
-            let base = buffer.baseAddress().as_ptr() as *mut u8;
-            for y in copy.y..copy.bottom() {
-                let from = (y as usize * w as usize + copy.x as usize) * 4;
-                std::ptr::copy_nonoverlapping(pixels.as_ptr().add(from), base.add(y as usize * stride + copy.x as usize * 4), row);
+        let base = buffer.baseAddress().as_ptr() as *mut u8;
+        for area in behind {
+            let row = area.w as usize * 4;
+            for y in area.y..area.bottom() {
+                let from = (y as usize * w as usize + area.x as usize) * 4;
+                // Inside both: each area is inside the surface, and both are the surface's size.
+                unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr().add(from), base.add(y as usize * stride + area.x as usize * 4), row) };
             }
         }
         buffer.unlockWithOptions_seed(IOSurfaceLockOptions(0), std::ptr::null_mut());
-        state.behind[next].set(IRect::default());
         // The one about to leave the screen hasn't seen this frame's changes.
         let was = state.showing.replace(next);
-        state.behind[was].set(state.behind[was].get().union(&dirty));
+        gather(&mut state.behind[was].borrow_mut(), &dirty);
         if let Some(layer) = self.view.layer() {
             let contents: &AnyObject = buffer;
             unsafe { layer.setContents(Some(contents)) };
@@ -795,14 +796,14 @@ impl Surface {
         true
     }
 
-    /// `dirty` has changed: ask for it to be painted. An [`Event::Paint`] follows, once for
-    /// everything asked for since the last one, when the system next draws.
-    pub fn invalidate(&self, dirty: IRect) {
+    /// Something changed: ask to paint. An [`Event::Paint`] follows, once for however many of
+    /// these come before the next frame.
+    pub fn request_paint(&self) {
         let state = self.view.ivars();
-        if dirty.is_empty() || state.closed.get() {
+        if state.closed.get() {
             return;
         }
-        state.dirty.set(state.dirty.get().union(&dirty));
+        state.paint_wanted.set(true);
         self.view.setNeedsDisplay(true);
     }
 

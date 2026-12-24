@@ -16,6 +16,7 @@ use super::surface::{self, Button, Event, Session};
 use super::text::PangoText;
 use super::{capture, crash, look, session, util};
 use prism_core::{IRect, Image};
+use prism_overlay::damage::gather;
 use prism_overlay::{Cursor, Finished, Key, Mods, Options, Setup, Timer};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -29,8 +30,7 @@ type Overlay = prism_overlay::Overlay<Window>;
 /// What an overlay has asked of its window since it was last looked at.
 #[derive(Default)]
 struct Asked {
-    /// The part to paint, in the overlay's own pixels.
-    dirty: Cell<Option<IRect>>,
+    paint: Cell<bool>,
     frame: Cell<bool>,
     /// Timers to start (with how often) and to stop, in the order asked.
     timers: RefCell<Vec<(Timer, Option<u32>)>>,
@@ -43,8 +43,6 @@ struct Asked {
 
 /// An overlay's handle on its window.
 pub struct Window {
-    /// How much bigger than 96 dots an inch the interface is drawn here.
-    scale: f32,
     motion: bool,
     /// None for an overlay no window shows.
     asked: Option<Rc<Asked>>,
@@ -58,10 +56,6 @@ impl prism_overlay::Host for Window {
         self.asked.is_some()
     }
 
-    fn scale_at(&self, _x: i32, _y: i32) -> f32 {
-        self.scale
-    }
-
     fn mods(&self) -> Mods {
         self.asked.as_ref().map(|a| a.mods.get()).unwrap_or_default()
     }
@@ -70,14 +64,14 @@ impl prism_overlay::Host for Window {
         self.motion
     }
 
-    fn invalidate(&self, dirty: IRect) {
+    fn request_paint(&self) {
         if let Some(asked) = &self.asked {
-            asked.dirty.set(Some(asked.dirty.get().map_or(dirty, |so_far| so_far.union(&dirty))));
+            asked.paint.set(true);
         }
     }
 
     /// Only a see-through window is handed frames this way, and there's none here.
-    fn present(&self, _back: &Vec<u8>, _dirty: IRect) -> bool {
+    fn present(&self, _back: &Vec<u8>, _dirty: &[IRect]) -> bool {
         false
     }
 
@@ -206,7 +200,7 @@ fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
             // then it's nowhere on this one.
             let mouse = session.pointer().filter(|(window, ..)| *window == at).map_or(NOWHERE, |(_, x, y)| (x, y));
             let setup = Setup {
-                host: Window { scale: info.scale, motion, asked: Some(notes.clone()) },
+                host: Window { motion, asked: Some(notes.clone()) },
                 text: PangoText::new(),
                 back: vec![0u8; info.rect.w as usize * info.rect.h as usize * 4],
                 origin: (info.rect.x, info.rect.y),
@@ -222,7 +216,7 @@ fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
             asked.push(notes);
         }
         util::log(&format!("overlay: captured in {grabbing:?}, composed {:?} after the start", started.elapsed()));
-        let mut open = Open { first: vec![true; overlays.len()], overlays, asked, inbox, finished: result, active: 0, choosing: None, typing: false, script: Script::from_env() };
+        let mut open = Open { unshown: overlays.iter().map(|overlay: &Overlay| vec![overlay.bounds()]).collect(), overlays, asked, inbox, finished: result, active: 0, choosing: None, typing: false, script: Script::from_env() };
         for at in 0..open.overlays.len() {
             open.after(session, at);
         }
@@ -264,12 +258,14 @@ fn same(opts: &Options) -> Options {
 /// A point that's on no monitor, for a pointer that's somewhere else.
 const NOWHERE: (i32, i32) = (-100_000, -100_000);
 /// The timer that steps a script (see [`Script`]). An overlay's own timers are numbered from
-/// its window: two to a window.
+/// its window: three to a window.
 const SCRIPT: u32 = 1_000_000;
 
 fn timer_id(window: usize, timer: Timer) -> u32 {
-    window as u32 * 2 + if timer == Timer::Caret { 0 } else { 1 }
+    window as u32 * TIMERS.len() as u32 + TIMERS.iter().position(|t| *t == timer).unwrap_or(0) as u32
 }
+
+const TIMERS: [Timer; 3] = [Timer::Caret, Timer::Tip, Timer::Brush];
 
 /// A capture that ended with nothing to do, as when Prism closes under it.
 fn cancelled() -> Finished {
@@ -280,8 +276,9 @@ fn cancelled() -> Finished {
 struct Open {
     overlays: Vec<Overlay>,
     asked: Vec<Rc<Asked>>,
-    /// The frame composed as the overlay was made hasn't been shown yet.
-    first: Vec<bool>,
+    /// The parts of each overlay's frame its window hasn't been given yet: all of it at first,
+    /// composed as the overlay was made.
+    unshown: Vec<Vec<IRect>>,
     inbox: mpsc::Receiver<Note>,
     finished: Rc<Cell<Option<Finished>>>,
     /// The window the pointer was last in: keys go to its overlay.
@@ -295,6 +292,7 @@ struct Open {
 
 fn shape(cursor: Cursor) -> surface::Cursor {
     match cursor {
+        Cursor::Arrow => surface::Cursor::Arrow,
         Cursor::Cross => surface::Cursor::Cross,
         Cursor::Hand => surface::Cursor::Hand,
         Cursor::Move => surface::Cursor::Move,
@@ -492,9 +490,9 @@ impl surface::Handler for Open {
             }
             Event::Timer(SCRIPT) => self.step_script(session),
             Event::Timer(id) => {
-                let at = (id / 2) as usize;
+                let (at, timer) = (id as usize / TIMERS.len(), TIMERS[id as usize % TIMERS.len()]);
                 if at < self.overlays.len() {
-                    self.overlays[at].on_timer(if id % 2 == 0 { Timer::Caret } else { Timer::Tip });
+                    self.overlays[at].on_timer(timer);
                     self.after(session, at);
                 }
             }
@@ -522,21 +520,17 @@ impl surface::Handler for Open {
                 continue;
             }
             let overlay = &mut self.overlays[at];
-            if self.first[at] {
-                // Composed whole as the overlay was made: shown as it is.
-                let all = overlay.bounds();
-                self.first[at] = !overlay.back().is_some_and(|back| session.show(at, back, all));
+            if self.asked[at].paint.take() {
+                gather(&mut self.unshown[at], &overlay.paint());
+            }
+            if self.unshown[at].is_empty() {
                 continue;
             }
-            let Some(dirty) = self.asked[at].dirty.take() else { continue };
-            overlay.paint(dirty);
-            if overlay.back().is_some_and(|back| session.show(at, back, dirty)) {
+            // If it isn't taken this time, it's still to be shown.
+            if overlay.back().is_some_and(|back| session.show(at, back, &self.unshown[at])) {
+                self.unshown[at].clear();
                 overlay.painted();
                 self.after(session, at);
-            } else {
-                // Not taken this time: it's still to be shown.
-                let asked = &self.asked[at];
-                asked.dirty.set(Some(asked.dirty.get().map_or(dirty, |more| more.union(&dirty))));
             }
         }
     }
@@ -638,13 +632,13 @@ impl Open {
 fn offscreen(base: Image, scale: f32, windows: Vec<IRect>) -> Overlay {
     let (w, h) = (base.w, base.h);
     let setup = Setup {
-        host: Window { scale, motion: false, asked: None },
+        host: Window { motion: false, asked: None },
         text: PangoText::new(),
         back: vec![0u8; w as usize * h as usize * 4],
         origin: (0, 0),
         size: (w, h),
         base: Some(base),
-        monitors: vec![IRect::new(0, 0, w as i32, h as i32)],
+        monitors: vec![prism_overlay::Monitor { rect: IRect::new(0, 0, w as i32, h as i32), scale }],
         windows,
         mouse: (w as i32 / 3, h as i32 / 3),
     };

@@ -168,7 +168,8 @@ fn surface_demo(mtm: MainThreadMarker, seconds: Option<f64>) -> i32 {
         })
         .collect();
     for (display, shot) in displays.iter().zip(shots) {
-        let dim = shot.dimmed(110);
+        let mut dim = prism_core::Image::new(shot.w, shot.h);
+        prism_core::image::lay(&shot.data, &mut dim.data, shot.w, shot.bounds(), 110);
         let frame = Rc::new(RefCell::new(dim.clone()));
         let lit = RefCell::new(IRect::default());
         let slot: Rc<RefCell<Option<Rc<Surface>>>> = Rc::new(RefCell::new(None));
@@ -192,14 +193,14 @@ fn surface_demo(mtm: MainThreadMarker, seconds: Option<f64>) -> i32 {
                     let w = frame.w;
                     prism_core::image::copy_rect(&dim.data, dim.w, before.intersect(&dim.bounds()), &mut frame.data, w, before.x.max(0), before.y.max(0));
                     prism_core::image::copy_rect(&shot.data, shot.w, now.intersect(&shot.bounds()), &mut frame.data, w, now.x.max(0), now.y.max(0));
-                    surface.present(&frame.data, before.union(&now));
+                    surface.present(&frame.data, &[before, now]);
                 }
                 _ => {}
             }
         });
         let Some(surface) = made.map(Rc::new) else { return 2 };
         *slot.borrow_mut() = Some(surface.clone());
-        surface.present(&frame.borrow().data, IRect::new(0, 0, display.pixels.w, display.pixels.h));
+        surface.present(&frame.borrow().data, &[IRect::new(0, 0, display.pixels.w, display.pixels.h)]);
         surface.show();
         DEMO.with(|demo| demo.borrow_mut().push(surface));
     }

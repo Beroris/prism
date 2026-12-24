@@ -19,10 +19,10 @@
 //!    `on_double_click`, `on_right_click`, `on_wheel`, `on_key`, `on_char`, `on_modifier`,
 //!    `on_timer`, `on_frame`, `on_pointer_lost`. After each, it sets the pointer to
 //!    [`Overlay::cursor`].
-//! 3. Shows frames. An ordinary window is asked to paint through [`Host::invalidate`]: the host
-//!    then calls [`Overlay::paint`] for the part to be painted, shows that part of the back
-//!    buffer, and calls [`Overlay::painted`]. A see-through window is handed each frame as
-//!    it's made, through [`Host::present`].
+//! 3. Shows frames. An ordinary window is asked to paint through [`Host::request_paint`]: when
+//!    the system is ready for a frame the host calls [`Overlay::paint`], which says what parts
+//!    of the back buffer changed, shows those, and calls [`Overlay::painted`]. A see-through
+//!    window is handed each frame as it's made, through [`Host::present`].
 //! 4. After every call into the overlay, asks [`Overlay::take_finished`]. Once that gives a
 //!    [`Finished`], the capture is over: the host closes its window first, then copies, saves
 //!    or reads the text, as the [`Outcome`] says, and remembers the tool and style for next time.
@@ -31,7 +31,10 @@
 //! no window at all, for checking a host's text and pixels against another system's.
 
 pub mod a11y;
+pub mod damage;
 pub mod overlay;
+#[cfg(test)]
+mod testing;
 pub mod ui;
 
 pub use overlay::{Finished, Mode, Options, Outcome, Overlay, Setup};
@@ -62,6 +65,15 @@ impl Back for Vec<u8> {
     fn pixels(&mut self) -> &mut [u8] {
         self
     }
+}
+
+/// A monitor an overlay covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Monitor {
+    /// Where it is, in the overlay's own pixels.
+    pub rect: IRect,
+    /// How much bigger than 96 dots an inch the interface is drawn on it: 1.0, 1.5, 2.0 and so on.
+    pub scale: f32,
 }
 
 /// The keys held down along with a key press or a click.
@@ -98,11 +110,15 @@ pub enum Timer {
     Caret,
     /// The delay before a button's tooltip shows.
     Tip,
+    /// How long the size of the brush shows by the pointer after it changes.
+    Brush,
 }
 
 /// The pointer's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cursor {
+    /// The ordinary one, over a part of the toolbar where a click does nothing.
+    Arrow,
     Cross,
     Hand,
     Move,
@@ -122,8 +138,7 @@ pub enum Cursor {
 /// to stand it: it never has a drag or anything else half done when it calls the host.
 ///
 /// Points and rectangles given to a host are on the screen, in pixels, except the parts of a
-/// frame to show (`invalidate` and `present`), which are in the overlay's own pixels: those
-/// are the window's too.
+/// frame to show (`present`), which are in the overlay's own pixels: those are the window's too.
 pub trait Host {
     type Text: Text;
     type Back: Back;
@@ -131,10 +146,6 @@ pub trait Host {
     /// Whether there's a window at all. There's none for an overlay made only for a picture of
     /// it, or for a test: nothing is asked of the window then, and nothing waits on it.
     fn shown(&self) -> bool;
-
-    /// How much bigger than 96 dots an inch the interface is drawn around this point of the
-    /// screen: 1.0, 1.5, 2.0 and so on.
-    fn scale_at(&self, x: i32, y: i32) -> f32;
 
     /// The keys held down right now.
     fn mods(&self) -> Mods;
@@ -144,14 +155,13 @@ pub trait Host {
         true
     }
 
-    /// An ordinary window: `dirty` has changed, so ask the system for it to be painted. The
-    /// host then calls [`Overlay::paint`], shows that part of the back buffer, and calls
-    /// [`Overlay::painted`].
-    fn invalidate(&self, dirty: IRect);
+    /// An ordinary window: something changed, so call [`Overlay::paint`] when the system is
+    /// next ready for a frame. Asked for many times before that, one paint shows it all.
+    fn request_paint(&self);
 
     /// A see-through window, which is used while the screen is still live and isn't asked to
-    /// paint: show `dirty` of the back buffer now. Returns whether the system took it.
-    fn present(&self, back: &Self::Back, dirty: IRect) -> bool;
+    /// paint: show the parts `dirty` of the back buffer now. Returns whether the system took it.
+    fn present(&self, back: &Self::Back, dirty: &[IRect]) -> bool;
 
     fn start_timer(&self, timer: Timer, ms: u32);
     fn stop_timer(&self, timer: Timer);

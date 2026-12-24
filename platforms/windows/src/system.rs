@@ -354,7 +354,7 @@ pub fn accent(choice: prism_core::settings::Accent, dark: bool) -> prism_core::R
 /// `c`, lightened on dark or deepened on light until small text in it reads on Prism's
 /// background (4.5:1). The accent colours notes and hints as well as fills.
 fn readable(c: prism_core::Rgba, dark: bool) -> prism_core::Rgba {
-    let (bg, toward) = if dark { (prism_core::Rgba::rgb(0x1B, 0x1B, 0x1D), 255.0) } else { (prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF), 0.0) };
+    let (bg, toward) = if dark { (prism_core::Rgba::rgb(0x1C, 0x1C, 0x1C), 255.0) } else { (prism_core::Rgba::rgb(0xFF, 0xFF, 0xFF), 0.0) };
     let contrast = |a: prism_core::Rgba| {
         let (x, y) = (luminance(a), luminance(bg));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
@@ -369,7 +369,7 @@ fn readable(c: prism_core::Rgba, dark: bool) -> prism_core::Rgba {
 
 /// Near black or white, whichever has more contrast on `c`: a pale Windows accent needs dark text.
 pub fn on_accent(c: prism_core::Rgba) -> prism_core::Rgba {
-    let dark = prism_core::Rgba::rgb(0x18, 0x18, 0x1B);
+    let dark = prism_core::Rgba::rgb(0x18, 0x18, 0x18);
     let l = luminance(c);
     let on_white = 1.05 / (l + 0.05);
     let on_dark = (l + 0.05) / (luminance(dark) + 0.05);

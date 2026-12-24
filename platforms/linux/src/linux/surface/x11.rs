@@ -220,7 +220,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
     let (wake_read, wake_write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK).map_err(|e| e.to_string())?;
     let at = conn.query_pointer(root.root).ok().and_then(|c| c.reply().ok()).map(|p| (0, p.root_x as i32 - all.x, p.root_y as i32 - all.y));
     let cursors = x11rb::resource_manager::new_from_default(&conn).ok().and_then(|db| x11rb::cursor::Handle::new(&conn, screen, &db).ok()?.reply().ok());
-    let info = WindowInfo { rect: all, scale: monitors[0].scale, monitors: monitors.iter().map(|m| m.rect.offset(-all.x, -all.y)).collect() };
+    let info = WindowInfo { rect: all, scale: monitors[0].scale, monitors: monitors.iter().map(|m| prism_overlay::Monitor { rect: m.rect.offset(-all.x, -all.y), scale: m.scale }).collect() };
     let mut x = X {
         keyboard: Keyboard::new(&conn, root.root),
         conn,
@@ -466,16 +466,15 @@ impl Session for X {
         window == 0
     }
 
-    fn show(&mut self, window: usize, pixels: &[u8], dirty: IRect) -> bool {
+    fn show(&mut self, window: usize, pixels: &[u8], dirty: &[IRect]) -> bool {
         if window != 0 || pixels.len() != self.pixels.len {
             return false;
         }
-        let dirty = dirty.intersect(&IRect::new(0, 0, self.size.0, self.size.1));
-        let row = dirty.w.max(0) as usize * 4;
-        for y in dirty.y..dirty.bottom() {
-            let at = (y as usize * self.size.0 as usize + dirty.x as usize) * 4;
-            // Inside both: `dirty` is inside the window, and both are the window's size.
-            unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr().add(at), self.pixels.map.add(at), row) };
+        let whole = IRect::new(0, 0, self.size.0, self.size.1);
+        let dirty: Vec<IRect> = dirty.iter().map(|r| r.intersect(&whole)).filter(|r| !r.is_empty()).collect();
+        for area in &dirty {
+            // Inside both: each area is inside the window, and both are the window's size.
+            unsafe { super::copy_area(pixels.as_ptr(), self.pixels.map, self.size.0, area) };
         }
         self.drawn = true;
         if self.hidden {
@@ -485,7 +484,7 @@ impl Session for X {
         if !self.mapped {
             self.map();
         }
-        self.put(dirty);
+        dirty.into_iter().for_each(|area| self.put(area));
         true
     }
 

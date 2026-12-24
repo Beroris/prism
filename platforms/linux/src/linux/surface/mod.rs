@@ -45,7 +45,7 @@ pub struct WindowInfo {
     /// How much bigger than 96 dots an inch the interface is drawn on it.
     pub scale: f32,
     /// The monitors it covers, from its own top-left corner.
-    pub monitors: Vec<IRect>,
+    pub monitors: Vec<prism_overlay::Monitor>,
 }
 
 /// The keys held down along with a key or a click.
@@ -130,10 +130,10 @@ pub trait Session {
     /// last one, which keeps drawing in step with the screen.
     fn ready(&self, window: usize) -> bool;
 
-    /// Show `dirty` of `pixels`: BGRA, premultiplied, top-down, the size of the window. The
-    /// rest of the window stays as it was last shown. Returns whether it was taken; if not, try
+    /// Show the parts `dirty` of `pixels`: BGRA, premultiplied, top-down, the size of the window.
+    /// The rest of the window stays as it was last shown. Returns whether it was taken; if not, try
     /// again at the next [`Handler::idle`].
-    fn show(&mut self, window: usize, pixels: &[u8], dirty: IRect) -> bool;
+    fn show(&mut self, window: usize, pixels: &[u8], dirty: &[IRect]) -> bool;
 
     fn set_cursor(&mut self, cursor: Cursor);
 
@@ -192,6 +192,19 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         Display::Wayland => wayland::run(monitors, options, make),
         Display::X11 => x11::run(monitors, options, make),
         Display::None => Err("there's no display".into()),
+    }
+}
+
+/// Copy the part `area` of one picture into the same place in another. Both are `width` pixels
+/// across, at four bytes a pixel.
+///
+/// # Safety
+/// Both must be long enough to hold all of `area`, which must have no negative corner.
+unsafe fn copy_area(from: *const u8, to: *mut u8, width: i32, area: &IRect) {
+    let row = area.w.max(0) as usize * 4;
+    for y in area.y..area.bottom() {
+        let at = (y as usize * width as usize + area.x as usize) * 4;
+        unsafe { std::ptr::copy_nonoverlapping(from.add(at), to.add(at), row) };
     }
 }
 
@@ -296,7 +309,7 @@ pub fn selftest(ms: u64) -> i32 {
             for window in 0..self.pictures.len() {
                 if !self.drawn[window] && session.ready(window) {
                     let all = IRect::new(0, 0, session.windows()[window].rect.w, session.windows()[window].rect.h);
-                    self.drawn[window] = session.show(window, &self.pictures[window], all);
+                    self.drawn[window] = session.show(window, &self.pictures[window], &[all]);
                 }
             }
             if !self.said && self.drawn.iter().all(|d| *d) {

@@ -26,6 +26,7 @@ type Overlay = prism_overlay::Overlay<Window>;
 
 const CARET_TIMER: u32 = 1;
 const TIP_TIMER: u32 = 2;
+const BRUSH_TIMER: u32 = 3;
 /// How far two fingers travel on a trackpad for one step of the size, in points. A wheel's
 /// notch is one step whatever it reports.
 const TRACKPAD_STEP: f32 = 28.0;
@@ -36,6 +37,7 @@ fn timer_id(timer: Timer) -> u32 {
     match timer {
         Timer::Caret => CARET_TIMER,
         Timer::Tip => TIP_TIMER,
+        Timer::Brush => BRUSH_TIMER,
     }
 }
 
@@ -98,11 +100,6 @@ impl Host for Window {
         self.surface.is_some()
     }
 
-    /// Everything is in device pixels, so this is the display's own scale: 2 on Retina.
-    fn scale_at(&self, _x: i32, _y: i32) -> f32 {
-        self.display.scale
-    }
-
     fn mods(&self) -> Mods {
         let held = MODS.get();
         Mods { shift: held.shift, ctrl: held.cmd, alt: held.alt }
@@ -113,13 +110,13 @@ impl Host for Window {
         self.shown() && !surface::reduce_motion()
     }
 
-    fn invalidate(&self, dirty: IRect) {
+    fn request_paint(&self) {
         if let Some(surface) = &self.surface {
-            surface.invalidate(dirty);
+            surface.request_paint();
         }
     }
 
-    fn present(&self, back: &Vec<u8>, dirty: IRect) -> bool {
+    fn present(&self, back: &Vec<u8>, dirty: &[IRect]) -> bool {
         self.surface.as_ref().is_some_and(|surface| surface.present(back, dirty))
     }
 
@@ -228,6 +225,12 @@ pub fn bring_forward() {
     }
 }
 
+/// The one monitor each overlay covers. Everything is in device pixels, so the interface is drawn
+/// at the display's own scale: 2 on Retina.
+fn whole_display(display: &Display) -> Vec<prism_overlay::Monitor> {
+    vec![prism_overlay::Monitor { rect: IRect::new(0, 0, display.pixels.w, display.pixels.h), scale: display.scale }]
+}
+
 /// The windows a click on `display` can pick, front to back, in its own pixels and clipped to it.
 fn windows_on(display: &Display) -> Vec<IRect> {
     let whole = IRect::new(0, 0, display.pixels.w, display.pixels.h);
@@ -282,7 +285,7 @@ pub fn open(options: &dyn Fn() -> Options, done: fn(Finished)) -> Result<(), cap
             origin: (display.pixels.x, display.pixels.y),
             size: (w, h),
             base,
-            monitors: vec![IRect::new(0, 0, w as i32, h as i32)],
+            monitors: whole_display(display),
             windows: windows_on(display),
             mouse,
         };
@@ -293,7 +296,7 @@ pub fn open(options: &dyn Fn() -> Options, done: fn(Finished)) -> Result<(), cap
         // flashes. Live, it has been handed to the surface already.
         let overlay = Overlay::new(setup, opts);
         if !live && let Some(back) = overlay.back() {
-            surface.present(back, IRect::new(0, 0, w as i32, h as i32));
+            surface.present(back, &[overlay.bounds()]);
         }
         surface.set_cursor(cursor_of(overlay.cursor()));
         panes.push(Pane { surface, overlay: RefCell::new(Some(overlay)), scrolled: Cell::new(0.0), pointer: Cell::new(mouse) });
@@ -320,6 +323,7 @@ pub fn open(options: &dyn Fn() -> Options, done: fn(Finished)) -> Result<(), cap
 
 fn cursor_of(cursor: Cursor) -> surface::Cursor {
     match cursor {
+        Cursor::Arrow => surface::Cursor::Arrow,
         Cursor::Cross => surface::Cursor::Cross,
         Cursor::Hand => surface::Cursor::Hand,
         Cursor::Move => surface::Cursor::Move,
@@ -366,16 +370,17 @@ fn handle(index: usize, event: surface::Event) {
     let Ok(mut slot) = pane.overlay.try_borrow_mut() else { return };
     let Some(ov) = slot.as_mut() else { return };
     match event {
-        Event::Paint(dirty) => {
-            ov.paint(dirty);
+        Event::Paint => {
+            let changed = ov.paint();
             if let Some(back) = ov.back() {
-                pane.surface.present(back, dirty);
+                pane.surface.present(back, &changed);
             }
             ov.painted();
         }
         Event::Frame => ov.on_frame(),
         Event::Timer(CARET_TIMER) => ov.on_timer(Timer::Caret),
         Event::Timer(TIP_TIMER) => ov.on_timer(Timer::Tip),
+        Event::Timer(BRUSH_TIMER) => ov.on_timer(Timer::Brush),
         Event::Timer(_) => {}
         _ if sidelined => {
             // A key pressed here belongs to the display with the region: hand the keyboard back.
@@ -532,7 +537,7 @@ fn offscreen(base: Image, display: &Display) -> Overlay {
         origin: (display.pixels.x, display.pixels.y),
         size: (w, h),
         base: Some(base),
-        monitors: vec![IRect::new(0, 0, w as i32, h as i32)],
+        monitors: whole_display(display),
         windows: windows_on(display),
         mouse: (w as i32 / 3, h as i32 / 3),
     };
