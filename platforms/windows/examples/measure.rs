@@ -4,6 +4,8 @@
 //!
 //! `measure <Prism-…-Portable.exe> [WxH]` times it, on a screen of that size if one is given.
 //! `measure look <Prism-…-Portable.exe> <folder> [WxH]` saves pictures of it in use instead.
+//! `measure opening <Prism-…-Portable.exe>` only opens, copies and saves, in half a minute: on a
+//! busy machine, many short turns of each version tell more than a few long ones.
 //! `measure modes` lists the sizes the screen can have.
 //!
 //! The exe has to be a portable copy in a folder of its own, because its settings are replaced.
@@ -33,11 +35,12 @@ fn main() {
             let _screen = args.get(3).map(|size| Screen::set(size));
             look(Path::new(&args[1]), Path::new(&args[2]));
         }
+        Some("opening") => opening(Path::new(&args[1])),
         Some(exe) => {
             let _screen = args.get(1).map(|size| Screen::set(size));
             measure(Path::new(exe));
         }
-        None => println!("measure <Prism-Portable.exe> [WxH] | look <exe> <folder> [WxH] | modes"),
+        None => println!("measure <Prism-Portable.exe> [WxH] | look <exe> <folder> [WxH] | opening <exe> | modes"),
     }
 }
 
@@ -486,6 +489,19 @@ fn measure(exe: &Path) {
     }
     rest(5_000);
     prism.say_memory("5 s after 50 more captures");
+}
+
+fn opening(exe: &Path) {
+    let (w, h) = screen_size();
+    backdrop();
+    go(w / 2, h / 2);
+    let prism = Prism::start(exe);
+    rest(1_500);
+    let (windows, seen): (Vec<_>, Vec<_>) = (0..15).map(|_| (prism.open(), prism.close()).0).unzip();
+    say("shortcut to overlay window", windows);
+    say("shortcut to overlay seen", seen);
+    say("Enter to ready to paste", (0..8).map(|_| (prism.copy(), rest(300)).0).collect());
+    say("Ctrl+S to file written", (0..8).map(|_| (prism.save(), rest(300)).0).collect());
 }
 
 fn look(exe: &Path, out: &Path) {
