@@ -62,17 +62,17 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 | Capture the screen under the pointer | ⇧⌘1 | Ctrl+Alt+Shift+S |
 | Copy text from a region | ⌃⌥T | Ctrl+Alt+Shift+T |
 | The last region again / ready to mark up | ⌃⌥O / ⌃⌥⇧O | Ctrl+Alt+O / Ctrl+Alt+Shift+O |
-| Taking the screen | ScreenCaptureKit. macOS asks once for the Screen Recording permission, and the welcome takes you to it. | Straight from the X server on X11. On Wayland, through the desktop's screenshot portal, which took about 0.6 s on GNOME. |
+| Taking the screen | ScreenCaptureKit. macOS asks once for the Screen Recording permission, and the welcome takes you to it. | Straight from the X server on X11. On Wayland, through the desktop's screenshot portal, which took about 0.6 s on GNOME and 0.3 s on Sway. |
 | Clicking a window to take it | Yes | On X11. Wayland doesn't tell an app where other windows are, so a click takes the monitor. |
 | Live capture | Yes | Not yet: the screen is always frozen |
-| Copy text (OCR) | Built in, through Vision. The first read after Prism starts took 13 to 23 s on the Mac it was measured on, and about a tenth of a second after that. | Needs Tesseract (`tesseract-ocr`) installed. Without it, Prism says so and gives the command. |
+| Copy text (OCR) | Built in, through Vision. The first read after installing or updating Prism took up to 26 s on the Mac it was measured on, while macOS got its model ready, and about a third of a second after that. | Needs Tesseract (`tesseract-ocr`) installed. Without it, Prism says so and gives the command. |
 | Shortcuts | Work everywhere | Work everywhere on X11. On Wayland they go through the desktop's global shortcuts portal, which GNOME offers only to an installed copy, and it asks you to confirm them once. A copy run from a folder shows the commands to bind by hand instead. |
 | Where it sits | The menu bar | The tray. GNOME needs the AppIndicator extension for that, which Ubuntu turns on. |
 | Settings are kept in | `~/Library/Application Support/Prism` | `~/.config/prism` |
 
 Not there on either yet: the update check, the importer for other screenshot apps' settings, a portable copy that keeps its settings beside itself, and anything said to a screen reader by the capture toolbar. Replace Snipping Tool is a Windows matter and has no counterpart.
 
-Neither has been used day to day by anyone yet, and neither has taken a capture from a real key press: they were checked by tests and by scripted captures. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
+Neither has been used day to day by anyone yet. The Linux app has been worked with a mouse and keyboard on Xfce (X11) and Sway (Wayland). The macOS app has only been checked by tests and scripted captures, never by a real key press. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
 
 ## Install
 
@@ -100,7 +100,7 @@ sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>.dmg to 
 sh scripts/package-linux.sh   # dist/: a .deb, and a .tar.gz with an install.sh inside
 ```
 
-On a Mac, the app isn't signed with a Developer ID, so the first time, right-click it and choose **Open**. It lives in the menu bar, with no Dock icon.
+An app you build on your own Mac opens like any other. One that was downloaded or sent to you doesn't, because it isn't signed with a Developer ID: macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. After an update, macOS may ask for the Screen Recording permission again. Prism lives in the menu bar, with no Dock icon.
 
 On Debian or Ubuntu, `sudo apt install ./dist/prism_<version>_amd64.deb`. Anywhere else, unpack the `.tar.gz` and run `./install.sh`, which puts Prism in `~/.local` without root; `./install.sh --uninstall` takes it out again and leaves your settings. The program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
 

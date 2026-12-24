@@ -57,18 +57,26 @@ In no promised order:
 
 ## macOS and Linux
 
-Both apps were built in December 2026, each on one machine, with nobody at the keyboard: the Mac's screen was locked, and nothing could press keys or click on the Linux laptop. So what follows separates what was seen to work from what is only written.
+Both apps were built in December 2026. The Mac's screen was locked throughout, with nobody at the keyboard. The Linux app was first run on a laptop where nothing could press keys or click, and later in a virtual machine worked with a mouse and keyboard. So what follows separates what was seen to work from what is only written.
 
 ### What was checked
 
 On macOS (one Apple silicon MacBook):
 
 - The tests, and Clippy with warnings as errors.
-- A whole capture, driven by events handed to Prism's own windows: dragging a region, drawing, typing, undo, copy, save, Save As, live capture and copying text.
+- A whole capture, driven by events handed to Prism's own windows: dragging a region, drawing, typing, undo, copy, save, Save As, live capture and copying text. The last time, over a stand-in picture in place of the screen.
 - Settings, by using its controls and reading the settings file back.
 - Packaging: one app for Apple silicon and Intel, signed ad hoc, and a disk image.
 
-On Linux (one laptop: Ubuntu 26.04, GNOME on Wayland, one monitor at 1.33 scale):
+On Linux, in a virtual machine (Ubuntu 26.04), with mouse and key events sent through the X server:
+
+- Xfce on X11, at normal scale and at 2×, with one monitor and with the screen split in two: the shortcuts, dragging a region (also across both monitors), clicking a window, drawing, typing, undo, copy, save, Save As, the whole screen, the last region, and copying text.
+- Sway on Wayland, with two monitors, one at 2×: a region on each, drawing, typing, copy and paste into another Wayland app, save, the whole screen and copying text. The shortcuts were bound in Sway's own settings, since it has no portal for them.
+- Settings: recording shortcuts, being told of one used twice or one that would get in the way of typing, and large text.
+- Installing the `.deb` with its dependencies and removing it, the archive's `install.sh` both ways, and starting at sign-in after a real sign-in.
+- The notification, with its thumbnail.
+
+On Linux, earlier, on one laptop (Ubuntu 26.04, GNOME on Wayland, one monitor at 1.33 scale):
 
 - The tests, and Clippy with warnings as errors.
 - On Wayland, a scripted capture through the app's real event path: choosing a region, drawing, typing in Geist, undo and redo, copy (the picture stayed on the clipboard after Prism quit), save and Save As. Also `--screen`, `--last` and `--last-markup`.
@@ -79,15 +87,14 @@ On Linux (one laptop: Ubuntu 26.04, GNOME on Wayland, one monitor at 1.33 scale)
 
 ### What hasn't been checked
 
-- **A real key press or click.** No shortcut has started a capture on either system, and nobody has dragged a region with a real mouse.
+- **A real key press or click on a Mac.** No shortcut has started a capture there, and nobody has dragged a region with a real mouse.
 - **A capture of a desktop somebody was looking at, on macOS.** The Mac's screen was locked throughout, and nobody has walked through the Screen Recording prompt from the welcome.
-- **A real X11 session.** Capturing the screen, grabbing keys and the overlay's grabs have only run under XWayland.
-- **More than one display**, on either. Each display gets its own overlay window on macOS and on Wayland, and that has only run with one.
+- **More than one display on a Mac.** Each display gets its own overlay window there, and that has only run with one.
+- **GNOME since the first round.** The drawing, the clipboard and how the overlay finds its monitors have changed since then.
 - **The Intel half of the Mac app**, Gatekeeper's first-open prompt, and the sign-in item.
-- **Installing the `.deb`**, which needs root.
-- **Other desktops.** KDE, and compositors with layer-shell such as Sway and Hyprland, have code written for them that has never run.
+- **KDE and Hyprland.** KDE has code of its own that has never run. Hyprland should behave as Sway does.
+- **Real Linux hardware with several monitors.** Those in the virtual machine were made up.
 - **Typing with an input method**, in the text tool.
-- **Recording a shortcut** by pressing it in Settings on Linux, and seeing a notification banner there (the call was checked; another banner covered it).
 - **Screen readers.** Settings and the welcome are native windows. The capture toolbar says nothing to VoiceOver or Orca.
 
 ### What they don't do yet
@@ -97,6 +104,8 @@ On Linux (one laptop: Ubuntu 26.04, GNOME on Wayland, one monitor at 1.33 scale)
 - Keep settings beside a portable copy
 - Tell a screen reader about the capture toolbar
 - Live capture on Linux, which would be ScreenCast with PipeWire
+- Keep a copied picture on the clipboard after Prism quits, on compositors such as Sway with no clipboard manager running
+- Fit the toolbar on a monitor narrower than about 650 points, on any system
 - An `.rpm` or an AppImage
 - A Developer ID signature and notarization for the Mac app
 - Go out in a release
