@@ -82,27 +82,32 @@ thread_local! {
     static PAUSES: Cell<u32> = const { Cell::new(0) };
     /// Prism is on its way out: it finishes what it's saving and starts nothing new.
     static QUITTING: Cell<bool> = const { Cell::new(false) };
+    /// A notification says where a capture went as Prism quit, so it's left up.
+    static KEPT_ON_QUITTING: Cell<bool> = const { Cell::new(false) };
+    /// Takes down the overlay's file chooser and goes back to the capture, while one is up.
+    static CHOOSER: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// The notification about the settings file not being writable has been shown since it
     /// last saved.
     static SAVE_FAILURE_SHOWN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Captures being encoded and saved on workers.
-static SAVING: AtomicUsize = AtomicUsize::new(0);
+/// Captures under way: what quitting waits for.
+static UNDERWAY: AtomicUsize = AtomicUsize::new(0);
 
-/// Counted in [`SAVING`] for as long as it's held, however the work ends.
-struct Saving;
+/// Counted in [`UNDERWAY`] for as long as it's held, however the work ends. It's held until
+/// what the work came to has been dealt with on the main thread, so nothing falls in between.
+struct Underway;
 
-impl Saving {
-    fn begin() -> Saving {
-        SAVING.fetch_add(1, Ordering::SeqCst);
-        Saving
+impl Underway {
+    fn begin() -> Underway {
+        UNDERWAY.fetch_add(1, Ordering::SeqCst);
+        Underway
     }
 }
 
-impl Drop for Saving {
+impl Drop for Underway {
     fn drop(&mut self) {
-        SAVING.fetch_sub(1, Ordering::SeqCst);
+        UNDERWAY.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -389,30 +394,27 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
     QUITTING.set(true);
     overlay::close();
     settings_ui::close();
-    finish_saving(&main_loop.context());
+    finish_captures(&main_loop.context());
     if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
         app.shortcuts.release();
         if let Some(tray) = app.tray {
             tray.remove();
         }
     }
-    notify::close();
+    if !KEPT_ON_QUITTING.get() {
+        notify::close();
+    }
     ipc::close();
 }
 
-/// See to the captures still being saved, for up to five seconds: quitting straight after a
-/// capture mustn't lose it.
-fn finish_saving(context: &glib::MainContext) {
+/// See the captures still under way through to the end, for up to five seconds: quitting
+/// straight after a capture mustn't lose it.
+fn finish_captures(context: &glib::MainContext) {
     let until = Instant::now() + Duration::from_secs(5);
-    while SAVING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+    while UNDERWAY.load(Ordering::SeqCst) > 0 && Instant::now() < until {
         if !context.iteration(false) {
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-    // A worker that has just finished hands its result back here: copied, or where it went.
-    std::thread::sleep(Duration::from_millis(5));
-    while context.pending() && Instant::now() < until {
-        context.iteration(false);
     }
 }
 
@@ -507,6 +509,11 @@ pub fn run(cmd: Command, token: Option<String>) {
         Command::Screen if !has_to_ask_which_screen() => capture_now(Area::Screen, &s),
         Command::Region | Command::Screen | Command::Text | Command::LastMarkup => {
             if overlay::is_open() {
+                // One capture at a time. If it's off the screen for its file chooser, bring it
+                // back: the chooser may be behind something, or gone without an answer.
+                if let Some(back) = CHOOSER.take() {
+                    back();
+                }
                 return;
             }
             // The last region, if it's still on a screen; otherwise this is an ordinary capture.
@@ -531,7 +538,13 @@ pub fn run(cmd: Command, token: Option<String>) {
                 // The overlay's panels are always dark.
                 accent: look::accent(s.accent, true),
             };
-            overlay::open(opts, token, |ended| on_main(move || overlay_ended(ended)));
+            let underway = Underway::begin();
+            overlay::open(opts, token, |ended| {
+                on_main(move || {
+                    overlay_ended(ended);
+                    drop(underway);
+                })
+            });
         }
         Command::Last => match s.last_region.and_then(still_on_screen) {
             Some(rect) => capture_now(Area::Rect(rect), &s),
@@ -699,10 +712,14 @@ fn write_new(dir: &Path, base: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf,
 }
 
 fn spawn(f: impl FnOnce() -> Job + Send + 'static) {
+    let underway = Underway::begin();
     let started = std::thread::Builder::new().name("prism-job".into()).spawn(move || {
         // A panic is in the crash file by now. Say so here, rather than never answering.
         let job = crash::guard(f).unwrap_or(Job::Crashed);
-        on_main(move || job_done(job));
+        on_main(move || {
+            job_done(job);
+            drop(underway);
+        });
     });
     if started.is_err() {
         notify::show("Couldn't finish the capture", "The system wouldn't start the work. Try again.", None, notify::Click::None, true);
@@ -718,9 +735,7 @@ fn thumbnail(img: &Image) -> Image {
 /// If that can't be done it's saved in a spare folder instead. Only if nowhere takes it does
 /// the capture come back, with the reason.
 fn save_job(img: Image, to: SaveTo) {
-    let saving = Saving::begin();
     spawn(move || {
-        let _saving = saving;
         let thumb = thumbnail(&img);
         let tried = match &to {
             Ok(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -747,13 +762,27 @@ pub fn ask_where_to_save(parent: String, (w, h): (u32, u32), answer: impl FnOnce
         let answer = Rc::new(Cell::new(Some(answer)));
         let chosen = answer.clone();
         let asked = portal::save_file(&parent, "Save As", &dir, &name, move |path| {
+            CHOOSER.take();
             if let Some(answer) = chosen.take() {
                 answer(path);
             }
         });
-        if !asked && let Some(answer) = answer.take() {
-            util::log("Save As needs the desktop's file chooser (xdg-desktop-portal), and there's none");
-            answer(None);
+        match asked {
+            Some(pending) => {
+                let back = move || {
+                    pending.cancel();
+                    if let Some(answer) = answer.take() {
+                        answer(None);
+                    }
+                };
+                CHOOSER.set(Some(Box::new(back)));
+            }
+            None => {
+                util::log("Save As needs the desktop's file chooser (xdg-desktop-portal), and there's none");
+                if let Some(answer) = answer.take() {
+                    answer(None);
+                }
+            }
         }
     });
 }
@@ -770,13 +799,23 @@ fn save_elsewhere(img: Rc<Image>) {
             None => offer_to_save_elsewhere("Not saved yet \u{00B7} click to choose where", "The capture is kept while this is showing.", img),
         })
     });
-    if !asked {
+    if asked.is_none() {
         offer_to_save_elsewhere("Not saved yet", "This desktop has no file chooser to ask with. Set another folder in Settings, then capture again.", kept);
     }
 }
 
 fn offer_to_save_elsewhere(title: &str, body: &str, img: Rc<Image>) {
     let thumb = thumbnail(&img);
+    if QUITTING.get() {
+        // Nobody will be here to choose: keep it where it can be found.
+        let pattern = with(|a| a.settings.file_name.clone()).unwrap_or_else(|| Settings::default().file_name);
+        let kept = prism_core::image::encode_png(&img).and_then(|png| save_or_keep(&png, (img.w, img.h), &Err((util::spare_dir(), pattern)), Vec::new));
+        if let Ok(Kept { path, .. }) = kept {
+            notify::show("Saved as Prism quit", &format!("{body} It's in {}.", path.display()), Some(&thumb), notify::Click::None, true);
+            KEPT_ON_QUITTING.set(true);
+        }
+        return;
+    }
     notify::show(title, body, Some(&thumb), notify::Click::Run("Choose where", Box::new(move || save_elsewhere(img))), true);
 }
 
@@ -817,9 +856,7 @@ fn finish(done: Finished) {
 
 /// Encode once on a worker; the PNG goes on the clipboard and, if asked, to a file.
 fn copy_job(img: Image, save: bool, dir: PathBuf, pattern: String) {
-    let saving = Saving::begin();
     spawn(move || {
-        let _saving = saving;
         let png = prism_core::image::encode_png(&img);
         let saved = save.then(|| match &png {
             Ok(png) => save_or_keep(png, (img.w, img.h), &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
@@ -864,7 +901,7 @@ fn job_done(job: Job) {
         Job::CopyReady { img, png, thumb, saved } => {
             let ok = clipboard::set_image(&img, png.as_deref());
             match (ok, saved) {
-                (false, None) => offer_to_save_elsewhere("Couldn't copy \u{00B7} click to save it instead", "The clipboard isn't answering. The capture is kept while this is showing.", Rc::new(img)),
+                (false, None) => offer_to_save_elsewhere("Couldn't copy \u{00B7} click to save it instead", "The clipboard isn't answering.", Rc::new(img)),
                 (false, Some(Err(e))) => offer_to_save_elsewhere("Couldn't copy or save \u{00B7} click to choose where", &e, Rc::new(img)),
                 (false, Some(Ok(Kept { path, instead_of }))) => {
                     let body = instead_of.unwrap_or_else(|| "The clipboard isn't answering.".into());

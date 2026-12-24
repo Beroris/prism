@@ -12,7 +12,7 @@ use prism_core::{IRect, Image, naming};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 const HK_REGION: u32 = 1;
 const HK_SCREEN: u32 = 2;
@@ -83,6 +83,10 @@ thread_local! {
     /// The settings window is listening for a new shortcut, so Prism's own are let go until
     /// it's done. Otherwise pressing one there would start a capture.
     static PAUSED: Cell<bool> = const { Cell::new(false) };
+    /// Prism is on its way out: it finishes the captures under way and starts nothing new.
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
+    /// It has waited for them for as long as it will.
+    static WAITED_ENOUGH: Cell<bool> = const { Cell::new(false) };
     /// The popup about the settings file not being writable has been shown since it last saved.
     static SAVE_FAILURE_SHOWN: Cell<bool> = const { Cell::new(false) };
     /// Counts the reads of text: one that's still the latest a second after it began gets a
@@ -93,22 +97,23 @@ thread_local! {
     static WAITING: Cell<Option<Command>> = const { Cell::new(None) };
 }
 
-/// Captures being encoded and saved on workers.
-static SAVING: AtomicUsize = AtomicUsize::new(0);
+/// Captures under way: what quitting waits for.
+static UNDERWAY: AtomicUsize = AtomicUsize::new(0);
 
-/// Counted in [`SAVING`] for as long as it's held, however the work ends.
-struct Saving;
+/// Counted in [`UNDERWAY`] for as long as it's held, however the work ends. It's held until
+/// what the work came to has been dealt with on the main thread, so nothing falls in between.
+struct Underway;
 
-impl Saving {
-    fn begin() -> Saving {
-        SAVING.fetch_add(1, Ordering::SeqCst);
-        Saving
+impl Underway {
+    fn begin() -> Underway {
+        UNDERWAY.fetch_add(1, Ordering::SeqCst);
+        Underway
     }
 }
 
-impl Drop for Saving {
+impl Drop for Underway {
     fn drop(&mut self) {
-        SAVING.fetch_sub(1, Ordering::SeqCst);
+        UNDERWAY.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -362,33 +367,36 @@ pub fn start(first_command: Option<Command>, background: bool) {
     }
 }
 
-/// Prism is quitting: let go of what the system holds for it. A capture still being written to
-/// disk gets up to five seconds more, since quitting mustn't lose it.
+/// Prism is quitting: let go of what the system holds for it.
 pub fn stop() {
     overlay::close();
     release_all();
     toast::close();
     menubar::remove();
-    let until = Instant::now() + Duration::from_secs(5);
-    while SAVING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
-/// Quit, once the captures still being worked on are done: copied as well as saved, which needs
-/// the run loop going. Up to five seconds, looking every twentieth of one.
-fn quit(looks: u32) {
-    let busy = SAVING.load(Ordering::SeqCst) > 0;
-    if busy && looks < 100 {
-        return util::after(0.05, move || quit(looks + 1));
+/// Whether Prism can quit this moment, with no capture still being copied, saved or read. From
+/// here on nothing new is started.
+pub fn ready_to_quit() -> bool {
+    QUITTING.set(true);
+    WAITED_ENOUGH.get() || UNDERWAY.load(Ordering::SeqCst) == 0
+}
+
+/// Call `then` once Prism can quit, or in five seconds if it still can't. It looks every
+/// twentieth of a second, from a timer, so what's under way has the main thread to finish on.
+pub fn when_ready_to_quit(looks: u32, then: impl FnOnce() + 'static) {
+    if looks >= 100 {
+        WAITED_ENOUGH.set(true);
     }
-    if !busy && looks > 0 && looks < 100 {
-        // Just finished: its result gets here, and to the clipboard, before the next look.
-        return util::after(0.05, || quit(100));
-    }
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
-    }
+    if ready_to_quit() { then() } else { util::after(0.05, move || when_ready_to_quit(looks + 1, then)) }
+}
+
+fn quit() {
+    when_ready_to_quit(0, || {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
+        }
+    });
 }
 
 /// The style and choices a capture opens with, from the settings.
@@ -423,6 +431,9 @@ fn last_region(s: &Settings) -> Option<IRect> {
 }
 
 pub fn run(cmd: Command) {
+    if QUITTING.get() {
+        return;
+    }
     with(|a| a.reload_if_changed());
     let Some(s) = with(|a| a.settings.clone()) else { return };
     if cmd.captures() && overlay::is_open() {
@@ -467,7 +478,7 @@ pub fn run(cmd: Command) {
         },
         Command::Settings => settings_win::open(),
         Command::Welcome => welcome::open(),
-        Command::Quit => quit(0),
+        Command::Quit => quit(),
     }
 }
 
@@ -602,10 +613,14 @@ fn write_new(dir: &Path, base: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf,
 }
 
 fn spawn(f: impl FnOnce() -> Job + Send + 'static) {
+    let underway = Underway::begin();
     let started = std::thread::Builder::new().name("shot-job".into()).spawn(move || {
         // A panic is in the crash file by now. Say so here, rather than never answering.
         let job = super::crash::guard(f).unwrap_or(Job::Crashed);
-        util::on_main(move || super::crash::guarded(move || job_done(job)));
+        util::on_main(move || {
+            super::crash::guarded(move || job_done(job));
+            drop(underway);
+        });
     });
     if started.is_err() {
         toast::show("Couldn\u{2019}t finish the capture", "macOS wouldn\u{2019}t start the work. Try again.", None, None, toast::Click::None);
@@ -631,9 +646,7 @@ fn encode(img: &Image, scale: f32) -> Result<Vec<u8>, String> {
 /// the capture come back, with the reason.
 fn save_job(img: Image, to: SaveTo, near: Option<IRect>) {
     let scale = scale_near(near);
-    let saving = Saving::begin();
     spawn(move || {
-        let _saving = saving;
         let thumb = pixels::thumbnail(&img, THUMB.0, THUMB.1);
         let tried = match &to {
             Ok(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -669,6 +682,14 @@ pub fn save_elsewhere(img: std::rc::Rc<Image>, near: Option<IRect>) {
 }
 
 fn offer_to_save_elsewhere(title: &str, body: &str, img: std::rc::Rc<Image>, near: Option<IRect>) {
+    if QUITTING.get() {
+        // Nobody will be here to choose: keep it where it can be found.
+        let pattern = with(|a| a.settings.file_name.clone()).unwrap_or_else(|| Settings::default().file_name);
+        let folder = util::data_dir_path().join(UNSAVED_FOLDER);
+        let kept = encode(&img, scale_near(near)).and_then(|png| save_or_keep(&png, (img.w, img.h), &Err((folder, pattern)), Vec::new));
+        util::log(&format!("kept as Prism quit: {kept:?}"));
+        return;
+    }
     let thumb = pixels::thumbnail(&img, THUMB.0, THUMB.1);
     toast::show_for(title, body, Some(&thumb), near, toast::Click::SaveElsewhere(img, near), toast::ATTENTION_MS);
 }
@@ -721,9 +742,7 @@ fn finish(done: Finished) {
 /// Encode once on a worker; the PNG goes on the clipboard and, if asked, to a file.
 fn copy_job(img: Image, save: bool, dir: PathBuf, pattern: String, near: Option<IRect>) {
     let scale = scale_near(near);
-    let saving = Saving::begin();
     spawn(move || {
-        let _saving = saving;
         let png = encode(&img, scale);
         let saved = save.then(|| match &png {
             Ok(png) => save_or_keep(png, (img.w, img.h), &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
@@ -758,7 +777,7 @@ fn job_done(job: Job) {
             let ok = clipboard::set_image(png.as_deref(), tiff.as_deref());
             match (ok, saved) {
                 (false, None) => {
-                    let body = "The clipboard wouldn\u{2019}t take the picture. It\u{2019}s kept while this is showing.";
+                    let body = "The clipboard wouldn\u{2019}t take the picture.";
                     offer_to_save_elsewhere("Couldn\u{2019}t copy \u{00B7} click to save it instead", body, std::rc::Rc::new(img), near)
                 }
                 (false, Some(Err(e))) => offer_to_save_elsewhere("Couldn\u{2019}t copy or save \u{00B7} click to choose where", &e, std::rc::Rc::new(img), near),

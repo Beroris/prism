@@ -34,8 +34,8 @@ mod welcome;
 use app::Command;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSString};
 use std::cell::Cell;
 use util::{APP_NAME, BUNDLE_ID, ns};
@@ -133,6 +133,18 @@ define_class!(
         fn did_finish_launching(&self, _note: &NSNotification) {
             let launch = self.ivars();
             crash::guarded(|| app::start(launch.first.take(), launch.background));
+        }
+
+        // Quit from the menu or by Command-Q, or the user signing out: a capture that's still
+        // being copied or saved is finished first.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, sender: &NSApplication) -> NSApplicationTerminateReply {
+            if app::ready_to_quit() {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            let sender = sender.retain();
+            app::when_ready_to_quit(0, move || sender.replyToApplicationShouldTerminate(true));
+            NSApplicationTerminateReply::TerminateLater
         }
 
         #[unsafe(method(applicationWillTerminate:))]

@@ -50,10 +50,13 @@ pub fn version(bus: &gio::DBusConnection, iface: &str) -> Option<u32> {
     dbus::property(bus, DESKTOP, OBJECT, iface, "version")?.get::<u32>()
 }
 
+/// Listening for a request's answer, and for the portal going away before it gives one.
+type Listening = Rc<RefCell<Option<[gio::SignalSubscription; 2]>>>;
+
 /// A request that's been made and not answered yet. Dropped, the answer is still waited for
 /// and handed on: only [`Pending::cancel`] gives it up.
 pub struct Pending {
-    listening: Rc<RefCell<Option<gio::SignalSubscription>>>,
+    listening: Listening,
     bus: gio::DBusConnection,
     path: String,
 }
@@ -75,7 +78,7 @@ pub fn request(bus: &gio::DBusConnection, iface: &str, method: &str, args: impl 
     let token = token();
     let path = format!("{OBJECT}/request/{}/{token}", sender(bus));
     let done: Rc<RefCell<Option<Done>>> = Rc::new(RefCell::new(Some(Box::new(done))));
-    let listening: Rc<RefCell<Option<gio::SignalSubscription>>> = Rc::new(RefCell::new(None));
+    let listening: Listening = Rc::new(RefCell::new(None));
     let answered = {
         let (done, listening) = (done.clone(), listening.clone());
         move |signal: gio::DBusSignalRef| {
@@ -92,8 +95,26 @@ pub fn request(bus: &gio::DBusConnection, iface: &str, method: &str, args: impl 
             });
         }
     };
+    // A portal that crashes or is restarted never answers what it was asked before.
+    let gone = {
+        let (done, listening) = (done.clone(), listening.clone());
+        move |signal: gio::DBusSignalRef| {
+            // The name, who had it, and who has it now.
+            let owner = |at: usize| signal.parameters.child_value(at).get::<String>().unwrap_or_default();
+            if owner(1).is_empty() {
+                return;
+            }
+            let Some(done) = done.borrow_mut().take() else { return };
+            let held = listening.borrow_mut().take();
+            glib::MainContext::ref_thread_default().spawn_local(async move { drop(held) });
+            done(Err(Failure::Failed("the desktop's portal stopped before it answered".into())));
+        }
+    };
     // Listening starts before the call, so an answer that comes at once isn't missed.
-    *listening.borrow_mut() = Some(bus.subscribe_to_signal(Some(DESKTOP), Some("org.freedesktop.portal.Request"), Some("Response"), Some(&path), None, gio::DBusSignalFlags::NONE, answered));
+    *listening.borrow_mut() = Some([
+        bus.subscribe_to_signal(Some(DESKTOP), Some("org.freedesktop.portal.Request"), Some("Response"), Some(&path), None, gio::DBusSignalFlags::NONE, answered),
+        bus.subscribe_to_signal(Some("org.freedesktop.DBus"), Some("org.freedesktop.DBus"), Some("NameOwnerChanged"), Some("/org/freedesktop/DBus"), Some(DESKTOP), gio::DBusSignalFlags::NONE, gone),
+    ]);
     let args = args(&token);
     let failed = {
         let (done, listening) = (done.clone(), listening.clone());
@@ -157,13 +178,11 @@ pub fn request_and_wait(iface: &str, method: &str, args: impl FnOnce(&str) -> Va
 
 /// Ask where to save a file, with the desktop's own file chooser. `parent` names the window
 /// it belongs to ("wayland:…" or "x11:…"), or is empty. `done` gets the file, or `None` if the
-/// user closed the chooser or there's no chooser to show. Returns false if it couldn't be asked.
-pub fn save_file(parent: &str, title: &str, folder: &std::path::Path, name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + 'static) -> bool {
+/// user closed the chooser or there's no chooser to show. `None` if it couldn't be asked.
+pub fn save_file(parent: &str, title: &str, folder: &std::path::Path, name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + 'static) -> Option<Pending> {
     use std::os::unix::ffi::OsStrExt;
-    let Some(bus) = super::dbus::session() else { return false };
-    if version(&bus, "org.freedesktop.portal.FileChooser").is_none() {
-        return false;
-    }
+    let bus = super::dbus::session()?;
+    version(&bus, "org.freedesktop.portal.FileChooser")?;
     // A path goes to the portal as bytes with a zero at the end.
     let mut folder_bytes = folder.as_os_str().as_bytes().to_vec();
     folder_bytes.push(0);
@@ -179,10 +198,9 @@ pub fn save_file(parent: &str, title: &str, folder: &std::path::Path, name: &str
         ]);
         Variant::tuple_from_iter([parent.to_variant(), title.to_variant(), options])
     };
-    request(&bus, "org.freedesktop.portal.FileChooser", "SaveFile", args, move |answer| {
+    Some(request(&bus, "org.freedesktop.portal.FileChooser", "SaveFile", args, move |answer| {
         let chosen = answer.ok().and_then(|results| results.lookup::<Vec<String>>("uris").ok().flatten()).and_then(|uris| uris.into_iter().next()).and_then(|uri| gio::File::for_uri(&uri).path());
         // A name typed without an ending is still a PNG.
         done(chosen.map(|path| if path.extension().is_none() { path.with_extension("png") } else { path }));
-    });
-    true
+    }))
 }
