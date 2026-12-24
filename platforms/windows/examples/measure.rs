@@ -454,7 +454,16 @@ fn measure(exe: &Path) {
     }
     say("mouse move to ink on the screen", lags);
     prism.cost("one long pen stroke", path.by_ref().take(700));
-    let fast: Vec<_> = path.by_ref().take(700).collect();
+    release();
+    // Rubbed out and begun again from the top, or a small screen has no room left for it.
+    chord(&[CTRL, b'Z' as u16]);
+    rest(300);
+    let mut path = scribble(150, 9);
+    let (x, y) = path.next().unwrap();
+    go(x, y);
+    press();
+    let fast: Vec<_> = path.take(700).collect();
+    assert!(!inked(*fast.last().unwrap()), "there's ink there already");
     trace(fast.iter().copied(), Duration::from_millis(1));
     let late = wait(Instant::now(), || inked(*fast.last().unwrap()));
     println!("ink behind the pointer after 700 moves at 1000 a second: {:.1} ms", late.unwrap_or(f64::NAN));
