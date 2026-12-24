@@ -2666,10 +2666,12 @@ fn offscreen(base: Image, origin: (i32, i32)) -> Option<Overlay> {
 /// `--selftest-render` to check the look without taking over the screen.
 pub fn render_offscreen(script: &str) -> Option<Image> {
     let vs = capture::virtual_screen();
-    let base = capture::grab(vs, false)?;
-    let (w, h) = (base.w, base.h);
     let origin = (vs.x, vs.y);
-    let mut ov = offscreen(base, origin)?;
+    draw_scripted(offscreen(capture::grab(vs, false)?, origin)?, script)
+}
+
+fn draw_scripted(mut ov: Overlay, script: &str) -> Option<Image> {
+    let (w, h, origin) = (ov.base.w, ov.base.h, ov.origin);
     let (cx, cy) = (w as i32 / 2, h as i32 / 2);
     match script {
         "hover" => ov.update_hover(),
@@ -2710,8 +2712,10 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
                 _ => P::BelowRight,
             };
             ov.sel = Some(IRect::new(cx - 400, cy - 250, 700, 450));
-            ov.hover_btn = Some(Btn::Tool(Tool::Select));
+            ov.hover_btn = ov.hover_btn.or(Some(Btn::Tool(Tool::Select)));
         }
+        // As it was set up.
+        "chosen-already" => {}
         "text-mode" => {
             ov.mode = Mode::Text;
             ov.update_hover();
@@ -3106,7 +3110,7 @@ mod tests {
         for (i, (x, y)) in path.iter().enumerate().skip(1) {
             ov.on_mouse_move(*x, *y);
             // Every few moves: more than one change can come between two frames.
-            if i % 3 == 0 {
+            if i.is_multiple_of((path.len() / 12).max(3)) {
                 check(ov, &format!("{step}, move {i}"));
             }
         }
@@ -3119,8 +3123,18 @@ mod tests {
         (0..=12).map(|i| (from.0 + (to.0 - from.0) * i / 12, from.1 + (to.1 - from.1) * i / 12)).collect()
     }
 
+    // Two tests rather than one twice as long: they run side by side.
     #[test]
     fn drawing_only_what_changed_shows_the_same_as_drawing_it_all() {
+        a_session(false);
+    }
+
+    #[test]
+    fn drawing_only_what_changed_shows_the_same_with_shapes_filled_in() {
+        a_session(true);
+    }
+
+    fn a_session(fill: bool) {
         let mut ov = over_a_page();
         ov.update_hover();
         check(&mut ov, "opened");
@@ -3132,19 +3146,17 @@ mod tests {
         assert_eq!(ov.sel, Some(IRect::new(180, 150, 721, 491)));
 
         let long: Vec<_> = (0..260).map(|i| (200 + i * 2, 400 + ((i as f32 * 0.11).sin() * 130.0) as i32)).collect();
-        for fill in [false, true] {
-            ov.style.fill = fill;
-            for tool in Tool::ALL.into_iter().filter(|t| !matches!(t, Tool::Select | Tool::Text)) {
-                ov.set_tool(tool);
-                let path = if matches!(tool, Tool::Draw | Tool::Highlighter) { long.clone() } else { line((300, 250), (620, 520)) };
-                drag(&mut ov, &format!("{tool:?}"), &path);
-            }
-            // Out past the region's edge.
-            ov.set_tool(Tool::Ellipse);
-            drag(&mut ov, "past the edge", &line((800, 560), (1100, 790)));
-            ov.set_tool(Tool::Blur);
-            drag(&mut ov, "a blur past the edge", &line((260, 200), (20, 20)));
+        ov.style.fill = fill;
+        for tool in Tool::ALL.into_iter().filter(|t| !matches!(t, Tool::Select | Tool::Text)) {
+            ov.set_tool(tool);
+            let path = if matches!(tool, Tool::Draw | Tool::Highlighter) { long.clone() } else { line((300, 250), (620, 520)) };
+            drag(&mut ov, &format!("{tool:?}"), &path);
         }
+        // Out past the region's edge.
+        ov.set_tool(Tool::Ellipse);
+        drag(&mut ov, "past the edge", &line((800, 560), (1100, 790)));
+        ov.set_tool(Tool::Blur);
+        drag(&mut ov, "a blur past the edge", &line((260, 200), (20, 20)));
 
         ov.set_tool(Tool::Draw);
         ov.on_wheel(120);
@@ -3261,5 +3273,45 @@ mod tests {
         assert_eq!(ov.cursor(), IDC_ARROW, "there's nothing to undo");
         ov.mouse = (toolbar.panel.x + 1, toolbar.panel.y + 1);
         assert_eq!(ov.cursor(), IDC_ARROW, "between buttons");
+    }
+
+    /// Pictures of the overlay in use, over a made-up page rather than the screen:
+    /// `PRISM_PICTURES=<folder> cargo test -p prism-windows pictures_to_look_at -- --ignored`
+    #[test]
+    #[ignore = "only draws pictures, for a person to look at"]
+    fn pictures_to_look_at() {
+        let Some(folder) = std::env::var_os("PRISM_PICTURES").map(std::path::PathBuf::from) else { return };
+        for (scale, w, h) in [(1.0, 1600, 900), (1.5, 2400, 1350)] {
+            for script in ["hover", "selecting", "chosen", "annotated", "palette", "draw", "text-mode", "toolbar-left", "toolbar-below-center", "keys", "brush", "brush-highlighter"] {
+                let mut page = Image::new(w, h);
+                for (i, p) in page.data.chunks_exact_mut(4).enumerate() {
+                    let (x, y) = ((i as u32 % w) as f32 / scale, (i as u32 / w) as f32 / scale);
+                    let card = (x as u32 - x as u32 % 400, y as u32 - y as u32 % 220);
+                    let (cx, cy) = (x - card.0 as f32, y - card.1 as f32);
+                    let words = cx > 40.0 && cx < 360.0 - (cy as u32 / 22 * 47 % 130) as f32 && (60.0..180.0).contains(&cy) && cy % 22.0 < 9.0 && !(cx as u32 / 6 + cy as u32 / 22 * 5).is_multiple_of(8);
+                    let v = if words { 90 } else if (20.0..380.0).contains(&cx) && (30.0..200.0).contains(&cy) { 255 } else { 232 };
+                    p.copy_from_slice(&[v, v, v, 255]);
+                }
+                let mut ov = offscreen(page, (0, 0)).unwrap();
+                ov.monitors = vec![Monitor { rect: ov.bounds, scale }];
+                let at = |n: f32| (n * scale) as i32;
+                ov.windows = vec![WinRect { rect: IRect::new(at(420.0), at(250.0), at(360.0), at(170.0)) }];
+                let mut name = script;
+                if script == "keys" {
+                    name = "toolbar-below-center";
+                    ov.hover_btn = Some(Btn::Undo);
+                }
+                if let Some(tool) = script.strip_prefix("brush") {
+                    name = "chosen-already";
+                    ov.sel = Some(IRect::new(at(300.0), at(200.0), at(700.0), at(450.0)));
+                    ov.mouse = (at(600.0), at(400.0));
+                    ov.tool = if tool.is_empty() { Tool::Draw } else { Tool::Highlighter };
+                    ov.style.width = 9.0;
+                    ov.brush_shown = true;
+                }
+                let picture = draw_scripted(ov, name).unwrap();
+                std::fs::write(folder.join(format!("{script}-{}.png", (scale * 100.0) as i32)), prism_core::image::encode_png(&picture).unwrap()).unwrap();
+            }
+        }
     }
 }
