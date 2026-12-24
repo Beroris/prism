@@ -16,6 +16,7 @@
 
 use super::portal;
 use super::session::{self, Display};
+use glib::prelude::*;
 use prism_core::{IRect, Image};
 
 /// Why the screen couldn't be captured.
@@ -41,9 +42,8 @@ impl Failure {
 fn advise(failure: &Failure, desktops: &[String], name: &str) -> String {
     let on = |desktop: &str| desktops.iter().any(|d| d.eq_ignore_ascii_case(desktop));
     let where_allowed = if on("GNOME") {
-        "You can allow it in Settings, under Apps.".to_string()
-    } else if on("KDE") {
-        "You can allow it in System Settings, under Application Permissions.".to_string()
+        // Where GNOME can ask, Prism has it ask. This is for a copy it doesn't know as Prism.
+        "If this keeps happening, quit Prism and start the installed copy from your apps, so that GNOME can ask you.".to_string()
     } else {
         format!("You can allow it where {name} keeps its app permissions.")
     };
@@ -104,6 +104,86 @@ pub fn windows() -> Vec<IRect> {
         _ => Vec::new(),
     }
 }
+
+/// Whether the session says where windows are, so that clicking one can choose it.
+pub fn knows_windows() -> bool {
+    session::display() != Display::Wayland
+}
+
+const PERMISSIONS: &str = "org.freedesktop.impl.portal.PermissionStore";
+const PERMISSIONS_PATH: &str = "/org/freedesktop/impl/portal/PermissionStore";
+
+/// What GNOME has on record about Prism taking screenshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// It hasn't asked yet. It asks once, and only while the app's own window is in front: any
+    /// other time it refuses without asking, and a shortcut is nearly always pressed in another
+    /// app. So Prism has to open a window to be asked in.
+    NotAsked,
+    Yes,
+    /// It was turned down. GNOME doesn't ask again by itself, and its Settings only have a
+    /// switch for this for sandboxed apps.
+    No,
+    /// Not GNOME, or it doesn't know this copy as Prism, so its answer is kept elsewhere.
+    Unknown,
+}
+
+impl Allowed {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Allowed::NotAsked => "not-asked",
+            Allowed::Yes => "yes",
+            Allowed::No => "no",
+            Allowed::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Allowed {
+        [Allowed::NotAsked, Allowed::Yes, Allowed::No].into_iter().find(|known| known.as_str() == s).unwrap_or(Allowed::Unknown)
+    }
+}
+
+/// For the resident only: it's the one the portals know, and the windows ask it.
+pub fn allowed_by_gnome() -> Allowed {
+    if session::display() != Display::Wayland || !session::is_desktop("GNOME") || !super::hotkey::known_to_portals() {
+        return Allowed::Unknown;
+    }
+    let Some(bus) = super::dbus::session() else { return Allowed::Unknown };
+    let args = ("screenshot", "screenshot").to_variant();
+    match super::dbus::call(&bus, PERMISSIONS, PERMISSIONS_PATH, PERMISSIONS, "Lookup", Some(&args), 2000) {
+        Ok(found) => recorded_answer(&found.child_value(0), super::util::APP_ID),
+        // Nothing is on record for any app until the first has been asked.
+        Err(_) if super::dbus::name_has_owner(&bus, PERMISSIONS) => Allowed::NotAsked,
+        Err(_) => Allowed::Unknown,
+    }
+}
+
+/// From the desktop's record of who may take screenshots: the answer for `app`.
+fn recorded_answer(record: &glib::Variant, app: &str) -> Allowed {
+    let answers: std::collections::HashMap<String, Vec<String>> = record.get().unwrap_or_default();
+    match answers.get(app).and_then(|answer| answer.first()).map(String::as_str) {
+        Some("yes") => Allowed::Yes,
+        Some("no") => Allowed::No,
+        _ => Allowed::NotAsked,
+    }
+}
+
+/// Have the desktop ask whether Prism may take screenshots, by taking one that isn't kept. Only
+/// for when the user has chosen to be asked: if they turned Prism down before, that answer is
+/// taken off the record first, so that the question comes up again and they decide afresh.
+pub fn ask_to_be_allowed() -> Result<(), String> {
+    if allowed_by_gnome() == Allowed::No
+        && let Some(bus) = super::dbus::session()
+    {
+        let args = ("screenshot", "screenshot", super::util::APP_ID).to_variant();
+        if let Err(e) = super::dbus::call(&bus, PERMISSIONS, PERMISSIONS_PATH, PERMISSIONS, "DeletePermission", Some(&args), 2000) {
+            super::util::log(&format!("capture: couldn't have the desktop ask again: {e}"));
+        }
+    }
+    wayland::shot().map(|_| ()).map_err(|why| if allowed_by_gnome() == Allowed::No { TURNED_DOWN.to_string() } else { why.advice() })
+}
+
+pub const TURNED_DOWN: &str = "Prism wasn't allowed to take screenshots, so it can't capture. GNOME can ask you again.";
 
 /// Where the pointer is, in the desktop's pixel space. `None` where the session won't say:
 /// on Wayland an app only hears about the pointer while it's over one of its own windows.
@@ -598,7 +678,7 @@ mod tests {
         assert!(says.starts_with("Sway ") && says.contains("xdg-desktop-portal-wlr"), "{says}");
         let gnome = ["ubuntu".to_string(), "GNOME".to_string()];
         assert!(advise(&Failure::NoPortal, &gnome, "GNOME").contains("xdg-desktop-portal-gnome"));
-        assert!(advise(&Failure::Portal(portal::Failure::Declined), &gnome, "GNOME").contains("Settings, under Apps"));
+        assert!(advise(&Failure::Portal(portal::Failure::Declined), &gnome, "GNOME").contains("GNOME can ask you"));
         let nobody = advise(&Failure::Portal(portal::Failure::Declined), &[], "this desktop");
         assert!(nobody.starts_with("This desktop was asked") && nobody.contains("where this desktop keeps"), "{nobody}");
         assert!(advise(&Failure::Portal(portal::Failure::TimedOut), &sway, "sway").contains("didn't answer"));
@@ -642,6 +722,24 @@ mod tests {
         // A rectangle across both: black on the left, white on the right.
         let across = wayland::cut(&shot, &monitors, IRect::new(3, 0, 2, 1));
         assert_eq!(across.data, [0, 0, 0, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn the_answers_read_back_as_they_were_sent() {
+        for answer in [Allowed::NotAsked, Allowed::Yes, Allowed::No, Allowed::Unknown] {
+            assert_eq!(Allowed::parse(answer.as_str()), answer);
+        }
+        assert_eq!(Allowed::parse(""), Allowed::Unknown);
+    }
+
+    #[test]
+    fn gnome_has_only_answered_for_an_app_it_has_on_record() {
+        let record = |of: &[(&str, &str)]| of.iter().map(|(app, answer)| (app.to_string(), vec![answer.to_string()])).collect::<std::collections::HashMap<_, _>>().to_variant();
+        assert_eq!(recorded_answer(&record(&[]), "prism"), Allowed::NotAsked);
+        assert_eq!(recorded_answer(&record(&[("another", "yes")]), "prism"), Allowed::NotAsked);
+        assert_eq!(recorded_answer(&record(&[("prism", "ask")]), "prism"), Allowed::NotAsked);
+        assert_eq!(recorded_answer(&record(&[("prism", "yes"), ("another", "no")]), "prism"), Allowed::Yes);
+        assert_eq!(recorded_answer(&record(&[("prism", "no")]), "prism"), Allowed::No);
     }
 
     #[test]

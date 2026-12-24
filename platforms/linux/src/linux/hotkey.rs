@@ -15,6 +15,7 @@ use gio::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const CTRL: u8 = 1;
 pub const ALT: u8 = 2;
@@ -341,6 +342,10 @@ impl Shortcuts {
                     if of.as_deref() == Some(session.as_str())
                         && let Some(slot) = id.and_then(|id| IDS.iter().position(|known| *known == id))
                     {
+                        let token = glib::VariantDict::new(Some(&signal.parameters.child_value(3))).lookup::<String>("activation_token").ok().flatten();
+                        if let Ok(mut held) = TOKEN.lock() {
+                            *held = token;
+                        }
                         press(slot);
                     }
                 })
@@ -414,6 +419,45 @@ impl Portal {
     }
 }
 
+/// Leave to bring a window to the front, which the desktop gave with the last shortcut pressed.
+static TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// That leave, to be used once.
+pub fn take_token() -> Option<String> {
+    TOKEN.lock().ok()?.take()
+}
+
+/// A shortcut as the desktop describes it, in the words Prism uses. GNOME's description is
+/// "Press <Control><Alt>s", with the first word in the user's language. One that isn't in that
+/// form is shown as it came.
+fn readable(description: &str) -> String {
+    let as_given = || description.to_string();
+    let Some(start) = description.find('<') else { return as_given() };
+    let mut rest = &description[start..];
+    let mut held = [false; 4];
+    while let Some((name, after)) = rest.strip_prefix('<').and_then(|rest| rest.split_once('>')) {
+        let place = match name {
+            "Control" | "Ctrl" | "Primary" => 0,
+            "Alt" => 1,
+            "Shift" => 2,
+            "Super" | "Meta" => 3,
+            _ => return as_given(),
+        };
+        held[place] = true;
+        rest = after;
+    }
+    if rest.is_empty() || rest.contains(|c: char| c.is_whitespace() || c == '<') {
+        return as_given();
+    }
+    let key = match rest {
+        "Print" => "PrtSc".to_string(),
+        _ if rest.chars().count() == 1 => rest.to_uppercase(),
+        _ => rest.to_string(),
+    };
+    let held = ["Ctrl", "Alt", "Shift", "Super"].into_iter().zip(held).filter(|(_, held)| *held).map(|(name, _)| name);
+    held.chain([key.as_str()]).collect::<Vec<_>>().join("+")
+}
+
 /// From the portal's list of shortcuts: the keys the desktop has for each of [`IDS`].
 fn bound(list: &glib::Variant) -> Vec<String> {
     let mut keys = vec![String::new(); SLOTS];
@@ -421,23 +465,42 @@ fn bound(list: &glib::Variant) -> Vec<String> {
         let id = entry.child_value(0).str().map(str::to_string).unwrap_or_default();
         let facts = glib::VariantDict::new(Some(&entry.child_value(1)));
         if let Some(slot) = IDS.iter().position(|known| *known == id) {
-            keys[slot] = facts.lookup::<String>("trigger_description").ok().flatten().unwrap_or_default();
+            keys[slot] = facts.lookup::<String>("trigger_description").ok().flatten().map(|keys| readable(&keys)).unwrap_or_default();
         }
     }
     keys
+}
+
+/// Whether the portals took Prism's name when it started.
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the portals know this process as Prism, and so keep what the user allows under its
+/// name. Either they were told, or they're older than that (Ubuntu 24.04's are) and go by the
+/// systemd unit it was started in: the app launcher names that after the app, a terminal after
+/// itself.
+pub fn known_to_portals() -> bool {
+    REGISTERED.load(Ordering::Relaxed) || std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| unit_is_prisms(&groups))
+}
+
+fn unit_is_prisms(groups: &str) -> bool {
+    let unit = groups.trim_end().rsplit('/').next().unwrap_or_default();
+    // "app-gnome-io.github.beroris.Prism-1234.scope", or "app-io.github.beroris.Prism@autostart.service".
+    unit.strip_prefix("app-").is_some_and(|rest| rest.split(['-', '@']).any(|part| part == APP_ID))
 }
 
 /// Tell the portals who this is, so the desktop's dialogs and settings say "Prism". It can
 /// only be done for an app the desktop knows by a desktop entry, so it's skipped for a copy
 /// that isn't installed. It has to come before anything else is asked of a portal.
 pub fn register_with_portals() -> bool {
-    let installed = gio::DesktopAppInfo::new(&format!("{APP_ID}.desktop")).is_some();
     let Some(bus) = super::dbus::session() else { return false };
-    if !installed {
+    if gio::DesktopAppInfo::new(&format!("{APP_ID}.desktop")).is_none() {
         return false;
     }
     let args = glib::Variant::tuple_from_iter([APP_ID.to_variant(), super::dbus::dict(&[])]);
-    super::dbus::call(&bus, portal::DESKTOP, portal::OBJECT, "org.freedesktop.host.portal.Registry", "Register", Some(&args), 3000).map_err(|e| super::util::log(&format!("the portals didn't take Prism's name: {e}"))).is_ok()
+    super::dbus::call(&bus, portal::DESKTOP, portal::OBJECT, "org.freedesktop.host.portal.Registry", "Register", Some(&args), 3000).map_err(|e| super::util::log(&format!("the portals didn't take Prism's name: {e}"))).is_ok_and(|_| {
+        REGISTERED.store(true, Ordering::Relaxed);
+        true
+    })
 }
 
 mod x11 {
@@ -575,6 +638,29 @@ mod tests {
         assert_eq!(parse("").unwrap(), None);
         assert!(parse("Hyper+S").is_err());
         assert!(parse("Ctrl+Foo").is_err());
+    }
+
+    #[test]
+    fn the_desktops_descriptions_are_put_in_prisms_words() {
+        assert_eq!(readable("Press <Control><Alt>s"), "Ctrl+Alt+S");
+        assert_eq!(readable("Press <Shift><Control><Alt>t"), "Ctrl+Alt+Shift+T");
+        assert_eq!(readable("Appuyer sur <Super>Print"), "Super+PrtSc");
+        assert_eq!(readable("<Control>F12"), "Ctrl+F12");
+        // Anything else is the desktop's own wording, and stays.
+        for other in ["Ctrl+Alt+S", "", "Press <Hyper>s", "Press <Control>s or <Alt>s", "Press <Control>", "a < b"] {
+            assert_eq!(readable(other), other);
+        }
+    }
+
+    #[test]
+    fn prism_is_known_by_the_unit_a_launcher_starts_it_in() {
+        let user = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";
+        for unit in ["app-gnome-io.github.beroris.Prism-1234.scope", "app-io.github.beroris.Prism@autostart.service", "app-io.github.beroris.Prism-77.scope\n"] {
+            assert!(unit_is_prisms(&format!("{user}{unit}")), "{unit}");
+        }
+        for unit in ["app-org.gnome.Terminal.slice/vte-spawn-1.scope", "app-gnome-org.gnome.Terminal-9.scope", "io.github.beroris.Prism.service", ""] {
+            assert!(!unit_is_prisms(&format!("{user}{unit}")), "{unit}");
+        }
     }
 
     #[test]

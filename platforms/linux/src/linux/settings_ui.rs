@@ -6,6 +6,7 @@
 //! made, and the resident saves it and acts on it: there's no Save button, and only one
 //! process ever writes the settings file.
 
+use super::capture::Allowed;
 use super::{app, autostart, capture, hotkey, ipc, look, notify, ocr, session, text, tray, util};
 use adw::prelude::*;
 use gtk::gdk;
@@ -21,6 +22,8 @@ use std::time::Duration;
 pub enum Page {
     General,
     Welcome,
+    /// Where GNOME can ask whether Prism may take screenshots. See `capture::Allowed`.
+    Allow,
 }
 
 impl Page {
@@ -29,6 +32,7 @@ impl Page {
         match self {
             Page::General => "--settings-ui",
             Page::Welcome => "--welcome-ui",
+            Page::Allow => "--allow-ui",
         }
     }
 }
@@ -82,8 +86,8 @@ pub fn run(page: Page) -> i32 {
     text::ui_face();
     let app = adw::Application::builder().application_id(util::APP_ID).flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_command_line(|app, line| {
-        let welcome = line.arguments().iter().any(|arg| arg == Page::Welcome.flag());
-        show(app, if welcome { Page::Welcome } else { Page::General });
+        let asked = [Page::Welcome, Page::Allow].into_iter().find(|page| line.arguments().iter().any(|arg| arg == page.flag()));
+        show(app, asked.unwrap_or(Page::General));
         glib::ExitCode::SUCCESS
     });
     app.run_with_args(&["prism", page.flag()]).into()
@@ -93,6 +97,7 @@ fn show(app: &adw::Application, page: Page) {
     let name = match page {
         Page::General => "settings",
         Page::Welcome => "welcome",
+        Page::Allow => "allow",
     };
     if let Some(open) = app.windows().into_iter().find(|window| window.widget_name() == name) {
         return open.present();
@@ -101,6 +106,7 @@ fn show(app: &adw::Application, page: Page) {
     let window = match page {
         Page::General => settings_window(app),
         Page::Welcome => welcome_window(app),
+        Page::Allow => allow_window(app),
     };
     window.set_widget_name(name);
     window.present();
@@ -478,6 +484,9 @@ const SHORTCUT_ROWS: [(&str, &str); hotkey::SLOTS] = [
 
 /// What a capture shortcut does, on the session this is.
 fn about_shortcut(slot: usize) -> &'static str {
+    if slot == 0 && !capture::knows_windows() {
+        return "Drag to select.";
+    }
     // See `app::has_to_ask_which_screen`.
     if slot == 1 && !capture::knows_pointer() { "The whole screen, straight away. With several monitors, click the one you want." } else { SHORTCUT_ROWS[slot].1 }
 }
@@ -1028,6 +1037,87 @@ fn how_to_capture(state: &State) -> String {
     }
 }
 
+/// Have the desktop ask whether Prism may take screenshots, and call `answered` with nothing, or
+/// with what to say about it. `then` is "capture" to go on with a capture that was refused.
+fn ask_to_be_allowed(then: &'static str, answered: impl FnOnce(Result<(), String>) + 'static) {
+    glib::spawn_future_local(async move {
+        // A little longer than the resident waits for the desktop.
+        let answer = gio::spawn_blocking(move || ipc::ask(format!("allow-screenshots {then}").trim_end(), Duration::from_secs(100))).await.ok().flatten();
+        answered(match answer.as_deref() {
+            Some("ok") => Ok(()),
+            Some(why) if !why.is_empty() => Err(why.trim_start_matches("no ").to_string()),
+            _ => Err("Prism isn't answering. Start it again, then try once more.".to_string()),
+        });
+    });
+}
+
+/// The welcome's row about screenshots, with a button that has the desktop ask now, while there's
+/// a window of Prism's for it to ask in.
+fn allow_row(says: &str, action: &str) -> adw::ActionRow {
+    let line = row("Screenshots", says);
+    let button = gtk::Button::with_label(action);
+    button.set_valign(gtk::Align::Center);
+    line.add_suffix(&button);
+    button.connect_clicked({
+        let line = line.clone();
+        move |button| {
+            button.set_sensitive(false);
+            let (line, button) = (line.clone(), button.clone());
+            ask_to_be_allowed("", move |answer| match answer {
+                Ok(()) => {
+                    button.set_visible(false);
+                    line.set_subtitle("Prism is allowed to take screenshots.");
+                }
+                Err(why) => {
+                    button.set_label("Ask again");
+                    button.set_sensitive(true);
+                    line.set_subtitle(&why);
+                }
+            });
+        }
+    });
+    line
+}
+
+/// Shown when a capture was refused because the desktop hasn't asked about screenshots yet.
+fn allow_window(app: &adw::Application) -> adw::ApplicationWindow {
+    let ui = Ui::new(app, "Prism", (460, 420));
+    let desktop = session::desktop_name();
+    let button = gtk::Button::with_label("Continue");
+    button.add_css_class("suggested-action");
+    button.add_css_class("pill");
+    button.set_halign(gtk::Align::Center);
+    button.set_margin_top(10);
+    let why = words("Choose Allow in the next question. Your capture then goes ahead, and you won't be asked again.", "dim-label");
+    let page = welcome_page(
+        Some(icon(72).upcast_ref()),
+        "Allow screenshots",
+        &format!("{desktop} needs your permission before Prism can capture the screen."),
+        &[why.clone().upcast(), button.clone().upcast()],
+    );
+    button.connect_clicked({
+        let window = ui.window.clone();
+        move |button| {
+            button.set_sensitive(false);
+            let (window, why, button) = (window.clone(), why.clone(), button.clone());
+            ask_to_be_allowed("capture", move |answer| match answer {
+                Ok(()) => window.close(),
+                Err(says) => {
+                    why.set_label(&says);
+                    button.set_label("Ask again");
+                    button.set_sensitive(true);
+                }
+            });
+        }
+    });
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&page));
+    ui.window.set_content(Some(&view));
+    ui.window.set_default_widget(Some(&button));
+    ui.window.clone()
+}
+
 fn welcome_window(app: &adw::Application) -> adw::ApplicationWindow {
     let ui = Ui::new(app, "Welcome to Prism", (600, 680));
     let desktop = session::desktop_name();
@@ -1036,7 +1126,8 @@ fn welcome_window(app: &adw::Application) -> adw::ApplicationWindow {
     pages.set_vexpand(true);
 
     let about = group("", None);
-    about.add(&row("Choose what to capture", "Drag over a region, or click a window. F takes the whole screen."));
+    let windows = capture::knows_windows();
+    about.add(&row("Choose what to capture", if windows { "Drag over a region, or click a window. F takes the whole screen." } else { "Drag over a region. F takes the whole screen." }));
     about.add(&row("Mark it up in place", "Arrows, boxes, text, numbered steps and blur, from the toolbar beside it."));
     about.add(&row("Kept on this computer", "No account and nothing sent anywhere. Captures go only where you copy or save them."));
     pages.append(&welcome_page(Some(icon(96).upcast_ref()), "Welcome to Prism", "Capture the screen, mark it up right where you took it, and copy or save it with one key.", &[about.upcast()]));
@@ -1051,7 +1142,7 @@ fn welcome_window(app: &adw::Application) -> adw::ApplicationWindow {
         (_, Some(keys)) => {
             below.push(words(keys, "title-2").upcast());
             below.push(words("The other shortcuts, for the whole screen, copying text and the last region, are in Settings, under Shortcuts.", "dim-label").upcast());
-            "Press it anywhere, in any app, to capture a region or a window.".to_string()
+            format!("Press it anywhere, in any app, to capture a region{}.", if windows { " or a window" } else { "" })
         }
         ("portal", None) => format!("{desktop} keeps the shortcuts of every app, and asks you to confirm Prism's once. Prism suggests {suggested} for capturing a region."),
         ("x11", None) => "No shortcut is set for capturing a region. Choose one in Settings, under Shortcuts.".to_string(),
@@ -1068,7 +1159,12 @@ fn welcome_window(app: &adw::Application) -> adw::ApplicationWindow {
         if how == "portal" {
             asks.add(&row("Shortcuts", "A dialog lists Prism's shortcuts when it first starts. Add them there to turn them on."));
         }
-        asks.add(&row("Screenshots", "The first capture may ask whether Prism can take screenshots. Allow it, and it isn't asked again."));
+        asks.add(&match Allowed::parse(&ipc::ask("allowed", WAIT).unwrap_or_default()) {
+            Allowed::NotAsked => allow_row(&format!("{desktop} has to ask before Prism's first capture. Choose Allow in its question, and it isn't asked again."), "Ask now"),
+            Allowed::No => allow_row(capture::TURNED_DOWN, "Ask again"),
+            Allowed::Yes => row("Screenshots", "Prism is allowed to take screenshots."),
+            Allowed::Unknown => row("Screenshots", "The first capture may ask whether Prism can take screenshots. Allow it, and it isn't asked again."),
+        });
         below.push(asks.upcast());
     }
     pages.append(&welcome_page(None, "Your shortcut", &says, &below));

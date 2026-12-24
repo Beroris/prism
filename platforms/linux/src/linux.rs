@@ -92,6 +92,9 @@ pub fn main() {
     if args.iter().any(|a| a == "--welcome-ui") {
         std::process::exit(settings_ui::run(settings_ui::Page::Welcome));
     }
+    if args.iter().any(|a| a == "--allow-ui") {
+        std::process::exit(settings_ui::run(settings_ui::Page::Allow));
+    }
     if let Some(unknown) = args.iter().find(|a| a.as_str() != "--background" && Command::parse(a).is_none_or(|_| !a.starts_with("--"))) {
         eprintln!("prism: {unknown} isn't something Prism knows. Try --help.");
         std::process::exit(2);

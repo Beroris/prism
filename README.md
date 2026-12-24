@@ -62,7 +62,7 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 | Capture the screen under the pointer | ⇧⌘1 | Ctrl+Alt+Shift+S. Wayland doesn't say where the pointer is, so with several monitors you click the one you want. |
 | Copy text from a region | ⌃⌥T | Ctrl+Alt+Shift+T |
 | The last region again / ready to mark up | ⌃⌥O / ⌃⌥⇧O | Ctrl+Alt+O / Ctrl+Alt+Shift+O |
-| Taking the screen | ScreenCaptureKit. macOS asks once for the Screen Recording permission, and the welcome takes you to it. | Straight from the X server on X11. On Wayland, through the desktop's screenshot portal, which took about 0.6 s on GNOME and 0.3 s on Sway. |
+| Taking the screen | ScreenCaptureKit. macOS asks once for the Screen Recording permission, and the welcome takes you to it. | Straight from the X server on X11. On Wayland, through the desktop's screenshot portal. GNOME asks once whether Prism may use it. It took about 0.6 s on GNOME and 0.3 s on Sway. |
 | Clicking a window to take it | Yes | On X11. Wayland doesn't tell an app where other windows are, so a click takes the monitor. |
 | The mouse pointer in a capture | Yes | On X11. Wayland's screenshots leave it out. |
 | Live capture | Yes | Not yet: the screen is always frozen |
@@ -73,7 +73,7 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 
 Not there on either yet: the update check, the importer for other screenshot apps' settings, a portable copy that keeps its settings beside itself, and anything said to a screen reader by the capture toolbar. Replace Snipping Tool is a Windows matter and has no counterpart.
 
-Neither has been used day to day by anyone yet. The Linux app has been worked with a mouse and keyboard on Xfce (X11) and Sway (Wayland). The macOS app has only been checked by tests and scripted captures, never by a real key press. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
+Neither has been used day to day by anyone yet. The Linux app has been worked with a mouse and keyboard on Xfce (X11), and on GNOME and Sway (Wayland), in a virtual machine. The macOS app has only been checked by tests and scripted captures, never by a real key press. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
 
 ## Install
 

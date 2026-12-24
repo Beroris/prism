@@ -80,6 +80,8 @@ thread_local! {
     static PAUSED: Cell<bool> = const { Cell::new(false) };
     /// How many times they've been let go, to tell one pause from the next.
     static PAUSES: Cell<u32> = const { Cell::new(0) };
+    /// The last capture asked for, to go on with once the desktop allows it.
+    static TRIED: Cell<Option<Command>> = const { Cell::new(None) };
     /// Prism is on its way out: it finishes what it's saving and starts nothing new.
     static QUITTING: Cell<bool> = const { Cell::new(false) };
     /// A notification says where a capture went as Prism quit, so it's left up.
@@ -434,6 +436,8 @@ fn on_line(line: &str, reply: ipc::Reply) {
             let opened = with(|a| a.shortcuts.configure()).unwrap_or(false);
             reply.send(if opened { "ok" } else { "no" });
         }
+        "allowed" => reply.send(capture::allowed_by_gnome().as_str()),
+        "allow-screenshots" => ask_to_be_allowed(reply, rest == "capture"),
         "onboarded" => {
             with(|a| {
                 if !a.settings.onboarded {
@@ -453,6 +457,27 @@ fn on_line(line: &str, reply: ipc::Reply) {
             }
             None => reply.send("unknown"),
         },
+    }
+}
+
+/// Have the desktop ask whether Prism may take screenshots, for a window that's in front now.
+/// Answers "ok", or "no" and what to tell the user. `go_on` is whether to make the capture that
+/// was asked for and refused, once that window has closed.
+fn ask_to_be_allowed(reply: ipc::Reply, go_on: bool) {
+    let then = TRIED.get().filter(|_| go_on);
+    // The question can stay up for as long as someone takes to read it.
+    let started = std::thread::Builder::new().name("prism-allow".into()).spawn(move || match capture::ask_to_be_allowed() {
+        Ok(()) => {
+            reply.send("ok");
+            if let Some(cmd) = then {
+                std::thread::sleep(Duration::from_millis(600));
+                on_main(move || run(cmd, None));
+            }
+        }
+        Err(why) => reply.send(&format!("no {why}")),
+    });
+    if let Err(e) = started {
+        util::log(&format!("couldn't ask to take screenshots: {e}"));
     }
 }
 
@@ -505,6 +530,9 @@ pub fn run(cmd: Command, token: Option<String>) {
     }
     with(|a| a.reload_if_changed());
     let Some(s) = with(|a| a.settings.clone()) else { return };
+    if matches!(cmd, Command::Region | Command::Screen | Command::Text | Command::Last | Command::LastMarkup) {
+        TRIED.set(Some(cmd));
+    }
     match cmd {
         Command::Screen if !has_to_ask_which_screen() => capture_now(Area::Screen, &s),
         Command::Region | Command::Screen | Command::Text | Command::LastMarkup => {
@@ -587,6 +615,17 @@ fn overlay_ended(ended: Ended) {
 }
 
 fn could_not_capture(why: &capture::Failure) {
+    let refused = matches!(why, capture::Failure::Portal(portal::Failure::Declined | portal::Failure::Failed(_)));
+    let allow = || settings_ui::open(settings_ui::Page::Allow, hotkey::take_token());
+    match capture::allowed_by_gnome() {
+        capture::Allowed::NotAsked if refused => return allow(),
+        // They said no once, so a window doesn't come up over it again unless they ask for it.
+        capture::Allowed::No if refused => {
+            notify::show("Couldn't capture the screen", capture::TURNED_DOWN, None, notify::Click::Run("Ask again", Box::new(allow)), true);
+            return;
+        }
+        _ => {}
+    }
     notify::show("Couldn't capture the screen", &why.advice(), None, notify::Click::None, true);
 }
 
