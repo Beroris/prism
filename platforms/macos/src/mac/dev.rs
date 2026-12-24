@@ -44,7 +44,7 @@ pub fn run(mtm: MainThreadMarker, args: &[String]) -> Option<i32> {
     }
     if let Some(rest) = after("--selftest-ocr") {
         // --selftest-ocr <picture.png> : what Vision reads in a picture, and how long it takes.
-        let Some(img) = rest.first().and_then(|path| std::fs::read(path).ok()).and_then(|png| drive::decode(&png)) else { return Some(2) };
+        let Some(img) = rest.first().and_then(|path| std::fs::read(path).ok()).and_then(|png| super::standin::decode(&png)) else { return Some(2) };
         // Twice: the first time includes Vision loading itself.
         for _ in 0..2 {
             let started = std::time::Instant::now();
@@ -285,6 +285,19 @@ pub fn key_event(surface: &Surface, down: bool, code: u16, typed: &str) -> objc2
     .expect("an event")
 }
 
+/// One of Prism's own windows as it draws itself, for when macOS won't say how it looks on the
+/// screen. The blurred backgrounds are the window server's work, and come out plain.
+fn drawn(number: u32) -> Option<Image> {
+    let window = super::application(MainThreadMarker::new()?).windowWithWindowNumber(number as isize)?;
+    let view = window.contentView()?;
+    // The frame around the content too, for its title bar.
+    let view = unsafe { view.superview() }.unwrap_or(view);
+    let bounds = view.bounds();
+    let rep = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    capture::image_from(&*rep.CGImage()?, rep.pixelsWide() as u32, rep.pixelsHigh() as u32)
+}
+
 /// Open one of Prism's windows, as the running app would, and keep a picture of it.
 fn selftest_window(mtm: MainThreadMarker, what: &str, out: &str) -> i32 {
     use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
@@ -322,7 +335,7 @@ fn selftest_window(mtm: MainThreadMarker, what: &str, out: &str) -> i32 {
     let out = out.to_string();
     super::util::after(1.2, move || {
         let scale = capture::displays().first().map_or(2.0, |d| d.scale);
-        let code = match number().map(|number| capture::grab_window(number, scale)) {
+        let code = match number().map(|number| capture::grab_window(number, scale).or_else(|e| drawn(number).ok_or(e))) {
             Some(Ok(img)) => {
                 if encode_rgba(&img).is_some_and(|png| std::fs::write(&out, png).is_ok()) { 0 } else { 3 }
             }

@@ -22,6 +22,7 @@ mod ocr;
 mod overlay;
 mod pixels;
 mod settings_win;
+mod standin;
 mod surface;
 mod system;
 mod text;

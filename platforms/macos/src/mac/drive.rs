@@ -7,10 +7,10 @@
 
 use super::{FLAGS, key_event, pointer_event, write_png};
 use crate::mac::app::{self, Command};
-use crate::mac::{capture, overlay, toast, util};
+use crate::mac::{capture, overlay, standin, toast, util};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSEventType, NSPasteboard, NSPasteboardItem, NSPasteboardType};
+use objc2_app_kit::{NSEventType, NSPasteboardItem, NSPasteboardType};
 use objc2_foundation::{NSArray, NSData};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -36,13 +36,13 @@ struct Clipboard(Vec<Vec<(Retained<NSPasteboardType>, Retained<NSData>)>>);
 
 impl Clipboard {
     fn keep() -> Clipboard {
-        let board = NSPasteboard::generalPasteboard();
+        let board = standin::pasteboard();
         let items = board.pasteboardItems().map(|items| items.iter().map(|item| item.types().iter().filter_map(|kind| item.dataForType(&kind).map(|data| (kind, data))).collect()).collect());
         Clipboard(items.unwrap_or_default())
     }
 
     fn put_back(&self) {
-        let board = NSPasteboard::generalPasteboard();
+        let board = standin::pasteboard();
         board.clearContents();
         let items: Vec<Retained<NSPasteboardItem>> = self
             .0
@@ -63,11 +63,11 @@ impl Clipboard {
 }
 
 fn kinds_on_clipboard() -> Vec<String> {
-    NSPasteboard::generalPasteboard().types().map(|kinds| kinds.iter().map(|kind| kind.to_string()).collect()).unwrap_or_default()
+    standin::pasteboard().types().map(|kinds| kinds.iter().map(|kind| kind.to_string()).collect()).unwrap_or_default()
 }
 
 fn text_on_clipboard() -> String {
-    NSPasteboard::generalPasteboard().stringForType(unsafe { objc2_app_kit::NSPasteboardTypeString }).map(|text| text.to_string()).unwrap_or_default()
+    standin::pasteboard().stringForType(unsafe { objc2_app_kit::NSPasteboardTypeString }).map(|text| text.to_string()).unwrap_or_default()
 }
 
 fn mouse(kind: NSEventType, at: (i32, i32), clicks: isize) {
@@ -99,7 +99,8 @@ fn drag(from: (i32, i32), to: (i32, i32)) {
 /// Keep a picture of the overlay's window, as the window server has it.
 fn picture(name: &str) -> Option<prism_core::Image> {
     let surface = overlay::surface_of(0)?;
-    let shot = capture::grab_window(surface.window_number(), surface.scale()).ok()?;
+    // Without the permission, what the overlay last drew stands in for what the window shows.
+    let shot = capture::grab_window(surface.window_number(), surface.scale()).ok().or_else(|| overlay::frame_of(0).filter(|_| standin::on()))?;
     write_png(&shot, &OUT.with(|out| out.borrow().as_deref().unwrap_or(Path::new("")).join(format!("{name}.png"))));
     Some(shot)
 }
@@ -171,7 +172,11 @@ pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
     steps.push(Box::new(move || {
         let (shown, composed) = (picture("1-hover"), overlay::frame_of(0));
         let close = shown.zip(composed).map(|(shown, composed)| apart(&shown, &composed));
-        say(close.is_some_and(|d| d < 2.5), &format!("the window shows the frame the overlay composed, pixel for pixel (apart by {:.2} of 255 on average)", close.unwrap_or(255.0)));
+        if standin::on() {
+            println!("--   what the window really shows isn't checked with a made-up screen");
+        } else {
+            say(close.is_some_and(|d| d < 2.5), &format!("the window shows the frame the overlay composed, pixel for pixel (apart by {:.2} of 255 on average)", close.unwrap_or(255.0)));
+        }
         drag((left, top), (right, bottom));
     }));
     steps.push(Box::new(move || {
@@ -239,7 +244,7 @@ pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
         say(kinds.iter().any(|k| k == "public.png") && kinds.iter().any(|k| k == "public.tiff"), &format!("the capture is on the clipboard as PNG and TIFF ({})", kinds.join(", ")));
         say(toast::window_number().is_some(), "a popup confirms it");
         if let Some(number) = toast::window_number()
-            && let Ok(shot) = capture::grab_window(number, 2.0)
+            && let Some(shot) = capture::grab_window(number, 2.0).ok().or_else(|| super::drawn(number))
         {
             write_png(&shot, &OUT.with(|out| out.borrow().as_deref().unwrap_or(Path::new("")).join("5-popup.png")));
         }
@@ -332,7 +337,7 @@ pub fn run(mtm: MainThreadMarker, out: &Path) -> i32 {
         // What was saved should be the screen itself: not darkened by the overlay that was
         // over it when it was captured. Two captures of a screen that's showing something
         // moving are never quite the same, so how far apart two plain ones are is the measure.
-        let saved = newest_in(&folder).and_then(|path| std::fs::read(path).ok()).as_deref().and_then(decode);
+        let saved = newest_in(&folder).and_then(|path| std::fs::read(path).ok()).as_deref().and_then(standin::decode);
         let (plain, again) = (capture::grab(region, false).ok(), capture::grab(region, false).ok());
         let moving = plain.as_ref().zip(again.as_ref()).map_or(0.0, |(a, b)| apart(a, b));
         let same = saved.zip(plain).map(|(saved, plain)| apart(&saved, &plain));
@@ -397,11 +402,4 @@ fn wait_for_text(since: std::time::Instant, kept: std::rc::Rc<Clipboard>) {
     let failed = FAILED.get();
     println!("{}", if failed == 0 { "all steps passed".to_string() } else { format!("{failed} step(s) failed") });
     std::process::exit(if failed == 0 { 0 } else { 1 });
-}
-
-/// A saved PNG back as a picture.
-pub fn decode(png: &[u8]) -> Option<prism_core::Image> {
-    let pixmap = tiny_skia::Pixmap::decode_png(png).ok()?;
-    let data = pixmap.data().chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-    prism_core::Image::from_bgra(pixmap.width(), pixmap.height(), data)
 }

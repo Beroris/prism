@@ -187,7 +187,9 @@ jobs:
 
   linux:
     name: "Linux: test, lint and package"
-    runs-on: ubuntu-latest
+    # The oldest Ubuntu with the libraries Settings needs. A package only installs on a system at
+    # least as new as the one it was built on, so a newer one here would shut people out.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7

@@ -257,7 +257,7 @@ struct State {
     status: RefCell<Option<Retained<NSTextField>>>,
     page: Cell<usize>,
     /// The page's descriptions that change with a choice, by the control they describe.
-    abouts: RefCell<Vec<(isize, Retained<NSTextField>)>>,
+    abouts: RefCell<Vec<ui::About>>,
     recorders: RefCell<Vec<Retained<RecorderButton>>>,
     letters: RefCell<Vec<Retained<RecorderButton>>>,
     /// What's wrong with each shortcut, if anything: said in place of its description.
@@ -413,11 +413,7 @@ impl Controller {
 
     /// Change the description that goes with the control tagged `tag`.
     fn describe(&self, tag: isize, text: &str) {
-        for (about, label) in self.ivars().abouts.borrow().iter() {
-            if *about == tag {
-                label.setStringValue(&ns(text));
-            }
-        }
+        ui::describe(&self.ivars().abouts.borrow(), tag, text);
     }
 
     /// Say, at the foot of the window, how saving a change went. Nothing when it went well.

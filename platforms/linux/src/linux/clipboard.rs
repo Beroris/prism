@@ -5,11 +5,14 @@
 //! copied. A thread of the resident process does that, and it has nothing to do with the
 //! overlay's window, which is long gone by the time anything is pasted.
 //!
-//! The answer goes out as an X11 selection: directly on an X11 session, and through XWayland
-//! on a Wayland one, where the compositor passes it on to Wayland apps. A Wayland app is only
-//! let near the clipboard while it has the keyboard, and Prism has no window to have it with;
-//! XWayland's clipboard has no such rule. Where there's no X server at all, a compositor's
-//! data-control protocol is used instead, if it has one (see `wayland`).
+//! On an X11 session the answer goes out as an X11 selection. On Wayland an app is only let near
+//! the clipboard while it has the keyboard, and Prism has no window to have it with, so there it
+//! goes one of two ways:
+//! - A compositor's data-control protocol, made for this, if it has one (see `wayland`). Sway,
+//!   Hyprland and KDE do.
+//! - Otherwise XWayland's clipboard, which GNOME passes on to Wayland apps. It can't be the first
+//!   choice: Sway only passes it on while an X11 window has the keyboard, so a capture copied
+//!   that way looked copied and couldn't be pasted.
 
 use prism_core::Image;
 use std::sync::{Arc, Mutex};
@@ -99,12 +102,17 @@ fn start() -> Option<Arc<Owner>> {
 
 /// Make `content` the thing copied. Returns whether the clipboard is now Prism's.
 fn offer(content: Content) -> bool {
-    if !crate::linux::session::has_x11() {
-        return wayland::offer(content);
+    use crate::linux::session;
+    let content = Arc::new(content);
+    if session::display() == session::Display::Wayland && wayland::offer(content.clone()) {
+        return true;
+    }
+    if !session::has_x11() {
+        return false;
     }
     let Some(owner) = owner() else { return false };
     if let Ok(mut held) = owner.content.lock() {
-        *held = Some(Arc::new(content));
+        *held = Some(content);
     }
     let taken = (|| {
         owner.conn.set_selection_owner(owner.window, owner.atoms.CLIPBOARD, x11rb::CURRENT_TIME).ok()?;
@@ -266,9 +274,8 @@ pub fn read_back(target: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Where there's no X server: a compositor's data-control protocol, which lets an app with no
-/// window set the clipboard. wlroots compositors and KDE have it; GNOME doesn't, but GNOME
-/// always has XWayland.
+/// A compositor's data-control protocol, which lets an app with no window set the clipboard.
+/// wlroots compositors and KDE have it; GNOME doesn't.
 mod wayland {
     use super::Content;
     use std::io::Write;
@@ -349,15 +356,16 @@ mod wayland {
         });
     }
 
-    /// The thread that's answering for the clipboard now, and the way to give it new content.
-    static SERVING: Mutex<Option<mpsc::Sender<Content>>> = Mutex::new(None);
+    /// Held for the thread that's answering for the clipboard now: dropping it tells it to stop.
+    static SERVING: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
 
-    pub fn offer(content: Content) -> bool {
+    /// Whether the compositor took it. It can't if it has no data-control.
+    pub fn offer(content: Arc<Content>) -> bool {
         let Ok(mut serving) = SERVING.lock() else { return false };
         // One thread serves one copy, and ends when something else is copied. A new copy
         // starts a new one; the old one is told to stop by its channel closing.
         let (give, taken) = mpsc::channel::<bool>();
-        let (next, stop) = mpsc::channel::<Content>();
+        let (next, stop) = mpsc::channel::<()>();
         *serving = Some(next);
         let started = std::thread::Builder::new().name("prism-clipboard".into()).spawn(move || {
             let _ = crate::linux::crash::guard(|| serve(content, give, stop));
@@ -365,7 +373,7 @@ mod wayland {
         started.is_ok() && taken.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or(false)
     }
 
-    fn serve(content: Content, taken: mpsc::Sender<bool>, stop: mpsc::Receiver<Content>) {
+    fn serve(content: Arc<Content>, taken: mpsc::Sender<bool>, stop: mpsc::Receiver<()>) {
         let outcome = (|| {
             let connection = Connection::connect_to_env().ok()?;
             let mut queue = connection.new_event_queue::<State>();
@@ -376,14 +384,14 @@ mod wayland {
             let (seat, manager) = (state.seat.clone()?, state.manager.clone()?);
             let device = manager.get_data_device(&seat, &qh, ());
             let source = manager.create_data_source(&qh, ());
-            let kinds: &[&str] = match &content {
+            let kinds: &[&str] = match &*content {
                 Content::Png(_) => &["image/png"],
                 Content::Text(_) => &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"],
             };
             for kind in kinds {
                 source.offer(kind.to_string());
             }
-            state.content = Some(Arc::new(content));
+            state.content = Some(content);
             device.set_selection(Some(&source));
             queue.roundtrip(&mut state).ok()?;
             Some((queue, state))

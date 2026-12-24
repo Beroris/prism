@@ -15,6 +15,7 @@
 //! keeps its real pixels and leaves a gap after it. Rectangles never overlap, so a point in
 //! desktop pixels is on one display or none.
 
+use super::standin;
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -170,7 +171,7 @@ static SEEN_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Whether Prism may record the screen. Without it macOS hands back the desktop picture and
 /// nothing else, or refuses.
 pub fn has_permission() -> bool {
-    CGPreflightScreenCaptureAccess() || SEEN_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+    standin::on() || CGPreflightScreenCaptureAccess() || SEEN_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Look again, the thorough way: ask ScreenCaptureKit for what can be captured, which it only
@@ -311,7 +312,8 @@ pub fn displays_changed() {
 /// a capture surface that samples the screen as the pointer moves makes one and keeps it.
 pub struct Ready {
     display: Display,
-    filter: Retained<SCContentFilter>,
+    /// `None` for a made-up screen, which macOS isn't asked for.
+    filter: Option<Retained<SCContentFilter>>,
 }
 
 /// Get `display` ready to be captured. Fails without the Screen Recording permission.
@@ -319,9 +321,12 @@ pub fn ready(display: &Display) -> Result<Ready, Error> {
     if !has_permission() {
         return Err(Error::NoPermission);
     }
+    if standin::on() {
+        return Ok(Ready { display: display.clone(), filter: None });
+    }
     let (sc_display, left_out) = target(display.id)?;
     let filter = unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &sc_display, &left_out) };
-    Ok(Ready { display: display.clone(), filter })
+    Ok(Ready { display: display.clone(), filter: Some(filter) })
 }
 
 impl Ready {
@@ -331,6 +336,7 @@ impl Ready {
         if part.is_empty() {
             return Err(Error::NoDisplay);
         }
+        let Some(filter) = &self.filter else { return Ok(standin::grab(part)) };
         let (tx, rx) = mpsc::channel();
         let done = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
             let answer = match std::ptr::NonNull::new(image) {
@@ -353,7 +359,7 @@ impl Ready {
             config.setShowsCursor(with_cursor);
             config.setCaptureResolution(SCCaptureResolutionType::Best);
             config.setColorSpaceName(kCGColorSpaceSRGB);
-            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&self.filter, &config, Some(&done));
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(filter, &config, Some(&done));
         }
         let image = match rx.recv_timeout(PATIENCE) {
             Ok(answer) => answer?.0,
@@ -370,6 +376,7 @@ impl Ready {
         if part.is_empty() {
             return done(None);
         }
+        let Some(filter) = &self.filter else { return done(Some(standin::grab(part))) };
         let (w, h) = (part.w as u32, part.h as u32);
         let answer = RcBlock::new(move |image: *mut CGImage, _error: *mut NSError| {
             done(unsafe { image.as_ref() }.and_then(|image| image_from(image, w, h)));
@@ -386,7 +393,7 @@ impl Ready {
             config.setShowsCursor(false);
             config.setCaptureResolution(SCCaptureResolutionType::Best);
             config.setColorSpaceName(kCGColorSpaceSRGB);
-            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&self.filter, &config, Some(&answer));
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(filter, &config, Some(&answer));
         }
     }
 }

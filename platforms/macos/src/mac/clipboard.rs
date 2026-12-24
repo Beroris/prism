@@ -5,7 +5,8 @@
 //! reads. Both say how dense the display was, so a Retina capture pastes at the size it had on
 //! the screen.
 
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
+use super::standin;
+use objc2_app_kit::{NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
 use objc2_foundation::{NSData, NSString};
 
 /// Put an image on the clipboard: its PNG, its TIFF, or both. Each is optional so that a
@@ -14,7 +15,7 @@ pub fn set_image(png: Option<&[u8]>, tiff: Option<&[u8]>) -> bool {
     if png.is_none() && tiff.is_none() {
         return false;
     }
-    let board = NSPasteboard::generalPasteboard();
+    let board = standin::pasteboard();
     board.clearContents();
     let mut ok = false;
     unsafe {
@@ -29,7 +30,7 @@ pub fn set_image(png: Option<&[u8]>, tiff: Option<&[u8]>) -> bool {
 }
 
 pub fn set_text(text: &str) -> bool {
-    let board = NSPasteboard::generalPasteboard();
+    let board = standin::pasteboard();
     board.clearContents();
     unsafe { board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
 }

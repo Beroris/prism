@@ -131,14 +131,41 @@ impl Row {
 
 use objc2::Message;
 
+/// The text of a row whose second line can change: its title and that line, kept in the middle
+/// of the row whichever is showing.
+pub struct About {
+    tag: isize,
+    title: Retained<NSTextField>,
+    label: Retained<NSTextField>,
+    /// Where the row's text goes, high enough for the longest it can be.
+    room: NSRect,
+}
+
+impl About {
+    fn set(&self, text: &str) {
+        self.label.setStringValue(&ns(text));
+        let (x, width) = (self.room.origin.x, self.room.size.width);
+        let title_h = self.title.frame().size.height;
+        let label_h = if text.is_empty() { 0.0 } else { 2.0 + wrapped_height(&self.label, width) };
+        let top = self.room.origin.y + ((self.room.size.height - title_h - label_h) / 2.0).max(0.0).floor();
+        self.title.setFrame(rect(x, top, width, title_h));
+        self.label.setFrame(rect(x, top + title_h + 2.0, width, (label_h - 2.0).max(0.0)));
+    }
+}
+
+/// Change what the rows with this tag say about themselves.
+pub fn describe(abouts: &[About], tag: isize, text: &str) {
+    abouts.iter().filter(|about| about.tag == tag).for_each(|about| about.set(text));
+}
+
 /// A page being laid out from the top down.
 pub struct Page {
     pub mtm: MainThreadMarker,
     pub view: Retained<FlippedView>,
     width: f64,
     y: f64,
-    /// The "about" labels of rows that were given a tag, to change their text by.
-    pub abouts: Vec<(isize, Retained<NSTextField>)>,
+    /// The rows that were given a tag, to change their text by.
+    pub abouts: Vec<About>,
 }
 
 impl Page {
@@ -233,8 +260,10 @@ impl Page {
                     control.setAccessibilityHelp(Some(&ns(&row.about)));
                 }
             }
-            if row.tag != 0 {
-                self.abouts.push((row.tag, about));
+            if row.longest_about.is_some() {
+                let about = About { tag: row.tag, title: title.clone(), label: about, room: rect(left + INSET, text_top, text_w, text_h) };
+                about.set(&row.about);
+                self.abouts.push(about);
             }
         }
         if let Some(control) = &row.control {
@@ -263,7 +292,7 @@ impl Page {
     }
 
     /// The finished page, sized to what was put on it.
-    pub fn finish(mut self) -> (Retained<FlippedView>, Vec<(isize, Retained<NSTextField>)>) {
+    pub fn finish(mut self) -> (Retained<FlippedView>, Vec<About>) {
         self.y += 4.0;
         self.view.setFrameSize(CGSize { width: self.width, height: self.y });
         (self.view, self.abouts)

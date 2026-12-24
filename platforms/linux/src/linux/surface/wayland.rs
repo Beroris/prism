@@ -200,12 +200,19 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         timers: Timers::default(),
         closed: false,
     };
-    // The compositor's monitors and seats: two trips, the second for what the first asked.
-    for _ in 0..2 {
-        event_loop.dispatch(Duration::ZERO, &mut wl).map_err(|e| e.to_string())?;
-        conn.roundtrip().map_err(|e| e.to_string())?;
+    // The compositor's monitors and seats. Each answer can lead to another question, so there's
+    // no saying how many trips it takes: go on until every monitor has said which it is. A window
+    // made before that would go wherever the compositor likes, and two could share a monitor.
+    // It's the loop that has to wait: events read by a round trip of the connection's own are
+    // not handed to anyone until the next thing arrives.
+    let asked = Instant::now();
+    loop {
+        let known = wl.outputs.outputs().filter_map(|o| wl.outputs.info(&o)).filter(|info| info.name.is_some() || info.logical_position.is_some()).count();
+        if known >= monitors.len() || asked.elapsed() > Duration::from_secs(1) {
+            break;
+        }
+        event_loop.dispatch(Duration::from_millis(50), &mut wl).map_err(|e| e.to_string())?;
     }
-    event_loop.dispatch(Duration::ZERO, &mut wl).map_err(|e| e.to_string())?;
 
     for monitor in monitors {
         let output = wl.outputs.outputs().find(|o| {
@@ -214,6 +221,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
                 _ => info.logical_position.unwrap_or(info.location) == (monitor.logical.x, monitor.logical.y),
             })
         });
+        crate::linux::util::log(&format!("overlay: a window for {monitor:?}, {}", if output.is_some() { "on its monitor" } else { "wherever the compositor puts it" }));
         let surface = wl.compositor.create_surface(&qh);
         let (toplevel, layer) = match (&layer_shell, &xdg) {
             (Some(layers), _) => {

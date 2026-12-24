@@ -6,7 +6,7 @@
 //! made, and the resident saves it and acts on it: there's no Save button, and only one
 //! process ever writes the settings file.
 
-use super::{app, autostart, hotkey, ipc, look, ocr, session, tray, util};
+use super::{app, autostart, hotkey, ipc, look, ocr, session, text, tray, util};
 use adw::prelude::*;
 use gtk::gdk;
 use prism_core::doc::{RESERVED_KEYS, ToolKeys, WIDTHS};
@@ -76,6 +76,8 @@ const WAIT: Duration = Duration::from_secs(3);
 /// Show a window and stay until it's closed. Started a second time, this hands the page to
 /// the process that's already showing one, which is what an application id is for.
 pub fn run(page: Page) -> i32 {
+    // Before GTK sets up its fonts, so that they include it.
+    text::ui_face();
     let app = adw::Application::builder().application_id(util::APP_ID).flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_command_line(|app, line| {
         let welcome = line.arguments().iter().any(|arg| arg == Page::Welcome.flag());
@@ -194,6 +196,12 @@ impl Ui {
         let ui = Rc::new(Ui { window, toasts: adw::ToastOverlay::new(), state: RefCell::new(State::read()), keys: RefCell::default(), accent: gtk::CssProvider::new() });
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &ui.accent, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        // Prism's own typeface, as everywhere else in it, and the desktop's if it couldn't be loaded.
+        let font = gtk::CssProvider::new();
+        font.load_from_string(&format!("window, popover, tooltip {{ font-family: {}; }}", text::ui_face()));
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&display, &font, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
         ui.show_accent();
         ui
@@ -370,6 +378,17 @@ fn settings_window(app: &adw::Application) -> adw::ApplicationWindow {
     ui.toasts.set_child(Some(&stack));
     view.set_content(Some(&ui.toasts));
     ui.window.set_content(Some(&view));
+
+    // Too narrow for the tabs beside the window's buttons, or text too big for them: they go to a
+    // bar along the bottom instead of being cut short. "sp" is a width that grows with the text.
+    let bar = adw::ViewSwitcherBar::new();
+    bar.set_stack(Some(&stack));
+    view.add_bottom_bar(&bar);
+    ui.window.set_size_request(360, 300);
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 640.0, adw::LengthUnit::Sp));
+    narrow.add_setter(&bar, "reveal", Some(&true.to_value()));
+    narrow.add_setter(&header, "title-widget", Some(&None::<gtk::Widget>.to_value()));
+    ui.window.add_breakpoint(narrow);
 
     // Keys go to whatever is listening before any button or row sees them.
     let heard = gtk::EventControllerKey::new();

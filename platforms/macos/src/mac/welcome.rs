@@ -14,7 +14,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSImageView, NSSwitch, NSTextField, NSWindow, NSWindowDelegate,
+    NSApplication, NSBackingStoreType, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSImageView, NSSwitch, NSWindow, NSWindowDelegate,
     NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSTimer};
@@ -37,7 +37,7 @@ struct State {
     window: RefCell<Option<Retained<NSWindow>>>,
     /// The whole welcome, or only the note about Screen Recording.
     whole: bool,
-    abouts: RefCell<Vec<(isize, Retained<NSTextField>)>>,
+    abouts: RefCell<Vec<ui::About>>,
     recorder: RefCell<Option<Retained<RecorderButton>>>,
     allow: RefCell<Option<Retained<objc2_app_kit::NSButton>>>,
     watch: RefCell<Option<Retained<NSTimer>>>,
@@ -100,11 +100,7 @@ impl Controller {
     }
 
     fn describe(&self, tag: isize, text: &str) {
-        for (about, label) in self.ivars().abouts.borrow().iter() {
-            if *about == tag {
-                label.setStringValue(&ns(text));
-            }
-        }
+        ui::describe(&self.ivars().abouts.borrow(), tag, text);
     }
 
     fn changed(&self, sender: &NSControl) {
@@ -239,7 +235,7 @@ fn build(mtm: MainThreadMarker, whole: bool) -> Retained<Controller> {
         );
         *controller.ivars().recorder.borrow_mut() = Some(recorder);
     } else {
-        page.heading(&format!("{APP_NAME} needs your permission to record the screen"));
+        page.heading(&format!("{APP_NAME} needs your permission"));
         page.space(4.0);
     }
 
