@@ -49,13 +49,38 @@ fn message_name() -> Retained<NSString> {
     ns(&format!("{BUNDLE_ID}.command"))
 }
 
+enum Claim {
+    /// This is the one running copy, for as long as the file is held. With no file, there was
+    /// nowhere to put a lock.
+    First(Option<std::fs::File>),
+    /// Another copy is running.
+    Running,
+}
+
 /// Claim to be the one running copy for this settings folder: a lock on a file in it, which
-/// macOS lets go of by itself however Prism ends. `None` if another copy has it.
-fn claim() -> Option<std::fs::File> {
+/// macOS lets go of by itself however Prism ends. If that folder can't be written to, the lock
+/// goes in the user's own temporary folder. If nothing can be locked at all, Prism runs anyway:
+/// two copies are less of a problem than one that quits without a word.
+fn claim() -> Claim {
     use std::os::fd::AsRawFd;
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(util::data_dir().join("instance.lock")).ok()?;
-    // 2 is an exclusive lock, and 4 says not to wait for it.
-    (unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0).then_some(file)
+    for path in [util::data_dir().join("instance.lock"), std::env::temp_dir().join(format!("{BUNDLE_ID}.lock"))] {
+        let failed = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) {
+            Ok(file) => {
+                // 2 is an exclusive lock, and 4 says not to wait for it.
+                if unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0 {
+                    return Claim::First(Some(file));
+                }
+                let why = std::io::Error::last_os_error();
+                if why.kind() == std::io::ErrorKind::WouldBlock {
+                    return Claim::Running;
+                }
+                why
+            }
+            Err(why) => why,
+        };
+        util::log(&format!("can't lock {}: {failed}", path.display()));
+    }
+    Claim::First(None)
 }
 
 /// Hand a command to the running copy. It's addressed by the settings folder, so a test copy
@@ -195,11 +220,14 @@ pub fn main() {
     let background = args.iter().any(|a| a == "--background");
 
     // One instance. A second start forwards its command and exits.
-    let Some(_running) = claim() else {
-        if !background {
-            forward(command.unwrap_or(Command::Region));
+    let _running = match claim() {
+        Claim::First(lock) => lock,
+        Claim::Running => {
+            if !background {
+                forward(command.unwrap_or(Command::Region));
+            }
+            return;
         }
-        return;
     };
     if command == Some(Command::Quit) {
         return;

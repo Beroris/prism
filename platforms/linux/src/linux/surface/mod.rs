@@ -322,7 +322,7 @@ pub fn selftest(ms: u64) -> i32 {
     let grabbing = Instant::now();
     // Where the screen can't be captured (the X side of a Wayland session, for one), a plain
     // grey stands in for it: the window is what's being tried.
-    let grabbed = capture::grab_monitors(false).unwrap_or_else(|| {
+    let grabbed = capture::grab_monitors(false).unwrap_or_else(|_| {
         eprintln!("the screen couldn't be captured: showing grey instead");
         let grey = |m: &Monitor| prism_core::Image::from_bgra(m.rect.w as u32, m.rect.h as u32, vec![0x80; m.rect.w as usize * m.rect.h as usize * 4]);
         capture::monitors().into_iter().filter_map(|m| grey(&m).map(|img| (m, img))).collect()

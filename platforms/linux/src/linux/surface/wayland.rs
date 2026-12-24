@@ -76,9 +76,9 @@ impl Drop for Buffer {
 
 struct Win {
     info: WindowInfo,
-    /// Whichever of the two the window is. Kept for as long as the window is to stay.
+    /// `_toplevel` or `layer`, whichever of the two the window is. Kept for as long as the window is to stay.
     _toplevel: Option<Window>,
-    _layer: Option<LayerSurface>,
+    layer: Option<LayerSurface>,
     surface: wl_surface::WlSurface,
     viewport: Option<WpViewport>,
     exported: Option<zxdg_exported_v2::ZxdgExportedV2>,
@@ -87,6 +87,9 @@ struct Win {
     /// Its size in the compositor's units, as last configured.
     logical: (i32, i32),
     configured: bool,
+    /// Nothing is in the window yet, or again since it was last hidden: the next frame has to
+    /// be all of it.
+    empty: bool,
     buffers: Vec<Buffer>,
     /// When the compositor was last asked to say when a frame is shown, if it hasn't yet.
     frame_asked: Option<Instant>,
@@ -122,6 +125,8 @@ struct Wl {
     windows: Vec<Win>,
     infos: Vec<WindowInfo>,
     see_through: bool,
+    /// The windows are off the screen for a while: see `set_visible`.
+    hidden: bool,
     queue: VecDeque<(usize, Event)>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer>,
@@ -184,6 +189,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         windows: Vec::new(),
         infos: Vec::new(),
         see_through: options.see_through,
+        hidden: false,
         queue: VecDeque::new(),
         keyboard: None,
         pointer: None,
@@ -226,12 +232,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         let (toplevel, layer) = match (&layer_shell, &xdg) {
             (Some(layers), _) => {
                 let layer = layers.create_layer_surface(&qh, surface.clone(), Layer::Overlay, Some("prism"), output.as_ref());
-                layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-                // Over the panels' own space too, not beside it.
-                layer.set_exclusive_zone(-1);
-                layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-                layer.set_size(0, 0);
-                layer.commit();
+                put_up(&layer);
                 (None, Some(layer))
             }
             (None, Some(xdg)) => {
@@ -257,13 +258,14 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         wl.windows.push(Win {
             info,
             _toplevel: toplevel,
-            _layer: layer,
+            layer,
             viewport: viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ())),
             surface,
             exported,
             handle: None,
             logical: (monitor.logical.w, monitor.logical.h),
             configured: false,
+            empty: true,
             buffers: Vec::new(),
             frame_asked: None,
             frame_wanted: false,
@@ -334,12 +336,27 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
     Ok(())
 }
 
+/// Ask for a layer surface over the whole of its monitor, with the keyboard to itself. The
+/// compositor answers with its size, and only then can anything be shown in it.
+fn put_up(layer: &LayerSurface) {
+    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    // Over the panels' own space too, not beside it.
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    layer.set_size(0, 0);
+    layer.commit();
+}
+
 impl Wl {
     fn window_of(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
         self.windows.iter().position(|w| &w.surface == surface)
     }
 
     fn configured(&mut self, window: usize, size: (u32, u32)) {
+        if self.hidden && self.windows[window].layer.is_some() {
+            // Sent before the compositor heard that the window was going.
+            return;
+        }
         let w = &mut self.windows[window];
         if size.0 > 0 && size.1 > 0 {
             w.logical = (size.0 as i32, size.1 as i32);
@@ -434,7 +451,7 @@ impl Session for Wl {
             return false;
         }
         let whole = IRect::new(0, 0, width, height);
-        let dirty: Vec<IRect> = dirty.iter().map(|r| r.intersect(&whole)).filter(|r| !r.is_empty()).collect();
+        let dirty = if w.empty { vec![whole] } else { dirty.iter().map(|r| r.intersect(&whole)).filter(|r| !r.is_empty()).collect() };
         // Every buffer is now behind by this much more, whichever is filled.
         for b in &mut w.buffers {
             gather(&mut b.stale, &dirty);
@@ -450,6 +467,7 @@ impl Session for Wl {
             unsafe { super::copy_area(pixels.as_ptr(), b.map, width, &area) };
         }
         b.busy = true;
+        w.empty = false;
         w.surface.attach(Some(&b.wl), 0, 0);
         // What differs from the frame on the screen is `dirty`; the rest of what was filled
         // only brought this buffer up to date.
@@ -509,7 +527,27 @@ impl Session for Wl {
         self.windows.get(window).and_then(|w| w.handle.as_ref()).map(|handle| format!("wayland:{handle}"))
     }
 
-    fn set_visible(&mut self, _visible: bool) {}
+    /// Only for layer surfaces, which cover every dialog. They're the windows with no handle
+    /// for a dialog to belong to; a window proper has one, and stays where it is.
+    fn set_visible(&mut self, visible: bool) {
+        if self.hidden != visible {
+            return;
+        }
+        self.hidden = !visible;
+        for w in &mut self.windows {
+            let Some(layer) = &w.layer else { continue };
+            if visible {
+                // Taken down, it forgot all it had been asked for.
+                put_up(layer);
+            } else {
+                w.surface.attach(None, 0, 0);
+                w.surface.commit();
+                w.configured = false;
+                w.empty = true;
+                w.frame_asked = None;
+            }
+        }
+    }
 
     fn waker(&self) -> Waker {
         let ping = self.waker.clone();

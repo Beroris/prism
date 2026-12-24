@@ -37,7 +37,7 @@ pub mod overlay;
 mod testing;
 pub mod ui;
 
-pub use overlay::{Finished, Mode, Options, Outcome, Overlay, Setup};
+pub use overlay::{AWAY, Finished, Mode, Options, Outcome, Overlay, Setup};
 
 use prism_core::render::{TextMask, TextRaster};
 use prism_core::{IRect, Image};

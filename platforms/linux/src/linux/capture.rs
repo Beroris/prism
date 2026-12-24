@@ -14,8 +14,55 @@
 //! may ask the user once whether Prism may take screenshots, and it can't say where other
 //! windows are or where the pointer is.
 
+use super::portal;
 use super::session::{self, Display};
 use prism_core::{IRect, Image};
+
+/// Why the screen couldn't be captured.
+#[derive(Debug)]
+pub enum Failure {
+    /// Prism was started with no desktop to capture.
+    NoDisplay,
+    /// The desktop has no portal for taking screenshots.
+    NoPortal,
+    /// The desktop said no, or couldn't do it.
+    Portal(portal::Failure),
+    /// Something else, as a sentence.
+    Other(String),
+}
+
+impl Failure {
+    /// What to tell the person who asked for the capture: what's wrong, and what they can do.
+    pub fn advice(&self) -> String {
+        advise(self, &session::desktops(), &session::desktop_name())
+    }
+}
+
+fn advise(failure: &Failure, desktops: &[String], name: &str) -> String {
+    let on = |desktop: &str| desktops.iter().any(|d| d.eq_ignore_ascii_case(desktop));
+    let where_allowed = if on("GNOME") {
+        "You can allow it in Settings, under Apps.".to_string()
+    } else if on("KDE") {
+        "You can allow it in System Settings, under Application Permissions.".to_string()
+    } else {
+        format!("You can allow it where {name} keeps its app permissions.")
+    };
+    // It starts most of these, and a desktop may give its name in small letters.
+    let desktop: String = name.chars().take(1).flat_map(char::to_uppercase).chain(name.chars().skip(1)).collect();
+    match failure {
+        Failure::NoDisplay => "Prism was started without a desktop. Start it from inside yours.".into(),
+        Failure::NoPortal => {
+            // Each desktop's own part is a package of its own.
+            let part = [("GNOME", "gnome"), ("KDE", "kde"), ("Hyprland", "hyprland"), ("COSMIC", "cosmic"), ("sway", "wlr"), ("labwc", "wlr"), ("wlroots", "wlr")].into_iter().find(|(desktop, _)| on(desktop));
+            let part = part.map_or("the part of it made for your desktop".to_string(), |(_, part)| format!("xdg-desktop-portal-{part}"));
+            format!("{desktop} takes screenshots for apps through xdg-desktop-portal, and it isn't set up here. Install xdg-desktop-portal and {part}, then sign in again.")
+        }
+        Failure::Portal(portal::Failure::Declined) => format!("{desktop} was asked, and Prism wasn't allowed to take a screenshot. {where_allowed}"),
+        Failure::Portal(portal::Failure::TimedOut) => format!("{desktop} didn't answer. If it's asking whether Prism may take screenshots, answer that and try again."),
+        Failure::Portal(portal::Failure::Failed(_)) => format!("{desktop} wouldn't take the picture. If Prism isn't allowed to take screenshots, that's why. {where_allowed}"),
+        Failure::Other(why) => format!("{why} Try again in a moment."),
+    }
+}
 
 /// One monitor.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +114,11 @@ pub fn pointer() -> Option<(i32, i32)> {
     }
 }
 
+/// Whether the session says where the pointer is without a window of Prism's under it.
+pub fn knows_pointer() -> bool {
+    session::display() != Display::Wayland
+}
+
 /// The monitor to take when asked for "this screen": the one under the pointer, or the first
 /// where the session doesn't say where the pointer is.
 pub fn monitor_under_pointer(monitors: &[Monitor]) -> Option<&Monitor> {
@@ -77,38 +129,42 @@ pub fn monitor_under_pointer(monitors: &[Monitor]) -> Option<&Monitor> {
 ///
 /// On Wayland this takes most of a second, and the pointer is never in the picture: the
 /// portal doesn't offer it.
-pub fn grab(area: IRect, with_pointer: bool) -> Option<Image> {
+pub fn grab(area: IRect, with_pointer: bool) -> Result<Image, Failure> {
     if area.w <= 0 || area.h <= 0 {
-        return None;
+        return Err(Failure::Other("There's nothing there to capture.".into()));
     }
     match session::display() {
         Display::Wayland => {
             let monitors = wayland::monitors();
-            let shot = wayland::shot().map_err(|e| super::util::log(&format!("capture: {e}"))).ok()?;
-            Some(wayland::cut(&shot, &monitors, area))
+            let shot = wayland::shot()?;
+            Ok(wayland::cut(&shot, &monitors, area))
         }
-        Display::X11 => x11::grab(area, with_pointer),
-        Display::None => None,
+        Display::X11 => x11::grab(area, with_pointer).ok_or_else(unread),
+        Display::None => Err(Failure::NoDisplay),
     }
 }
 
 /// Capture every monitor at once: each with its own picture, in device pixels. One trip to
 /// the portal on Wayland, however many monitors there are.
-pub fn grab_monitors(with_pointer: bool) -> Option<Vec<(Monitor, Image)>> {
+pub fn grab_monitors(with_pointer: bool) -> Result<Vec<(Monitor, Image)>, Failure> {
     match session::display() {
         Display::Wayland => {
             let monitors = wayland::monitors();
-            let shot = wayland::shot().map_err(|e| super::util::log(&format!("capture: {e}"))).ok()?;
-            Some(monitors.iter().map(|m| (m.clone(), wayland::cut(&shot, &monitors, m.rect))).collect())
+            let shot = wayland::shot()?;
+            Ok(monitors.iter().map(|m| (m.clone(), wayland::cut(&shot, &monitors, m.rect))).collect())
         }
         Display::X11 => {
-            let monitors = x11::monitors()?;
+            let monitors = x11::monitors().ok_or_else(unread)?;
             let all = bounds(&monitors);
-            let desktop = x11::grab(all, with_pointer).or_else(|| stand_in(all))?;
-            Some(monitors.iter().map(|m| (m.clone(), desktop.crop(m.rect.offset(-all.x, -all.y)))).collect())
+            let desktop = x11::grab(all, with_pointer).or_else(|| stand_in(all)).ok_or_else(unread)?;
+            Ok(monitors.iter().map(|m| (m.clone(), desktop.crop(m.rect.offset(-all.x, -all.y)))).collect())
         }
-        Display::None => None,
+        Display::None => Err(Failure::NoDisplay),
     }
+}
+
+fn unread() -> Failure {
+    Failure::Other("The X server wouldn't hand over the picture.".into())
 }
 
 /// A made-up picture of the desktop, when `PRISM_STAND_IN_CAPTURE` is set and the X server
@@ -152,8 +208,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
 }
 
 mod wayland {
-    use super::Monitor;
-    use crate::linux::portal;
+    use super::{Failure, Monitor};
+    use crate::linux::{dbus, portal, util};
     use gio::prelude::*;
     use prism_core::{IRect, Image};
     use std::time::Duration;
@@ -289,20 +345,30 @@ mod wayland {
 
     /// The whole desktop, from the Screenshot portal. The portal writes a file, which is read
     /// and then removed: Prism decides where captures are kept, not the portal.
-    pub fn shot() -> Result<Image, String> {
+    pub fn shot() -> Result<Image, Failure> {
+        const PORTAL: &str = "org.freedesktop.portal.Screenshot";
         let options = |token: &str| {
             glib::Variant::tuple_from_iter([
                 "".to_variant(),
-                crate::linux::dbus::dict(&[("handle_token", token.to_variant()), ("interactive", false.to_variant()), ("modal", false.to_variant())]),
+                dbus::dict(&[("handle_token", token.to_variant()), ("interactive", false.to_variant()), ("modal", false.to_variant())]),
             ])
         };
         // Long enough for someone to read and answer the desktop's question the first time.
-        let results = portal::request_and_wait("org.freedesktop.portal.Screenshot", "Screenshot", options, Duration::from_secs(90)).map_err(|e| format!("the screenshot portal: {e}"))?;
-        let uri = results.lookup::<String>("uri").ok().flatten().ok_or("the screenshot portal gave no picture")?;
-        let path = gio::File::for_uri(&uri).path().ok_or("the screenshot portal's picture isn't a file")?;
-        let bytes = std::fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()));
+        let results = portal::request_and_wait(PORTAL, "Screenshot", options, Duration::from_secs(90)).map_err(|e| {
+            util::log(&format!("capture: the screenshot portal: {e}"));
+            // A desktop with no portal for this says so in words that differ from one to the next.
+            let there = dbus::session().and_then(|bus| portal::version(&bus, PORTAL)).is_some();
+            if matches!(e, portal::Failure::Failed(_)) && !there { Failure::NoPortal } else { Failure::Portal(e) }
+        })?;
+        let unusable = |why: String| {
+            util::log(&format!("capture: {why}"));
+            Failure::Other("The desktop's picture of the screen couldn't be read.".into())
+        };
+        let uri = results.lookup::<String>("uri").ok().flatten().ok_or_else(|| unusable("the screenshot portal gave no picture".into()))?;
+        let path = gio::File::for_uri(&uri).path().ok_or_else(|| unusable("the screenshot portal's picture isn't a file".into()))?;
+        let bytes = std::fs::read(&path).map_err(|e| unusable(format!("can't read {}: {e}", path.display())));
         let _ = std::fs::remove_file(&path);
-        super::decode_png(&bytes?)
+        super::decode_png(&bytes?).map_err(unusable)
     }
 
     /// Cut `area` of the desktop's pixel space out of the portal's picture of the whole
@@ -523,6 +589,19 @@ mod tests {
 
     fn found(name: &str, size: (i32, i32), logical: IRect) -> wayland::Found {
         wayland::Found { name: name.into(), size, logical }
+    }
+
+    #[test]
+    fn a_capture_that_fails_says_what_to_do_about_it() {
+        let sway = ["sway".to_string()];
+        let says = advise(&Failure::NoPortal, &sway, "sway");
+        assert!(says.starts_with("Sway ") && says.contains("xdg-desktop-portal-wlr"), "{says}");
+        let gnome = ["ubuntu".to_string(), "GNOME".to_string()];
+        assert!(advise(&Failure::NoPortal, &gnome, "GNOME").contains("xdg-desktop-portal-gnome"));
+        assert!(advise(&Failure::Portal(portal::Failure::Declined), &gnome, "GNOME").contains("Settings, under Apps"));
+        let nobody = advise(&Failure::Portal(portal::Failure::Declined), &[], "this desktop");
+        assert!(nobody.starts_with("This desktop was asked") && nobody.contains("where this desktop keeps"), "{nobody}");
+        assert!(advise(&Failure::Portal(portal::Failure::TimedOut), &sway, "sway").contains("didn't answer"));
     }
 
     #[test]

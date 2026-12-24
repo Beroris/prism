@@ -517,8 +517,8 @@ impl SurfaceView {
         ((at.x * scale).floor() as i32, (at.y * scale).floor() as i32)
     }
 
-    /// Tell the handler. A panic in it stops here, with the surface closed so that the screen
-    /// isn't left covered.
+    /// Tell the handler. A panic in it stops here, with the capture closed on every display so
+    /// that no screen is left covered.
     fn emit(&self, event: Event) {
         let state = self.ivars();
         if state.closed.get() {
@@ -530,6 +530,7 @@ impl SurfaceView {
         let survived = crash::guard(|| handler(event)).is_some();
         if !survived {
             self.shut();
+            super::overlay::close();
             crash::report("The capture");
         } else if !state.closed.get() {
             *state.handler.borrow_mut() = Some(handler);
@@ -704,8 +705,11 @@ impl Surface {
         self.window.windowNumber() as u32
     }
 
-    /// Put the window on the screen, in front, with the keyboard.
+    /// Put the window on the screen, in front, with the keyboard. Once closed it stays closed.
     pub fn show(&self) {
+        if self.view.ivars().closed.get() {
+            return;
+        }
         if let Some(mtm) = MainThreadMarker::new() {
             // Typing, and choosing the pointer's shape, are for the app in front.
             #[allow(deprecated)]

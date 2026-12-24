@@ -71,10 +71,11 @@ On macOS (one Apple silicon MacBook):
 On Linux, in a virtual machine (Ubuntu 26.04), with mouse and key events sent through the X server:
 
 - Xfce on X11, at normal scale and at 2×, with one monitor and with the screen split in two: the shortcuts, dragging a region (also across both monitors), clicking a window, drawing, typing, undo, copy, save, Save As, the whole screen, the last region, and copying text.
-- Sway on Wayland, with two monitors, one at 2×: a region on each, drawing, typing, copy and paste into another Wayland app, save, the whole screen and copying text. The shortcuts were bound in Sway's own settings, since it has no portal for them.
+- Sway on Wayland, with two monitors, one at 2×: a region on each, drawing, typing, copy and paste into another Wayland app, save, Save As, the whole screen by clicking a monitor, and copying text. The shortcuts were bound in Sway's own settings, since it has no portal for them.
 - Settings: recording shortcuts, being told of one used twice or one that would get in the way of typing, and large text.
 - Installing the `.deb` with its dependencies and removing it, the archive's `install.sh` both ways, and starting at sign-in after a real sign-in.
-- The notification, with its thumbnail.
+- The notification, with its thumbnail, and the one that says what to install when the desktop can't take screenshots.
+- Quitting straight after a capture, which still saves it, and opening Settings after an upgrade has replaced the running program.
 
 On Linux, earlier, on one laptop (Ubuntu 26.04, GNOME on Wayland, one monitor at 1.33 scale):
 

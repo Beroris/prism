@@ -7,13 +7,14 @@
 use super::hotkey::{self, Shortcuts};
 use super::util::{self, APP_NAME};
 use super::{capture, clipboard, crash, ipc, look, notify, ocr, overlay, portal, settings_ui, tray};
-use prism_core::settings::{EnterAction, Loaded, Settings};
+use prism_core::settings::{EnterAction, Loaded, QuickFinish, Settings};
 use prism_core::{IRect, Image, naming};
 use prism_overlay::{Finished, Mode, Options, Outcome};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -77,9 +78,32 @@ thread_local! {
     /// Settings is listening for a new shortcut, so Prism's own are let go until it's done.
     /// Otherwise pressing one there would start a capture.
     static PAUSED: Cell<bool> = const { Cell::new(false) };
+    /// How many times they've been let go, to tell one pause from the next.
+    static PAUSES: Cell<u32> = const { Cell::new(0) };
+    /// Prism is on its way out: it finishes what it's saving and starts nothing new.
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
     /// The notification about the settings file not being writable has been shown since it
     /// last saved.
     static SAVE_FAILURE_SHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Captures being encoded and saved on workers.
+static SAVING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counted in [`SAVING`] for as long as it's held, however the work ends.
+struct Saving;
+
+impl Saving {
+    fn begin() -> Saving {
+        SAVING.fetch_add(1, Ordering::SeqCst);
+        Saving
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        SAVING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -214,7 +238,7 @@ impl App {
     }
 
     fn save_dir(&self) -> PathBuf {
-        if self.settings.save_dir.trim().is_empty() { util::default_save_dir() } else { PathBuf::from(self.settings.save_dir.trim()) }
+        if self.settings.save_dir.trim().is_empty() { util::default_save_dir() } else { util::typed_folder(&self.settings.save_dir) }
     }
 
     /// The keys to show beside the tray menu's first three entries. On the portal they're the
@@ -266,10 +290,23 @@ pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Applied {
     Applied { saved, hotkey_problems }
 }
 
+/// The longest Settings keeps the shortcuts. It says when it's done with them, unless it was
+/// stopped before it could.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
 /// Let go of Prism's shortcuts while Settings records a new one (`true`), and take them back
 /// afterwards (`false`).
 pub fn pause_shortcuts(paused: bool) {
     PAUSED.set(paused);
+    if paused {
+        let this = PAUSES.get() + 1;
+        PAUSES.set(this);
+        glib::timeout_add_local_once(LONGEST_PAUSE, move || {
+            if PAUSED.get() && PAUSES.get() == this {
+                guarded(|| pause_shortcuts(false));
+            }
+        });
+    }
     with(|a| {
         if paused {
             a.shortcuts.release();
@@ -349,8 +386,10 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
     main_loop.run();
 
     // On the way out: nothing of Prism's is left on the desktop.
+    QUITTING.set(true);
     overlay::close();
     settings_ui::close();
+    finish_saving(&main_loop.context());
     if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
         app.shortcuts.release();
         if let Some(tray) = app.tray {
@@ -359,6 +398,22 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
     }
     notify::close();
     ipc::close();
+}
+
+/// See to the captures still being saved, for up to five seconds: quitting straight after a
+/// capture mustn't lose it.
+fn finish_saving(context: &glib::MainContext) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while SAVING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        if !context.iteration(false) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // A worker that has just finished hands its result back here: copied, or where it went.
+    std::thread::sleep(Duration::from_millis(5));
+    while context.pending() && Instant::now() < until {
+        context.iteration(false);
+    }
 }
 
 /// A line from a second start, or from Settings: a command, or a question. Answered at once,
@@ -435,11 +490,22 @@ pub fn live_capture_unavailable() -> Option<&'static str> {
     overlay::live_unavailable()
 }
 
+/// Whether capturing the screen means asking which one. The session doesn't say which monitor
+/// the pointer is on, so with more than one there's no telling which is meant: the overlay opens
+/// and a click takes the monitor it's on.
+fn has_to_ask_which_screen() -> bool {
+    !capture::knows_pointer() && capture::monitors().len() > 1
+}
+
 pub fn run(cmd: Command, token: Option<String>) {
+    if QUITTING.get() {
+        return;
+    }
     with(|a| a.reload_if_changed());
     let Some(s) = with(|a| a.settings.clone()) else { return };
     match cmd {
-        Command::Region | Command::Text | Command::LastMarkup => {
+        Command::Screen if !has_to_ask_which_screen() => capture_now(Area::Screen, &s),
+        Command::Region | Command::Screen | Command::Text | Command::LastMarkup => {
             if overlay::is_open() {
                 return;
             }
@@ -454,7 +520,8 @@ pub fn run(cmd: Command, token: Option<String>) {
                 palette: s.palette.clone(),
                 enter: s.enter_action,
                 finish_key: s.finish_key,
-                quick_finish: s.quick_finish,
+                // Asked only which screen, the answer is all there is to it.
+                quick_finish: if cmd == Command::Screen { QuickFinish::Always } else { s.quick_finish },
                 auto_tool: s.auto_tool,
                 tool_keys: s.tool_keys.clone(),
                 toolbar_place: s.toolbar_place,
@@ -466,7 +533,6 @@ pub fn run(cmd: Command, token: Option<String>) {
             };
             overlay::open(opts, token, |ended| on_main(move || overlay_ended(ended)));
         }
-        Command::Screen => capture_now(Area::Screen, &s),
         Command::Last => match s.last_region.and_then(still_on_screen) {
             Some(rect) => capture_now(Area::Rect(rect), &s),
             // Nothing captured yet, or it was on a monitor that's gone: choose one.
@@ -494,7 +560,7 @@ pub fn run_soon(cmd: Command) {
 pub enum Ended {
     Finished(Finished),
     /// It never opened: the screen couldn't be captured, or no window could be made.
-    CouldNotCapture,
+    CouldNotCapture(capture::Failure),
     /// It panicked. The crash file has what happened.
     Crashed,
 }
@@ -502,13 +568,13 @@ pub enum Ended {
 fn overlay_ended(ended: Ended) {
     match ended {
         Ended::Finished(done) => finish(done),
-        Ended::CouldNotCapture => could_not_capture(),
+        Ended::CouldNotCapture(why) => could_not_capture(&why),
         Ended::Crashed => crash::report("The capture"),
     }
 }
 
-fn could_not_capture() {
-    notify::show("Couldn't capture the screen", "Try again in a moment.", None, notify::Click::None, true);
+fn could_not_capture(why: &capture::Failure) {
+    notify::show("Couldn't capture the screen", &why.advice(), None, notify::Click::None, true);
 }
 
 /// What to capture with no overlay.
@@ -535,15 +601,17 @@ fn capture_now(area: Area, s: &Settings) {
                 capture::monitor_under_pointer(&monitors).map(|m| m.rect)
             }
         };
-        let shot = rect.and_then(|rect| capture::grab(rect, with_pointer).map(|img| (rect, img)));
+        let shot = rect.ok_or(capture::Failure::NoDisplay).and_then(|rect| Ok((rect, capture::grab(rect, with_pointer)?)));
         Job::Captured { shot, enter, tool, style }
     });
 }
 
 /// Results from worker threads.
 enum Job {
-    /// A capture made with no overlay, or `None` if the screen couldn't be captured.
-    Captured { shot: Option<(IRect, Image)>, enter: EnterAction, tool: prism_core::doc::Tool, style: prism_core::doc::Style },
+    /// A capture made with no overlay, or why there isn't one.
+    Captured { shot: Result<(IRect, Image), capture::Failure>, enter: EnterAction, tool: prism_core::doc::Tool, style: prism_core::doc::Style },
+    /// Ready for the clipboard. The capture comes too: a clipboard that won't take it mustn't
+    /// be the end of it.
     CopyReady { img: Image, png: Option<Vec<u8>>, thumb: Image, saved: Option<Result<Kept, String>> },
     /// Saved, or not: then the capture comes back with the reason, so it can still be saved
     /// somewhere else rather than being lost.
@@ -650,7 +718,9 @@ fn thumbnail(img: &Image) -> Image {
 /// If that can't be done it's saved in a spare folder instead. Only if nowhere takes it does
 /// the capture come back, with the reason.
 fn save_job(img: Image, to: SaveTo) {
+    let saving = Saving::begin();
     spawn(move || {
+        let _saving = saving;
         let thumb = thumbnail(&img);
         let tried = match &to {
             Ok(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -739,7 +809,7 @@ fn finish(done: Finished) {
             if clipboard::set_text(&hex) {
                 notify(&format!("Copied {hex}"), &format!("rgb({}, {}, {})", c.r, c.g, c.b), None, notify::Click::None);
             } else {
-                could_not_copy(None);
+                could_not_copy();
             }
         }
     }
@@ -747,7 +817,9 @@ fn finish(done: Finished) {
 
 /// Encode once on a worker; the PNG goes on the clipboard and, if asked, to a file.
 fn copy_job(img: Image, save: bool, dir: PathBuf, pattern: String) {
+    let saving = Saving::begin();
     spawn(move || {
+        let _saving = saving;
         let png = prism_core::image::encode_png(&img);
         let saved = save.then(|| match &png {
             Ok(png) => save_or_keep(png, (img.w, img.h), &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
@@ -765,8 +837,9 @@ fn notify(title: &str, body: &str, thumb: Option<&Image>, click: notify::Click) 
     }
 }
 
-fn could_not_copy(thumb: Option<&Image>) {
-    notify::show("Couldn't copy", "The clipboard isn't answering. Try again.", thumb, notify::Click::None, true);
+/// For text. A capture that can't be copied is offered to be saved instead.
+fn could_not_copy() {
+    notify::show("Couldn't copy", "The clipboard isn't answering. Try again.", None, notify::Click::None, true);
 }
 
 /// Say that a capture was saved, but not where it was meant to go, and why. Shown whatever
@@ -779,7 +852,7 @@ fn saved_elsewhere(title: &str, why: &str, path: PathBuf, thumb: &Image) {
 
 fn job_done(job: Job) {
     match job {
-        Job::Captured { shot: Some((rect, img)), enter, tool, style } => {
+        Job::Captured { shot: Ok((rect, img)), enter, tool, style } => {
             let outcome = match enter {
                 EnterAction::Copy => Outcome::Copy(img),
                 EnterAction::Save => Outcome::Save(img),
@@ -787,12 +860,16 @@ fn job_done(job: Job) {
             };
             finish(Finished { outcome, tool, style, screen_rect: Some(rect) });
         }
-        Job::Captured { shot: None, .. } => could_not_capture(),
+        Job::Captured { shot: Err(why), .. } => could_not_capture(&why),
         Job::CopyReady { img, png, thumb, saved } => {
             let ok = clipboard::set_image(&img, png.as_deref());
-            drop(img);
             match (ok, saved) {
-                (false, _) => could_not_copy(Some(&thumb)),
+                (false, None) => offer_to_save_elsewhere("Couldn't copy \u{00B7} click to save it instead", "The clipboard isn't answering. The capture is kept while this is showing.", Rc::new(img)),
+                (false, Some(Err(e))) => offer_to_save_elsewhere("Couldn't copy or save \u{00B7} click to choose where", &e, Rc::new(img)),
+                (false, Some(Ok(Kept { path, instead_of }))) => {
+                    let body = instead_of.unwrap_or_else(|| "The clipboard isn't answering.".into());
+                    notify::show("Saved, but not copied \u{00B7} click to show", &format!("{body} It's in {}.", path.display()), Some(&thumb), notify::Click::Reveal(path), true);
+                }
                 (true, Some(Ok(Kept { path, instead_of: None }))) => notify("Copied and saved · click to show", &file_label(&path), Some(&thumb), notify::Click::Reveal(path)),
                 (true, Some(Ok(Kept { path, instead_of: Some(why) }))) => saved_elsewhere("Copied, and saved somewhere else · click to show", &why, path, &thumb),
                 (true, Some(Err(e))) => {
@@ -823,7 +900,7 @@ fn job_done(job: Job) {
                 let title = if lines == 1 { "Copied text".to_string() } else { format!("Copied {lines} lines of text") };
                 notify(&title, &text, None, notify::Click::None);
             } else {
-                could_not_copy(None);
+                could_not_copy();
             }
         }
         Job::Ocr { result: Err(e) } => {

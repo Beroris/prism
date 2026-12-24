@@ -76,6 +76,11 @@ pub struct Options {
     pub accent: Rgba,
 }
 
+/// Where the pointer is for an overlay it isn't on: a host with an overlay to each monitor opens
+/// the others with this, and [`Overlay::on_pointer_left`] puts one back to it. Nothing under it
+/// is picked out, and nothing is captured by a key pressed there.
+pub const AWAY: (i32, i32) = (-1_000_000, -1_000_000);
+
 impl Options {
     /// A plain capture with nothing changed from how Prism comes: for pictures of the overlay,
     /// and for tests.
@@ -615,7 +620,7 @@ impl<H: Host> Overlay<H> {
 
     fn update_hover(&mut self) {
         let (x, y) = self.mouse;
-        self.hover_window = if self.sel.is_none() {
+        self.hover_window = if self.sel.is_none() && self.mouse != AWAY {
             self.windows
                 .iter()
                 .find(|w| w.contains(x, y))
@@ -2306,6 +2311,27 @@ impl<H: Host> Overlay<H> {
         }
     }
 
+    /// The pointer went to another monitor's overlay: nothing here is under it any more. In the
+    /// middle of a drag it's still this overlay's, wherever it is.
+    pub fn on_pointer_left(&mut self) {
+        if self.mouse == AWAY || !self.drag_is_none() {
+            return;
+        }
+        self.mouse = AWAY;
+        self.hover_btn = None;
+        self.update_hover();
+        self.refresh();
+    }
+
+    /// The host has fresh pixels for [`Host::grab_around`], where it couldn't hand them over at
+    /// once: ask for them again and show them.
+    pub fn on_sample_ready(&mut self) {
+        if self.live && self.mouse != AWAY {
+            self.sample_under_cursor();
+            self.refresh();
+        }
+    }
+
     /// Whether text is being typed onto the capture, so that what the keyboard types is text
     /// and not the overlay's one-key shortcuts. A host whose system has input methods turns
     /// them on while this is true, and leaves them out of the way otherwise.
@@ -2550,6 +2576,8 @@ mod tests {
     struct Nowhere {
         held: Rc<Cell<Mods>>,
         asked_where_to_save: Rc<Cell<bool>>,
+        /// The shade of the pixels round the pointer, when there are any.
+        around: Rc<Cell<Option<u8>>>,
     }
 
     impl Host for Nowhere {
@@ -2577,8 +2605,9 @@ mod tests {
         fn grab_screen(&self, _: bool) -> Option<Image> {
             None
         }
-        fn grab_around(&self, _: IRect) -> Option<Image> {
-            None
+        fn grab_around(&self, area: IRect) -> Option<Image> {
+            let shade = self.around.get()?;
+            Image::from_bgra(area.w as u32, area.h as u32, vec![shade; area.w as usize * area.h as usize * 4])
         }
         fn ask_where_to_save(&self) {
             self.asked_where_to_save.set(true);
@@ -3174,6 +3203,56 @@ mod tests {
         ov.on_mouse_down(500, 100);
         ov.on_mouse_up(500, 100);
         assert_eq!(ov.sel, Some(IRect::new(400, 0, 300, 300)));
+    }
+
+    #[test]
+    fn nothing_is_picked_out_on_a_monitor_the_pointer_has_left() {
+        let mut ov = overlay();
+        ov.on_mouse_move(200, 200);
+        assert_eq!(ov.hover_window, Some(IRect::new(100, 100, 500, 400)));
+        ov.on_pointer_left();
+        assert_eq!((ov.hover_window, ov.bright()), (None, None));
+        // Nothing is under the pointer here, so there's nothing for a key to capture.
+        ov.on_key(Key::Enter);
+        assert!(ov.take_finished().is_none());
+        // It comes back.
+        ov.on_mouse_move(200, 200);
+        assert_eq!(ov.hover_window, Some(IRect::new(100, 100, 500, 400)));
+        // The toolbar's highlight goes too, and the region stays.
+        chosen(&mut ov);
+        let button = ov.toolbar().unwrap().buttons[0].1;
+        ov.on_mouse_move(button.x + 2, button.y + 2);
+        assert!(ov.hover_btn.is_some());
+        ov.on_pointer_left();
+        assert!(ov.hover_btn.is_none() && ov.sel.is_some());
+    }
+
+    #[test]
+    fn a_drag_goes_on_when_the_pointer_leaves_the_monitor() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        ov.set_tool(Tool::Draw);
+        ov.on_mouse_down(500, 300);
+        ov.on_mouse_move(600, 350);
+        ov.on_pointer_left();
+        ov.on_mouse_move(620, 360);
+        ov.on_mouse_up(640, 370);
+        ov.on_pointer_left();
+        let Shape::Pen { pts, .. } = &**ov.doc.shapes().last().unwrap() else { panic!("no stroke") };
+        assert!(pts.iter().all(|p| p.x >= 500.0 && p.y >= 300.0), "{pts:?}");
+    }
+
+    #[test]
+    fn the_live_magnifier_shows_pixels_that_arrive_after_the_pointer_has_stopped() {
+        let host = Nowhere::default();
+        let around = host.around.clone();
+        around.set(Some(10));
+        let mut ov = Overlay::new(Setup { host, ..setup(None) }, Options::plain(Rgba::RED));
+        ov.on_mouse_move(300, 300);
+        assert_eq!(ov.rgb_at(300, 300), Some((10, 10, 10)));
+        around.set(Some(200));
+        ov.on_sample_ready();
+        assert_eq!(ov.rgb_at(300, 300), Some((200, 200, 200)));
     }
 
     #[test]

@@ -44,11 +44,13 @@ pub fn spare_dir() -> PathBuf {
 }
 
 /// The socket a second start hands its command over on, and the lock that says who's first.
-/// In `$XDG_RUNTIME_DIR`, which is the user's own and is cleared when they sign out.
+/// In `$XDG_RUNTIME_DIR`, which is the user's own and is cleared when they sign out, or beside
+/// the settings where a session has none. Never in `/tmp`, where another user could be there
+/// first.
 pub fn runtime_dir() -> PathBuf {
     let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
         Some(run) => run.join("prism"),
-        None => std::env::temp_dir().join(format!("prism-{}", rustix::process::getuid().as_raw())),
+        None => data_dir_path().join("run"),
     };
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -87,14 +89,44 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// A line for whoever started Prism from a terminal. Nothing is kept: there's no log file.
+/// A line for whoever started Prism from a terminal. Nothing is kept: there's no log file. The
+/// terminal may have been closed since, which `eprintln!` would panic over.
 pub fn log(msg: &str) {
-    eprintln!("prism: {msg}");
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "prism: {msg}");
+}
+
+/// A folder as someone typed it in Settings: `~` is the home folder, and one that doesn't say
+/// where it starts is in there too. Taken as it stands it would depend on where Prism was
+/// started from.
+pub fn typed_folder(text: &str) -> PathBuf {
+    let text = text.trim();
+    match text.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with('/') => home().join(rest.trim_start_matches('/')),
+        // An absolute path stays as it is.
+        _ => home().join(text),
+    }
 }
 
 /// The program to start for "Prism": the AppImage if that's what's running, or this binary.
 pub fn exe() -> PathBuf {
-    std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| PathBuf::from("prism"))
+    std::env::var_os("APPIMAGE").map(PathBuf::from).unwrap_or_else(own_binary)
+}
+
+/// This binary. Once an upgrade has put a new one in its place, the kernel calls the one that's
+/// running "/usr/bin/prism (deleted)": the new one is where it was.
+pub fn own_binary() -> PathBuf {
+    std::env::current_exe().map(|path| without_deleted(&path)).unwrap_or_else(|_| PathBuf::from("prism"))
+}
+
+fn without_deleted(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(b" (deleted)") {
+        Some(there) if !path.exists() => PathBuf::from(std::ffi::OsStr::from_bytes(there)),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// The command to type or bind for `arg` ("--region"), as short as will work: `prism` if
@@ -186,6 +218,27 @@ pub mod tests {
         assert_eq!(names, ["settings.json"]);
         // Nowhere to write: the error comes back, and still nothing is left behind.
         assert!(write_atomic(&folder.0.join("no such folder").join("x"), b"x").is_err());
+    }
+
+    #[test]
+    fn a_folder_typed_in_settings_is_found_from_home() {
+        assert_eq!(typed_folder("~"), home());
+        assert_eq!(typed_folder(" ~/Pictures/Shots "), home().join("Pictures/Shots"));
+        assert_eq!(typed_folder("Pictures/Shots"), home().join("Pictures/Shots"));
+        assert_eq!(typed_folder("/srv/shots"), PathBuf::from("/srv/shots"));
+        // Only a tilde on its own names the home folder: this is some other folder's name.
+        assert_eq!(typed_folder("~shots"), home().join("~shots"));
+    }
+
+    #[test]
+    fn a_binary_replaced_by_an_upgrade_is_found_where_it_was() {
+        assert_eq!(without_deleted(Path::new("/usr/bin/prism (deleted)")), PathBuf::from("/usr/bin/prism"));
+        assert_eq!(without_deleted(Path::new("/usr/bin/prism")), PathBuf::from("/usr/bin/prism"));
+        // One that really is called that.
+        let folder = Folder::new("deleted");
+        let odd = folder.0.join("prism (deleted)");
+        std::fs::write(&odd, b"").unwrap();
+        assert_eq!(without_deleted(&odd), odd);
     }
 
     #[test]

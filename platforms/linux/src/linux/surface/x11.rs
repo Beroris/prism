@@ -143,6 +143,8 @@ struct X {
     /// Taken off the screen for a while, as for a dialog that would open behind it. What's
     /// painted meanwhile is kept and shown when it comes back.
     hidden: bool,
+    /// The window that had the keyboard before this one took it, to give it back to.
+    focus_before: Option<u32>,
     keyboard: Option<Keyboard>,
     cursors: Option<x11rb::cursor::Handle>,
     loaded: HashMap<Cursor, u32>,
@@ -234,6 +236,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
         drawn: false,
         mapped: false,
         hidden: false,
+        focus_before: None,
         cursors,
         loaded: HashMap::new(),
         cursor: Cursor::Arrow,
@@ -302,8 +305,7 @@ pub fn run<H: Handler>(monitors: &[Monitor], options: Options, make: impl FnOnce
     }
     drop(handler);
     // Off the screen, and the keyboard given back, before this returns.
-    let _ = x.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-    let _ = x.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+    x.let_go();
     let _ = x.conn.destroy_window(x.window);
     let _ = x.conn.sync();
     Ok(())
@@ -328,8 +330,21 @@ impl X {
             std::thread::sleep(Duration::from_millis(15));
         }
         let _ = self.conn.grab_pointer(false, self.window, pointer_events(), GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, cursor, x11rb::CURRENT_TIME).map(|c| c.reply());
+        // Zero and one aren't windows: nothing has the keyboard, or whatever is under the pointer.
+        self.focus_before = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()).map(|r| r.focus).filter(|focus| *focus > 1 && *focus != self.window);
         let _ = self.conn.set_input_focus(xproto::InputFocus::POINTER_ROOT, self.window, x11rb::CURRENT_TIME);
         self.mapped = true;
+    }
+
+    /// Give back the keyboard and the pointer, and leave the keyboard with the window that had
+    /// it: the window manager doesn't know this one, so it wouldn't. If that window has gone
+    /// meanwhile, the server says so and nothing comes of it.
+    fn let_go(&mut self) {
+        let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        if let Some(window) = self.focus_before.take() {
+            let _ = self.conn.set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        }
     }
 
     /// Show a rectangle of the kept pixels.
@@ -532,8 +547,7 @@ impl Session for X {
             // The picture comes back with the exposure that follows.
             self.map();
         } else if !visible && self.mapped {
-            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            self.let_go();
             let _ = self.conn.unmap_window(self.window);
             self.mapped = false;
         }

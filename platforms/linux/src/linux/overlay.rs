@@ -8,6 +8,9 @@
 //! it. Here they only note what was asked ([`Asked`]); the notes are acted on as soon as the
 //! call into the overlay returns.
 //!
+//! A region stays within one window. Until one is chosen, keys go to the window the pointer is
+//! in; once one is, that window has the capture to itself and the others only stay dimmed.
+//!
 //! The screen is always captured first and shown frozen. Capturing while the screen stays live
 //! isn't offered on Linux yet: see [`live_unavailable`].
 
@@ -17,7 +20,7 @@ use super::text::PangoText;
 use super::{capture, crash, look, session, util};
 use prism_core::{IRect, Image};
 use prism_overlay::damage::gather;
-use prism_overlay::{Cursor, Finished, Key, Mods, Options, Setup, Timer};
+use prism_overlay::{AWAY, Cursor, Finished, Key, Mods, Options, Setup, Timer};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -176,7 +179,10 @@ pub fn open(opts: Options, token: Option<String>, ended: impl FnOnce(Ended) + Se
 
 fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
     let started = std::time::Instant::now();
-    let Some(grabbed) = capture::grab_monitors(opts.capture_cursor) else { return Ended::CouldNotCapture };
+    let grabbed = match capture::grab_monitors(opts.capture_cursor) {
+        Ok(grabbed) => grabbed,
+        Err(why) => return Ended::CouldNotCapture(why),
+    };
     let grabbing = started.elapsed();
     let monitors: Vec<capture::Monitor> = grabbed.iter().map(|(m, _)| m.clone()).collect();
     let on_screen = capture::windows();
@@ -186,6 +192,7 @@ fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
         let (notes, inbox) = mpsc::channel();
         *REACH.lock().unwrap_or_else(|e| e.into_inner()) = Some((notes, session.waker()));
         let motion = look::motion();
+        let elsewhere = if session.windows().len() > 1 { AWAY } else { NOWHERE };
         let mut overlays = Vec::new();
         let mut asked = Vec::new();
         for (at, info) in session.windows().iter().enumerate() {
@@ -198,7 +205,7 @@ fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
             let notes = Rc::new(Asked::default());
             // Where the pointer is isn't known on Wayland until it moves in a window: until
             // then it's nowhere on this one.
-            let mouse = session.pointer().filter(|(window, ..)| *window == at).map_or(NOWHERE, |(_, x, y)| (x, y));
+            let mouse = session.pointer().filter(|(window, ..)| *window == at).map_or(elsewhere, |(_, x, y)| (x, y));
             let setup = Setup {
                 host: Window { motion, asked: Some(notes.clone()) },
                 text: PangoText::new(),
@@ -216,7 +223,7 @@ fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
             asked.push(notes);
         }
         util::log(&format!("overlay: captured in {grabbing:?}, composed {:?} after the start", started.elapsed()));
-        let mut open = Open { unshown: overlays.iter().map(|overlay: &Overlay| vec![overlay.bounds()]).collect(), overlays, asked, inbox, finished: result, active: 0, choosing: None, typing: false, script: Script::from_env() };
+        let mut open = Open { unshown: overlays.iter().map(|overlay: &Overlay| vec![overlay.bounds()]).collect(), overlays, asked, inbox, finished: result, active: 0, over: 0, choosing: None, hidden: false, typing: false, script: Script::from_env() };
         for at in 0..open.overlays.len() {
             open.after(session, at);
         }
@@ -229,7 +236,7 @@ fn capture_and_run(opts: Options, token: Option<String>) -> Ended {
         Ok(()) => finished.take().map_or(Ended::Finished(cancelled()), Ended::Finished),
         Err(why) => {
             util::log(&format!("overlay: {why}"));
-            Ended::CouldNotCapture
+            Ended::CouldNotCapture(capture::Failure::Other("The desktop wouldn't show Prism's window.".into()))
         }
     }
 }
@@ -255,7 +262,9 @@ fn same(opts: &Options) -> Options {
     }
 }
 
-/// A point that's on no monitor, for a pointer that's somewhere else.
+/// A point that's on no monitor, for the only window there is when the pointer's place isn't
+/// known yet: what's nearest is picked out, so Enter has something to capture. With more windows
+/// than one it's [`AWAY`], or every monitor would look picked.
 const NOWHERE: (i32, i32) = (-100_000, -100_000);
 /// The timer that steps a script (see [`Script`]). An overlay's own timers are numbered from
 /// its window: three to a window.
@@ -283,8 +292,12 @@ struct Open {
     finished: Rc<Cell<Option<Finished>>>,
     /// The window the pointer was last in: keys go to its overlay.
     active: usize,
+    /// The window the pointer is over, which once a region is chosen may not be the one with it.
+    over: usize,
     /// The window whose overlay is waiting for the file chooser.
     choosing: Option<usize>,
+    /// The windows are off the screen, so that the file chooser isn't behind them.
+    hidden: bool,
     /// Text is being typed somewhere, so the input method is on.
     typing: bool,
     script: Option<Script>,
@@ -337,6 +350,21 @@ fn letter_at(code: u32) -> Option<char> {
 }
 
 impl Open {
+    /// The window a region has been chosen in, which then has the capture to itself.
+    fn owner(&self) -> Option<usize> {
+        self.overlays.iter().position(|overlay| overlay.selection_size().is_some())
+    }
+
+    /// Whether another window has the region, so this one takes no part.
+    fn sidelined(&self, window: usize) -> bool {
+        self.owner().is_some_and(|owner| owner != window)
+    }
+
+    /// The window whose overlay the keyboard is for, whichever one the desktop gives it to.
+    fn keys_go_to(&self) -> usize {
+        self.owner().unwrap_or(self.active)
+    }
+
     /// Act on what an overlay asked of its window during the call just made into it, and close
     /// if that call finished the capture. Called after every one.
     fn after(&mut self, session: &mut dyn Session, at: usize) {
@@ -359,7 +387,9 @@ impl Open {
             let origin = session.windows()[at].rect;
             session.move_pointer(at, x - origin.x, y - origin.y);
         }
-        if at == self.active {
+        if self.sidelined(self.over) {
+            session.set_cursor(surface::Cursor::Arrow);
+        } else if at == self.over {
             session.set_cursor(shape(self.overlays[at].cursor()));
         }
         if asked.save_as.take() {
@@ -383,6 +413,7 @@ impl Open {
         if parent.is_none() {
             // A dialog that can't be put in front of the overlay would open behind it.
             session.set_visible(false);
+            self.hidden = true;
         }
         super::app::ask_where_to_save(parent.unwrap_or_default(), size, |chosen| send(Note::SaveAs(chosen)));
     }
@@ -392,9 +423,15 @@ impl Open {
             Note::Close => session.close(),
             Note::SaveAs(chosen) => {
                 let Some(at) = self.choosing.take() else { return };
-                session.set_visible(true);
                 if !self.overlays[at].save_as_answer(chosen) {
                     // Back to the capture, as it was.
+                    if std::mem::take(&mut self.hidden) {
+                        session.set_visible(true);
+                        // A window that's been off the screen has nothing in it.
+                        for (unshown, overlay) in self.unshown.iter_mut().zip(&self.overlays) {
+                            *unshown = vec![overlay.bounds()];
+                        }
+                    }
                     self.overlays[at].refresh();
                 }
                 self.after(session, at);
@@ -403,7 +440,7 @@ impl Open {
     }
 
     fn key_down(&mut self, session: &mut dyn Session, sym: u32, code: u32, text: &str) {
-        let at = self.active;
+        let at = self.keys_go_to();
         self.overlays[at].on_key(key_of(sym, code));
         self.after(session, at);
         // Alt and the logo key with a letter are shortcuts of the desktop's, not typing.
@@ -433,6 +470,13 @@ impl surface::Handler for Open {
         if self.finished_or_closing() {
             return;
         }
+        if matches!(event, Event::PointerMove { .. } | Event::Button { .. } | Event::DoubleClick { .. } | Event::Scroll { .. }) {
+            self.over = window;
+            if self.sidelined(window) {
+                session.set_cursor(surface::Cursor::Arrow);
+                return;
+            }
+        }
         match event {
             Event::PointerMove { x, y } => {
                 self.active = window;
@@ -443,7 +487,7 @@ impl surface::Handler for Open {
                 // With one window the pointer has only gone to something drawn over it, and
                 // comes back. With more, it's on another monitor now.
                 if self.overlays.len() > 1 {
-                    self.overlays[window].on_mouse_move(NOWHERE.0, NOWHERE.1);
+                    self.overlays[window].on_pointer_left();
                     self.after(session, window);
                 }
             }
@@ -469,7 +513,7 @@ impl surface::Handler for Open {
             Event::KeyDown { sym, code, text } => self.key_down(session, sym, code, &text),
             Event::KeyUp { .. } => {}
             Event::Text(text) => {
-                let at = self.active;
+                let at = self.keys_go_to();
                 for ch in text.chars() {
                     if self.finished_or_closing() {
                         return;
@@ -484,7 +528,7 @@ impl surface::Handler for Open {
                 }
                 // Shift and Ctrl change what a drag does, and turn the highlighter's snapping
                 // off and on mid-stroke: show it straight away.
-                let at = self.active;
+                let at = self.keys_go_to();
                 self.overlays[at].on_modifier();
                 self.after(session, at);
             }
@@ -665,7 +709,7 @@ fn selftest_base() -> Option<(Image, f32)> {
         let scale = by_hand.or_else(|| capture::monitors().first().map(|m| m.scale)).unwrap_or(1.0);
         return Some((base, scale));
     }
-    let (monitor, base) = capture::grab_monitors(false)?.into_iter().next()?;
+    let (monitor, base) = capture::grab_monitors(false).ok()?.into_iter().next()?;
     Some((base, by_hand.unwrap_or(monitor.scale)))
 }
 

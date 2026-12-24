@@ -11,7 +11,8 @@ use prism_core::settings::{EnterAction, Loaded, Settings};
 use prism_core::{IRect, Image, naming};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 const HK_REGION: u32 = 1;
 const HK_SCREEN: u32 = 2;
@@ -90,6 +91,25 @@ thread_local! {
     /// A capture that was asked for while Prism wasn't allowed to record the screen. It runs
     /// once it is.
     static WAITING: Cell<Option<Command>> = const { Cell::new(None) };
+}
+
+/// Captures being encoded and saved on workers.
+static SAVING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counted in [`SAVING`] for as long as it's held, however the work ends.
+struct Saving;
+
+impl Saving {
+    fn begin() -> Saving {
+        SAVING.fetch_add(1, Ordering::SeqCst);
+        Saving
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        SAVING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -342,12 +362,33 @@ pub fn start(first_command: Option<Command>, background: bool) {
     }
 }
 
-/// Prism is quitting: let go of what the system holds for it.
+/// Prism is quitting: let go of what the system holds for it. A capture still being written to
+/// disk gets up to five seconds more, since quitting mustn't lose it.
 pub fn stop() {
     overlay::close();
     release_all();
     toast::close();
     menubar::remove();
+    let until = Instant::now() + Duration::from_secs(5);
+    while SAVING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Quit, once the captures still being worked on are done: copied as well as saved, which needs
+/// the run loop going. Up to five seconds, looking every twentieth of one.
+fn quit(looks: u32) {
+    let busy = SAVING.load(Ordering::SeqCst) > 0;
+    if busy && looks < 100 {
+        return util::after(0.05, move || quit(looks + 1));
+    }
+    if !busy && looks > 0 && looks < 100 {
+        // Just finished: its result gets here, and to the clipboard, before the next look.
+        return util::after(0.05, || quit(100));
+    }
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
+    }
 }
 
 /// The style and choices a capture opens with, from the settings.
@@ -426,11 +467,7 @@ pub fn run(cmd: Command) {
         },
         Command::Settings => settings_win::open(),
         Command::Welcome => welcome::open(),
-        Command::Quit => {
-            if let Some(mtm) = objc2::MainThreadMarker::new() {
-                objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
-            }
-        }
+        Command::Quit => quit(0),
     }
 }
 
@@ -473,7 +510,9 @@ fn capture_now(rect: IRect, s: &Settings) {
 
 /// Results from worker threads.
 enum Job {
-    CopyReady { png: Option<Vec<u8>>, tiff: Option<Vec<u8>>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
+    /// Ready for the clipboard. The capture comes too: a clipboard that won't take it mustn't
+    /// be the end of it.
+    CopyReady { img: Image, png: Option<Vec<u8>>, tiff: Option<Vec<u8>>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
     /// Saved, or not: then the capture comes back with the reason, so it can still be saved
     /// somewhere else rather than being lost.
     Saved { result: Result<Kept, (String, Image)>, thumb: Image, near: Option<IRect> },
@@ -592,7 +631,9 @@ fn encode(img: &Image, scale: f32) -> Result<Vec<u8>, String> {
 /// the capture come back, with the reason.
 fn save_job(img: Image, to: SaveTo, near: Option<IRect>) {
     let scale = scale_near(near);
+    let saving = Saving::begin();
     spawn(move || {
+        let _saving = saving;
         let thumb = pixels::thumbnail(&img, THUMB.0, THUMB.1);
         let tried = match &to {
             Ok(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -680,7 +721,9 @@ fn finish(done: Finished) {
 /// Encode once on a worker; the PNG goes on the clipboard and, if asked, to a file.
 fn copy_job(img: Image, save: bool, dir: PathBuf, pattern: String, near: Option<IRect>) {
     let scale = scale_near(near);
+    let saving = Saving::begin();
     spawn(move || {
+        let _saving = saving;
         let png = encode(&img, scale);
         let saved = save.then(|| match &png {
             Ok(png) => save_or_keep(png, (img.w, img.h), &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
@@ -688,7 +731,7 @@ fn copy_job(img: Image, save: bool, dir: PathBuf, pattern: String, near: Option<
         });
         let tiff = pixels::tiff(&img, scale);
         let thumb = pixels::thumbnail(&img, THUMB.0, THUMB.1);
-        Job::CopyReady { png: png.ok(), tiff, thumb, near, saved }
+        Job::CopyReady { img, png: png.ok(), tiff, thumb, near, saved }
     });
 }
 
@@ -711,10 +754,19 @@ fn job_done(job: Job) {
         READING.set(READING.get() + 1);
     }
     match job {
-        Job::CopyReady { png, tiff, thumb, near, saved } => {
+        Job::CopyReady { img, png, tiff, thumb, near, saved } => {
             let ok = clipboard::set_image(png.as_deref(), tiff.as_deref());
             match (ok, saved) {
-                (false, _) => toast::show("Couldn\u{2019}t copy", "The clipboard wouldn\u{2019}t take the picture. Try again.", Some(&thumb), near, toast::Click::None),
+                (false, None) => {
+                    let body = "The clipboard wouldn\u{2019}t take the picture. It\u{2019}s kept while this is showing.";
+                    offer_to_save_elsewhere("Couldn\u{2019}t copy \u{00B7} click to save it instead", body, std::rc::Rc::new(img), near)
+                }
+                (false, Some(Err(e))) => offer_to_save_elsewhere("Couldn\u{2019}t copy or save \u{00B7} click to choose where", &e, std::rc::Rc::new(img), near),
+                (false, Some(Ok(Kept { path, instead_of }))) => {
+                    let why = instead_of.unwrap_or_else(|| "The clipboard wouldn\u{2019}t take the picture.".to_string());
+                    let body = format!("{why} It\u{2019}s in {}.", util::tilde(&path));
+                    toast::show_for("Saved, but not copied \u{00B7} click to show", &body, Some(&thumb), near, toast::Click::Reveal(path), toast::ATTENTION_MS);
+                }
                 (true, Some(Ok(Kept { path, instead_of: None }))) => {
                     notify("Copied and saved \u{00B7} click to show", &file_label(&path), Some(&thumb), near, toast::Click::Reveal(path))
                 }

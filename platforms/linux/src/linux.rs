@@ -29,7 +29,8 @@ const USAGE: &str = "Prism: screenshots and annotation.
 Usage: prism [COMMAND]
 
   --region        Choose a region to capture (the default once Prism is running)
-  --screen        Capture the screen the pointer is on
+  --screen        Capture the screen the pointer is on (on Wayland with several
+                  monitors, the one you click)
   --text          Choose a region and copy its text
   --last          Capture the last region again
   --last-markup   Open the last region again, ready to mark up

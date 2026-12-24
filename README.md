@@ -59,11 +59,12 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 |---|---|---|
 | Runs on | macOS 14 or later, Apple silicon and Intel | X11 and Wayland, with GTK 4.12 and libadwaita 1.5 or later |
 | Capture a region or a window | ⇧⌘2 | Ctrl+Alt+S |
-| Capture the screen under the pointer | ⇧⌘1 | Ctrl+Alt+Shift+S |
+| Capture the screen under the pointer | ⇧⌘1 | Ctrl+Alt+Shift+S. Wayland doesn't say where the pointer is, so with several monitors you click the one you want. |
 | Copy text from a region | ⌃⌥T | Ctrl+Alt+Shift+T |
 | The last region again / ready to mark up | ⌃⌥O / ⌃⌥⇧O | Ctrl+Alt+O / Ctrl+Alt+Shift+O |
 | Taking the screen | ScreenCaptureKit. macOS asks once for the Screen Recording permission, and the welcome takes you to it. | Straight from the X server on X11. On Wayland, through the desktop's screenshot portal, which took about 0.6 s on GNOME and 0.3 s on Sway. |
 | Clicking a window to take it | Yes | On X11. Wayland doesn't tell an app where other windows are, so a click takes the monitor. |
+| The mouse pointer in a capture | Yes | On X11. Wayland's screenshots leave it out. |
 | Live capture | Yes | Not yet: the screen is always frozen |
 | Copy text (OCR) | Built in, through Vision. The first read after installing or updating Prism took up to 26 s on the Mac it was measured on, while macOS got its model ready, and about a third of a second after that. | Needs Tesseract (`tesseract-ocr`) installed. Without it, Prism says so and gives the command. |
 | Shortcuts | Work everywhere | Work everywhere on X11. On Wayland they go through the desktop's global shortcuts portal, which GNOME offers only to an installed copy, and it asks you to confirm them once. A copy run from a folder shows the commands to bind by hand instead. |

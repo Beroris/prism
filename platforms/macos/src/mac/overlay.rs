@@ -17,7 +17,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use prism_core::{IRect, Image};
 pub use prism_overlay::{Finished, Mode, Options, Outcome};
-use prism_overlay::{Cursor, Host, Key, Mods, Setup, Timer};
+use prism_overlay::{AWAY, Cursor, Host, Key, Mods, Setup, Timer};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -30,8 +30,6 @@ const BRUSH_TIMER: u32 = 3;
 /// How far two fingers travel on a trackpad for one step of the size, in points. A wheel's
 /// notch is one step whatever it reports.
 const TRACKPAD_STEP: f32 = 28.0;
-/// Where the pointer is taken to be, for a display it isn't on: nowhere near.
-const AWAY: i32 = -1_000_000;
 
 fn timer_id(timer: Timer) -> u32 {
     match timer {
@@ -150,8 +148,8 @@ impl Host for Window {
 
     /// Asked for on every move of the pointer, and a capture takes longer than the gap between
     /// two moves. So this never waits for one: it hands back the pixels captured last, and
-    /// sends for fresh ones if none are on their way. When they arrive the overlay is told the
-    /// pointer is where it is (see `sampled`), which brings it back here for them. The
+    /// sends for fresh ones if none are on their way. When they arrive the overlay is told (see
+    /// `sampled`), which brings it back here for them. The
     /// magnifier is a move behind while the pointer is moving and exact once it rests.
     fn grab_around(&self, area: IRect) -> Option<Image> {
         let local = area.offset(-self.display.pixels.x, -self.display.pixels.y);
@@ -192,8 +190,6 @@ struct Pane {
     overlay: RefCell<Option<Overlay>>,
     /// How far a trackpad has scrolled since the last step of the size.
     scrolled: Cell<f32>,
-    /// Where the pointer last was on this display.
-    pointer: Cell<(i32, i32)>,
 }
 
 /// An open capture: every display's overlay.
@@ -276,7 +272,7 @@ pub fn open(options: &dyn Fn() -> Options, done: fn(Finished)) -> Result<(), cap
         let mouse = if index == under_pointer {
             (((px - display.frame.x as f64) * display.scale as f64) as i32, ((py - display.frame.y as f64) * display.scale as f64) as i32)
         } else {
-            (AWAY, AWAY)
+            AWAY
         };
         let setup = Setup {
             host: Window::new(Some(surface.clone()), display, index, up.clone()),
@@ -299,7 +295,7 @@ pub fn open(options: &dyn Fn() -> Options, done: fn(Finished)) -> Result<(), cap
             surface.present(back, &[overlay.bounds()]);
         }
         surface.set_cursor(cursor_of(overlay.cursor()));
-        panes.push(Pane { surface, overlay: RefCell::new(Some(overlay)), scrolled: Cell::new(0.0), pointer: Cell::new(mouse) });
+        panes.push(Pane { surface, overlay: RefCell::new(Some(overlay)), scrolled: Cell::new(0.0) });
     }
     let owner = preset.and_then(|r| capture::display_of(&displays, r)).and_then(|d| displays.iter().position(|other| other.id == d.id));
     let open = Rc::new(Session { panes, owner: Cell::new(owner), before, done });
@@ -394,16 +390,19 @@ fn handle(index: usize, event: surface::Event) {
             if owner.is_none() {
                 pane.surface.take_keyboard();
             }
-            pane.pointer.set((x, y));
             ov.on_mouse_move(x, y);
         }
         // Gone to another display: nothing here is under it any more.
-        Event::PointerLeft => {
-            pane.pointer.set((AWAY, AWAY));
-            ov.on_mouse_move(AWAY, AWAY);
-        }
+        Event::PointerLeft => ov.on_pointer_left(),
         Event::LeftDown { x, y, .. } => ov.on_mouse_down(x, y),
-        Event::LeftUp { x, y, .. } => ov.on_mouse_up(x, y),
+        Event::LeftUp { x, y, .. } => {
+            ov.on_mouse_up(x, y);
+            // Let go over another display, where the drag had carried on: it left this one
+            // some time ago.
+            if !ov.bounds().contains(x, y) {
+                ov.on_pointer_left();
+            }
+        }
         Event::DoubleClick { x, y, .. } => ov.on_double_click(x, y),
         Event::RightDown { .. } => {}
         Event::RightUp { .. } => ov.on_right_click(),
@@ -460,23 +459,16 @@ fn handle(index: usize, event: surface::Event) {
 }
 
 /// Pixels for display `index`'s live magnifier have arrived. They're kept, and the overlay is
-/// told the pointer is where it was, which makes it ask for them and draw them.
+/// told, which makes it ask for them and draw them.
 fn sampled(index: usize, area: IRect, pixels: Option<Image>) {
     let Some(open) = session() else { return };
     let Some(pane) = open.panes.get(index) else { return };
-    let (x, y) = pane.pointer.get();
-    {
-        let Ok(mut slot) = pane.overlay.try_borrow_mut() else { return };
-        let Some(ov) = slot.as_mut() else { return };
-        ov.host.sampling.set(false);
-        let Some(pixels) = pixels else { return };
-        *ov.host.sample.borrow_mut() = Some(Sample { area, pixels });
-        // Once the screen is captured the magnifier reads from that instead.
-        if !ov.is_live() || x == AWAY {
-            return;
-        }
-    }
-    handle(index, surface::Event::PointerMove { x, y });
+    let Ok(mut slot) = pane.overlay.try_borrow_mut() else { return };
+    let Some(ov) = slot.as_mut() else { return };
+    ov.host.sampling.set(false);
+    let Some(pixels) = pixels else { return };
+    *ov.host.sample.borrow_mut() = Some(Sample { area, pixels });
+    ov.on_sample_ready();
 }
 
 /// The capture is over: take every surface off the screen, and give the keyboard back to the

@@ -17,7 +17,7 @@
 //! few. Whatever was written down with nothing shown for it is mentioned at the next start.
 
 use super::notify;
-use super::util::{APP_NAME, data_dir, now_stamp};
+use super::util::{self, APP_NAME, data_dir, now_stamp};
 use std::cell::Cell;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -88,7 +88,7 @@ pub fn install() {
         let said = info.payload();
         let message = said.downcast_ref::<&str>().copied().or_else(|| said.downcast_ref::<String>().map(String::as_str)).unwrap_or("no message");
         // For whoever started it from a terminal, as Rust would have said it.
-        eprintln!("prism: panic on the {} thread at {place}: {message}", thread.name().unwrap_or("unnamed"));
+        util::log(&format!("panic on the {} thread at {place}: {message}", thread.name().unwrap_or("unnamed")));
         match note_for(PANICS.fetch_add(1, Ordering::Relaxed)) {
             Note::Entry => record(&entry(thread.name().unwrap_or("unnamed"), &place, message)),
             Note::NoMore => record(NO_MORE),

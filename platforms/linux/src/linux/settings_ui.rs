@@ -6,7 +6,7 @@
 //! made, and the resident saves it and acts on it: there's no Save button, and only one
 //! process ever writes the settings file.
 
-use super::{app, autostart, hotkey, ipc, look, ocr, session, text, tray, util};
+use super::{app, autostart, capture, hotkey, ipc, look, notify, ocr, session, text, tray, util};
 use adw::prelude::*;
 use gtk::gdk;
 use prism_core::doc::{RESERVED_KEYS, ToolKeys, WIDTHS};
@@ -44,8 +44,8 @@ thread_local! {
 /// Show Settings or the welcome, or bring it to the front if it's open. `token` is the leave
 /// to come to the front that a launcher or a tray click gave.
 pub fn open(page: Page, token: Option<String>) {
-    let program = std::env::current_exe().unwrap_or_else(|_| util::exe());
-    let mut command = std::process::Command::new(program);
+    let program = util::own_binary();
+    let mut command = std::process::Command::new(&program);
     command.arg(page.flag());
     if let Some(token) = token {
         command.env("XDG_ACTIVATION_TOKEN", &token).env("DESKTOP_STARTUP_ID", &token);
@@ -56,7 +56,9 @@ pub fn open(page: Page, token: Option<String>) {
             shown.retain_mut(|earlier| matches!(earlier.try_wait(), Ok(None)));
             shown.push(child);
         }),
-        Err(e) => util::log(&format!("couldn't open the settings window: {e}")),
+        Err(e) => {
+            notify::show("Couldn't open Settings", &format!("Can't start {}: {e}. If Prism has just been moved or upgraded, quit it and start it again.", program.display()), None, notify::Click::None, true);
+        }
     }
 }
 
@@ -474,6 +476,12 @@ const SHORTCUT_ROWS: [(&str, &str); hotkey::SLOTS] = [
     ("Mark up the last region again", "The same part of the screen as last time, chosen and ready to draw on."),
 ];
 
+/// What a capture shortcut does, on the session this is.
+fn about_shortcut(slot: usize) -> &'static str {
+    // See `app::has_to_ask_which_screen`.
+    if slot == 1 && !capture::knows_pointer() { "The whole screen, straight away. With several monitors, click the one you want." } else { SHORTCUT_ROWS[slot].1 }
+}
+
 /// The switches that do the same from a command line, for binding in the desktop's settings.
 const SWITCHES: [&str; hotkey::SLOTS] = ["--region", "--screen", "--text", "--last", "--last-markup"];
 
@@ -539,8 +547,8 @@ fn shortcuts_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
                 }
             });
             keys.set_header_suffix(Some(&change));
-            for (title, about) in SHORTCUT_ROWS {
-                let line = row(title, about);
+            for (slot, (title, _)) in SHORTCUT_ROWS.iter().enumerate() {
+                let line = row(title, about_shortcut(slot));
                 let bound = gtk::Label::new(None);
                 bound.add_css_class("dim-label");
                 line.add_suffix(&bound);
@@ -648,7 +656,7 @@ fn refresh_keys(ui: &Rc<Ui>) {
             (true, Some(said), _) => said,
             (true, None, _) => "Press the keys you want, or Esc to leave it as it was.",
             (false, _, Some(why)) => why,
-            (false, _, None) => SHORTCUT_ROWS[slot].1,
+            (false, _, None) => about_shortcut(slot),
         });
         set_class(line, "error", !hearing && problem.is_some());
     }
@@ -795,7 +803,11 @@ fn capturing_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
     live.set_sensitive(cannot.is_none());
     selecting.add(&live);
     selecting.add(&switch(ui, "Show the magnifier", "A close-up of the pixels under the pointer, with their colour. Press C to copy the colour.", s.magnifier, |s, on| s.magnifier = on));
-    selecting.add(&switch(ui, "Include the mouse pointer", "In region and screen captures.", s.capture_cursor, |s, on| s.capture_cursor = on));
+    let has_pointer = capture::knows_pointer();
+    let pointer_says = if has_pointer { "In region and screen captures." } else { "Not on Wayland: the desktop's own screenshots, which Prism uses, leave it out." };
+    let pointer = switch(ui, "Include the mouse pointer", pointer_says, s.capture_cursor && has_pointer, |s, on| s.capture_cursor = on);
+    pointer.set_sensitive(has_pointer);
+    selecting.add(&pointer);
     page.add(&selecting);
 
     let chosen = group("After you select", Some("If there's no room for the toolbar where you put it, it moves to the other side."));
@@ -903,7 +915,7 @@ fn saving_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
         let (ui, folder) = (ui.clone(), folder.clone());
         move |_| {
             let typed = folder.text();
-            let from = if typed.trim().is_empty() { util::default_save_dir() } else { std::path::PathBuf::from(typed.as_str()) };
+            let from = if typed.trim().is_empty() { util::default_save_dir() } else { util::typed_folder(&typed) };
             let dialog = gtk::FileDialog::builder().title("Where captures go").modal(true).initial_folder(&gio::File::for_path(from)).build();
             let folder = folder.clone();
             dialog.select_folder(Some(&ui.window), gio::Cancellable::NONE, move |picked| {
