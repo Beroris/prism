@@ -1832,8 +1832,15 @@ impl Overlay {
         }
     }
 
+    /// A button can go down or up somewhere no move has said the mouse is yet.
+    fn catch_up(&mut self, x: i32, y: i32) {
+        if (x, y) != self.mouse {
+            self.on_mouse_move(x, y);
+        }
+    }
+
     fn on_mouse_down(&mut self, x: i32, y: i32) {
-        self.mouse = (x, y);
+        self.catch_up(x, y);
         self.land_outline();
         let p = Pt::new(x as f32, y as f32);
         unsafe {
@@ -2035,7 +2042,7 @@ impl Overlay {
     }
 
     fn on_mouse_up(&mut self, x: i32, y: i32) {
-        self.mouse = (x, y);
+        self.catch_up(x, y);
         // Take the drag before releasing the mouse: ReleaseCapture sends WM_CAPTURECHANGED
         // straight away, and with a drag still set that handler would run this again, nested.
         // If the nested run finished the capture, the overlay would be freed under this one.
@@ -3259,6 +3266,30 @@ mod tests {
             ov.finish_key = key;
             assert_eq!(ov.says(Btn::Close).1, "");
         }
+    }
+
+    #[test]
+    fn a_press_and_a_release_count_where_they_happen_not_at_the_last_move() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        let tool = ov.toolbar().unwrap().buttons.iter().find(|(b, _)| *b == Btn::Tool(Tool::Ellipse)).unwrap().1;
+        ov.on_mouse_move(tool.x + 2, tool.y + 2);
+        assert_eq!(ov.hover_btn, Some(Btn::Tool(Tool::Ellipse)));
+        ov.set_tool(Tool::Arrow);
+        ov.on_mouse_down(450, 250);
+        assert_eq!(ov.hover_btn, None, "the mouse isn't on the toolbar any more");
+        ov.on_mouse_move(600, 300);
+        ov.on_mouse_up(700, 400);
+        let Shape::Arrow { a, b, .. } = &**ov.doc.shapes().last().unwrap() else { panic!("no arrow") };
+        assert_eq!((a.x, a.y, b.x, b.y), (450.0, 250.0, 700.0, 400.0));
+
+        // The window clicked is the one under the click.
+        let mut ov = over_a_page();
+        ov.windows = vec![WinRect { rect: IRect::new(0, 0, 300, 300) }, WinRect { rect: IRect::new(400, 0, 300, 300) }];
+        ov.on_mouse_move(100, 100);
+        ov.on_mouse_down(500, 100);
+        ov.on_mouse_up(500, 100);
+        assert_eq!(ov.sel, Some(IRect::new(400, 0, 300, 300)));
     }
 
     #[test]
