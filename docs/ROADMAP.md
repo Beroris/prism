@@ -2,7 +2,7 @@
 
 ## Where it is
 
-Prism is at version 1.3, for Windows 10 (1809 and later) and Windows 11. The [README](../README.md) lists what it does. In short:
+Prism is at version 1.4, for Windows 10 (1809 and later) and Windows 11, macOS 14 and later, and Linux. The [README](../README.md) lists what it does. In short:
 
 - Region, window and screen capture, frozen or live, with a magnifier and colour picker
 - Annotation in place, with undo and redo, smoothed freehand lines and a highlighter that snaps to words
@@ -13,7 +13,7 @@ Prism is at version 1.3, for Windows 10 (1809 and later) and Windows 11. The [RE
 - An installer, a portable exe, and an updater that checks what it downloads
 - Screen reader support in Settings, the welcome, the capture toolbar and the popups
 
-There are macOS and Linux apps in the source as well, new and not in a release yet. They share the capture overlay with Windows, in `crates/prism-overlay`, and each has its own native shell: a menu-bar item and AppKit windows on macOS 14 and later, a tray icon and GTK windows on Linux, for X11 and Wayland. The [README](../README.md#on-macos-and-linux) says what they do differently. They're described further down, and what's said here up to that point is about Windows.
+The macOS and Linux apps are new in version 1.4. They share the capture overlay with Windows, in `crates/prism-overlay`, and each has its own native shell: a menu-bar item and AppKit windows on macOS 14 and later, a tray icon and GTK windows on Linux, for X11 and Wayland. The [README](../README.md#on-macos-and-linux) says what they do differently. They're described further down, and what's said here up to that point is about Windows.
 
 ## How it's checked
 
@@ -111,4 +111,3 @@ On Linux, earlier, on one laptop (Ubuntu 26.04, GNOME on Wayland, one monitor at
 - Fit the toolbar on a monitor narrower than about 650 points, on any system
 - An `.rpm` or an AppImage
 - A Developer ID signature and notarization for the Mac app
-- Go out in a release

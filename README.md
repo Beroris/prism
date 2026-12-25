@@ -2,9 +2,9 @@
 
 # Prism
 
-A small, fast screenshot and annotation tool for Windows. Press Print Screen, drag a region or click a window, mark it up right there, and press Enter. It works on its own: nothing else needs to be installed.
+A small, fast screenshot and annotation tool for Windows, macOS and Linux. Press the shortcut, drag a region or click a window, mark it up right there, and press Enter. It works on its own: nothing else needs to be installed.
 
-There are macOS and Linux apps too. They're new, they aren't in a release yet, and they've been tried far less than the Windows one. This page describes Prism on Windows; [On macOS and Linux](#on-macos-and-linux) says what's different there.
+The macOS and Linux apps are new in version 1.4, and they've been tried far less than the Windows one. This page describes Prism on Windows; [On macOS and Linux](#on-macos-and-linux) says what's different there.
 
 ## What it does
 
@@ -94,16 +94,26 @@ pwsh scripts/install-windows.ps1 -Uninstall   # removes it (add -Purge to delete
 
 ### macOS and Linux
 
-There's no download for these yet, so build them from a clone of this repo ([Build](#build) has what you need first):
+Both are on the [Releases](https://github.com/Beroris/prism/releases/latest) page too.
+
+**macOS 14 or later.** Download **Prism-<version>.dmg**, open it, and drag Prism to Applications. It isn't signed with a Developer ID, so the first time, macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. macOS then asks you to allow Screen Recording, which Prism needs to see the screen. After an update it may ask again. Prism lives in the menu bar, with no Dock icon.
+
+**Ubuntu 24.04 or later, and systems like it.** Download **prism_<version>_amd64.deb**, then:
 
 ```sh
-sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>.dmg to drag it to Applications from
-sh scripts/package-linux.sh   # dist/: a .deb, and a .tar.gz with an install.sh inside
+sudo apt install ./prism_<version>_amd64.deb
 ```
 
-An app you build on your own Mac opens like any other. One that was downloaded or sent to you doesn't, because it isn't signed with a Developer ID: macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. After an update, macOS may ask for the Screen Recording permission again. Prism lives in the menu bar, with no Dock icon.
+**Other 64-bit Linux**, with GTK 4.12, libadwaita 1.5 and glibc 2.39 or later. Unpack **prism-<version>-linux-x86_64.tar.gz** and run `./install.sh`, which puts Prism in `~/.local` without root. `./install.sh --uninstall` takes it out again and leaves your settings.
 
-On Debian or Ubuntu, `sudo apt install ./dist/prism_<version>_amd64.deb`. Anywhere else, unpack the `.tar.gz` and run `./install.sh`, which puts Prism in `~/.local` without root; `./install.sh --uninstall` takes it out again and leaves your settings. The program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
+From a clone of this repo ([Build](#build) has what you need first):
+
+```sh
+sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>.dmg
+sh scripts/package-linux.sh   # dist/: the .deb and the .tar.gz
+```
+
+An app you build on your own Mac opens like any other. The Linux program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
 
 ## Running it from other tools
 
