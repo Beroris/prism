@@ -73,6 +73,7 @@ On Linux, in a virtual machine (Ubuntu 26.04), with mouse and key events sent th
 - Xfce on X11, at normal scale and at 2×, with one monitor and with the screen split in two: the shortcuts, dragging a region (also across both monitors), clicking a window, drawing, typing, undo, copy, save, Save As, the whole screen, the last region, and copying text.
 - Sway on Wayland, with two monitors, one at 2×: a region on each, drawing, typing, copy and paste into another Wayland app, save, Save As, the whole screen by clicking a monitor, and copying text. The shortcuts were bound in Sway's own settings, since it has no portal for them.
 - GNOME 50 on Wayland, with the installed `.deb`, at 1× and 1.25×, and with two monitors: the dialog offering the five shortcuts and their being remembered, a region on each monitor, drawing, copy, save, Save As, the whole screen by clicking a monitor, the last region, copying text, and the tray icon and its menu. Also a new user's first capture: GNOME asks whether Prism may take screenshots, and Prism continues after a yes and offers to ask again after a no.
+- GNOME 46 on Ubuntu 24.04 (Wayland), in a container on that machine, with the `.deb` built there: installing it, updating it from the build before and removing it, the whole welcome, GNOME's question about screenshots answered both ways, a region, drawing, copy, save, the whole screen, copying text, and the tray icon and its menu. That GNOME has no portal for shortcuts, so Settings lists commands to bind by hand.
 - Settings: recording shortcuts, being told of one used twice or one that would get in the way of typing, and large text.
 - Installing the `.deb` with its dependencies and removing it, the archive's `install.sh` both ways, and starting at sign-in after a real sign-in.
 - The notification, with its thumbnail, and the one that says what to install when the desktop can't take screenshots.
@@ -92,7 +93,7 @@ On Linux, earlier, on one laptop (Ubuntu 26.04, GNOME on Wayland, one monitor at
 - **A real key press or click on a Mac.** No shortcut has started a capture there, and nobody has dragged a region with a real mouse.
 - **A capture of a desktop somebody was looking at, on macOS.** The Mac's screen was locked throughout, and nobody has walked through the Screen Recording prompt from the welcome.
 - **More than one display on a Mac.** Each display gets its own overlay window there, and that has only run with one.
-- **GNOME on Ubuntu 24.04.** Its older portal knows an app by the systemd unit it runs in. Prism allows for that, but only a unit test has tried it.
+- **A shortcut bound by hand on Ubuntu 24.04's GNOME.** The commands work, but keys bound in GNOME's settings ran nothing at all in the test container, Prism's or any other.
 - **GNOME as a whole session.** It ran in a window on the virtual machine's own desktop, not as the desktop someone had signed in to.
 - **The Intel half of the Mac app**, Gatekeeper's first-open prompt, and the sign-in item.
 - **KDE and Hyprland.** KDE has code of its own that has never run. Hyprland should behave as Sway does.
