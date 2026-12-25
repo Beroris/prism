@@ -137,7 +137,7 @@ On Windows. Measured on one desktop PC, on Windows 11 with a 2560×1440 monitor.
 
 | | |
 |---|---|
-| Download | A 2.8 MB installer, or a 2.3 MB portable exe. No runtime needed |
+| Download | A 2.8 MB installer, or a 2.4 MB portable exe. No runtime needed |
 | Idle memory | 1.9 MB private and 13 MB working set after starting. 3.1 MB and 19 MB once it has looked for an update |
 | Idle CPU | 0 ms over 10 s |
 | Shortcut to overlay on screen | 50 ms, of which screen capture is 27 ms (measured on an early version) |
