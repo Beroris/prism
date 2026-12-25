@@ -2,7 +2,7 @@
 
 # Prism
 
-A small, fast screenshot and annotation tool for Windows, macOS and Linux. Press the shortcut, drag a region or click a window, mark it up right there, and press Enter. It works on its own: nothing else needs to be installed.
+A small, fast screenshot and annotation tool for Windows, macOS and Linux. Press the shortcut, drag a region or click a window, mark it up right there, and press Enter. On Windows and macOS nothing else needs to be installed. On Linux it uses GTK 4 and libadwaita, and Tesseract for copying text.
 
 The macOS and Linux apps are new in version 1.4, and they've been tried far less than the Windows one. This page describes Prism on Windows; [On macOS and Linux](#on-macos-and-linux) says what's different there.
 
