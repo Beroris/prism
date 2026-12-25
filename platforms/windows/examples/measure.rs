@@ -6,6 +6,7 @@
 //! `measure look <Prism-…-Portable.exe> <folder> [WxH]` saves pictures of it in use instead.
 //! `measure opening <Prism-…-Portable.exe>` only opens, copies and saves, in half a minute: on a
 //! busy machine, many short turns of each version tell more than a few long ones.
+//! `measure ink <Prism-…-Portable.exe>` only draws, over and over, in a minute, for the same reason.
 //! `measure modes` lists the sizes the screen can have.
 //!
 //! The exe has to be a portable copy in a folder of its own, because its settings are replaced.
@@ -36,11 +37,12 @@ fn main() {
             look(Path::new(&args[1]), Path::new(&args[2]));
         }
         Some("opening") => opening(Path::new(&args[1])),
+        Some("ink") => ink(Path::new(&args[1])),
         Some(exe) => {
             let _screen = args.get(1).map(|size| Screen::set(size));
             measure(Path::new(exe));
         }
-        None => println!("measure <Prism-Portable.exe> [WxH] | look <exe> <folder> [WxH] | opening <exe> | modes"),
+        None => println!("measure <Prism-Portable.exe> [WxH] | look <exe> <folder> [WxH] | opening <exe> | ink <exe> | modes"),
     }
 }
 
@@ -489,6 +491,64 @@ fn measure(exe: &Path) {
     }
     rest(5_000);
     prism.say_memory("5 s after 50 more captures");
+}
+
+/// The pen alone: how long one move takes to show, and how far behind the ink is when a fast
+/// stroke ends. Each stroke is rubbed out, so every one starts on the same page.
+fn ink(exe: &Path) {
+    let (w, h) = screen_size();
+    backdrop();
+    go(w / 2, h / 2);
+    let prism = Prism::start(exe);
+    rest(1_500);
+    prism.open();
+    go(60, 60);
+    rest(100);
+    press();
+    trace((1..=60).map(|i| (60 + (w - 120) * i / 60, 60 + (h - 120) * i / 60)), Duration::from_millis(4));
+    release();
+    rest(300);
+    chord(&[b'D' as u16]);
+    rest(50);
+    let start_stroke = || {
+        let mut path = scribble(150, 9);
+        let (x, y) = path.next().unwrap();
+        go(x, y);
+        press();
+        path
+    };
+    let rub_out = || {
+        release();
+        rest(100);
+        chord(&[CTRL, b'Z' as u16]);
+        rest(200);
+    };
+    let mut moves = Vec::new();
+    for at in start_stroke().take(300) {
+        let start = Instant::now();
+        go(at.0, at.1);
+        moves.push(wait(start, || inked(at)).expect("the pen doesn't draw"));
+        rest(3 + moves.len() as u64 % 9);
+    }
+    rub_out();
+    let (mut behind, mut spent) = (Vec::new(), Vec::new());
+    for i in 0..30 {
+        // Not in step with the screen from one stroke to the next.
+        rest(i * 7 % 16);
+        let before = prism.cpu();
+        let fast: Vec<_> = start_stroke().take(700).collect();
+        let last = *fast.last().unwrap();
+        assert!(!inked(last), "there's ink there already");
+        trace(fast.into_iter(), Duration::from_millis(1));
+        behind.push(wait(Instant::now(), || inked(last)).expect("the ink never arrives"));
+        spent.push(prism.cpu() - before);
+        rub_out();
+    }
+    say("mouse move to ink on the screen", moves);
+    println!("each stroke: {}", behind.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(" "));
+    say("ink behind the pointer after 700 moves at 1000 a second", behind);
+    say("processor time for such a stroke", spent);
+    prism.close();
 }
 
 fn opening(exe: &Path) {

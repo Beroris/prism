@@ -233,6 +233,16 @@ impl GdiText {
     }
 }
 
+impl prism_overlay::Text for GdiText {
+    fn measure(&self, text: &str, px: f32, bold: bool) -> (i32, i32) {
+        GdiText::measure(self, text, px, bold)
+    }
+
+    fn mask(&self, text: &str, px: f32, bold: bool) -> Option<std::rc::Rc<TextMask>> {
+        GdiText::mask(self, text, px, bold)
+    }
+}
+
 impl TextRaster for GdiText {
     fn raster(&self, text: &str, px: f32, bold: bool) -> Option<TextMask> {
         self.mask(text, px, bold).map(|m| TextMask { w: m.w, h: m.h, data: m.data.clone() })

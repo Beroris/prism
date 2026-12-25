@@ -123,6 +123,15 @@ fn size(r: &IRect) -> i64 {
     r.w as i64 * r.h as i64
 }
 
+/// Add `more` to the areas a buffer has still to be given, keeping the list short.
+pub fn gather(areas: &mut Vec<IRect>, more: &[IRect]) {
+    areas.extend_from_slice(more);
+    join(areas);
+    if areas.len() > 64 {
+        *areas = vec![areas.iter().fold(IRect::default(), |all, a| all.union(a))];
+    }
+}
+
 /// Drop empty areas, and join any two that together are hardly smaller than the area round both.
 fn join(areas: &mut Vec<IRect>) {
     areas.retain(|a| !a.is_empty());

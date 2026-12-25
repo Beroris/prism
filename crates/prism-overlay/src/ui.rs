@@ -3,7 +3,7 @@
 //!
 //! Colours are given as straight RGBA and converted for the BGRA canvas by `paint_color`.
 
-use crate::text::GdiText;
+use crate::Text;
 use prism_core::doc::Tool;
 use prism_core::settings::ToolbarPlace;
 use prism_core::icon::rounded_rect;
@@ -164,7 +164,7 @@ pub fn dashed_rect(pm: &mut PixmapMut, r: IRect, c: Rgba, scale: f32) {
 // The words, how they're set, where and in what colour: clearer in a row at each call than
 // bundled up first.
 #[allow(clippy::too_many_arguments)]
-pub fn text(pm: &mut PixmapMut, t: &GdiText, s: &str, px: f32, bold: bool, x: i32, y: i32, c: Rgba) {
+pub fn text(pm: &mut PixmapMut, t: &dyn Text, s: &str, px: f32, bold: bool, x: i32, y: i32, c: Rgba) {
     if let Some(m) = t.mask(s, px, bold) {
         blend_mask(pm, x, y, &m, c);
     }
@@ -187,10 +187,14 @@ impl Btn {
     /// What the button is called, what does the same from the keyboard or mouse, and anything
     /// more worth knowing about it.
     pub fn says(self, keys: &prism_core::doc::ToolKeys) -> (&'static str, String, &'static str) {
+        // A Mac's Command key does what Ctrl does elsewhere, and is written its own way.
+        let mac = cfg!(target_os = "macos");
+        let with_ctrl = |key: &str| if mac { format!("⌘{key}") } else { format!("Ctrl+{key}") };
         match self {
             Btn::Tool(t) => {
                 let more = match t {
                     Tool::Select => "Shift+drag for a new region",
+                    Tool::Highlighter if mac => "Start on a word to snap to it, hold Shift or ⌘ not to",
                     Tool::Highlighter => "Start on a word to snap to it, hold Shift or Ctrl not to",
                     _ => "",
                 };
@@ -198,11 +202,12 @@ impl Btn {
             }
             Btn::Color => ("Colour", "1–8".into(), ""),
             Btn::Width => ("Size", "scroll wheel".into(), ""),
-            Btn::Undo => ("Undo", "Ctrl+Z".into(), ""),
-            Btn::Redo => ("Redo", "Ctrl+Y".into(), ""),
+            Btn::Undo => ("Undo", with_ctrl("Z"), ""),
+            Btn::Redo if mac => ("Redo", "⇧⌘Z".into(), ""),
+            Btn::Redo => ("Redo", with_ctrl("Y"), ""),
             Btn::Ocr => ("Copy text", "O".into(), ""),
-            Btn::Save => ("Save", "Ctrl+S".into(), ""),
-            Btn::Copy => ("Copy", "Ctrl+C".into(), ""),
+            Btn::Save => ("Save", with_ctrl("S"), ""),
+            Btn::Copy => ("Copy", with_ctrl("C"), ""),
             Btn::Close => ("Close", "Esc".into(), ""),
         }
     }
@@ -364,7 +369,7 @@ fn stroke_of(w: f32) -> Stroke {
 }
 
 /// Draw a toolbar icon centred in `r`.
-pub fn icon(pm: &mut PixmapMut, t: &GdiText, btn: Btn, r: IRect, c: Rgba, scale: f32, extra: IconExtra) {
+pub fn icon(pm: &mut PixmapMut, t: &dyn Text, btn: Btn, r: IRect, c: Rgba, scale: f32, extra: IconExtra) {
     let s = 18.0 * scale;
     let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
     let (l, tp) = (cx - s / 2.0, cy - s / 2.0);
@@ -619,7 +624,7 @@ pub fn handle_rects(sel: IRect, scale: f32) -> [IRect; 8] {
 }
 
 /// A small dark pill with text, e.g. the selection size.
-pub fn pill(pm: &mut PixmapMut, t: &GdiText, s: &str, x: i32, y: i32, scale: f32) -> IRect {
+pub fn pill(pm: &mut PixmapMut, t: &dyn Text, s: &str, x: i32, y: i32, scale: f32) -> IRect {
     let px = 12.0 * scale;
     let (w, h) = t.measure(s, px, true);
     let (padx, pady) = ((8.0 * scale) as i32, (3.0 * scale) as i32);
@@ -631,7 +636,7 @@ pub fn pill(pm: &mut PixmapMut, t: &GdiText, s: &str, x: i32, y: i32, scale: f32
     r
 }
 
-pub fn pill_size(t: &GdiText, s: &str, scale: f32) -> (i32, i32) {
+pub fn pill_size(t: &dyn Text, s: &str, scale: f32) -> (i32, i32) {
     let (w, h) = t.measure(s, 12.0 * scale, true);
     (w + (16.0 * scale) as i32, h + (6.0 * scale) as i32)
 }
@@ -656,7 +661,7 @@ fn tip_gaps(scale: f32) -> (i32, i32, i32, i32, i32) {
     (g(9.0), g(5.0), g(9.0), g(3.0), g(3.0))
 }
 
-pub fn tip_size(t: &GdiText, tip: &Tip, scale: f32) -> (i32, i32) {
+pub fn tip_size(t: &dyn Text, tip: &Tip, scale: f32) -> (i32, i32) {
     let (padx, pady, gap, between, line) = tip_gaps(scale);
     let (mut w, mut h) = t.measure(&tip.name, TIP_PX * scale, true);
     for (i, key) in keycaps(&tip.keys).enumerate() {
@@ -673,7 +678,7 @@ pub fn tip_size(t: &GdiText, tip: &Tip, scale: f32) -> (i32, i32) {
 }
 
 /// A tooltip, drawn in `r`, which is as big as `tip_size` says.
-pub fn tip(pm: &mut PixmapMut, t: &GdiText, tip: &Tip, r: IRect, scale: f32) {
+pub fn tip(pm: &mut PixmapMut, t: &dyn Text, tip: &Tip, r: IRect, scale: f32) {
     let (padx, pady, gap, between, line) = tip_gaps(scale);
     let radius = 6.0 * scale;
     fill_rrect(pm, r.inflate(1).offset(0, 1), radius + 1.0, Rgba { r: 0, g: 0, b: 0, a: 0x30 });
@@ -700,14 +705,14 @@ fn keycaps(keys: &str) -> impl Iterator<Item = &str> {
 }
 
 /// How big a keyboard key is drawn. One letter gets a square key.
-pub fn key_size(t: &GdiText, key: &str, scale: f32) -> (i32, i32) {
+pub fn key_size(t: &dyn Text, key: &str, scale: f32) -> (i32, i32) {
     let h = (17.0 * scale).round() as i32;
     let (w, _) = t.measure(key, KEY_PX * scale, false);
     ((w + (9.0 * scale).round() as i32).max(h), h)
 }
 
 /// A keyboard key, drawn in `r`.
-pub fn key(pm: &mut PixmapMut, t: &GdiText, key: &str, r: IRect, scale: f32) {
+pub fn key(pm: &mut PixmapMut, t: &dyn Text, key: &str, r: IRect, scale: f32) {
     let radius = 4.0 * scale;
     fill_rrect(pm, r, radius, Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x14 });
     stroke_rrect(pm, r, radius, 1.0, Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x24 });
@@ -730,7 +735,7 @@ mod tests {
 
     #[test]
     fn a_tooltip_draws_inside_its_own_size() {
-        let t = GdiText::new();
+        let t = crate::testing::Blocks;
         for (name, keys, more) in [("Undo", "Ctrl+Z", ""), ("Highlighter", "H", "Start on a word to snap to it, hold Shift or Ctrl not to"), ("Close", "", "")] {
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let tip_ = Tip { name: name.into(), keys: keys.into(), more };

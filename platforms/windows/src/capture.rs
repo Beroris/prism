@@ -5,6 +5,7 @@
 //! monitor in one call, in a few milliseconds.
 
 use prism_core::{IRect, Image};
+pub use prism_overlay::Monitor;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -200,13 +201,6 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
         }
         TRUE
     }
-}
-
-/// A monitor: where it is, in image coordinates, and its scale (1.0 at 96 DPI).
-#[derive(Clone, Copy, Debug)]
-pub struct Monitor {
-    pub rect: IRect,
-    pub scale: f32,
 }
 
 /// The monitors, in image coordinates.
