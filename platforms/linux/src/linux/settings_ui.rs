@@ -1016,7 +1016,13 @@ fn welcome_page(top: Option<&gtk::Widget>, title: &str, text: &str, below: &[gtk
     clamp.set_maximum_size(500);
     clamp.set_hexpand(true);
     clamp.set_child(Some(&column));
-    clamp.upcast()
+    // A page taller than its window scrolls. Without this it pushes the buttons under it out of
+    // the window, as the longer text did where the desktop has no shortcuts to give.
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&clamp));
+    scroll.upcast()
 }
 
 /// The keys that capture a region now, if any do.
@@ -1081,7 +1087,7 @@ fn allow_row(says: &str, action: &str) -> adw::ActionRow {
 
 /// Shown when a capture was refused because the desktop hasn't asked about screenshots yet.
 fn allow_window(app: &adw::Application) -> adw::ApplicationWindow {
-    let ui = Ui::new(app, "Prism", (460, 420));
+    let ui = Ui::new(app, "Prism", (460, 480));
     let desktop = session::desktop_name();
     let button = gtk::Button::with_label("Continue");
     button.add_css_class("suggested-action");
