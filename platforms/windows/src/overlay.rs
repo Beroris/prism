@@ -1,32 +1,35 @@
 //! The capture overlay: a topmost window over the whole virtual desktop showing the frozen
 //! screen. Pick a region (drag) or a window (click), annotate in place, then copy or save.
 //!
-//! Layers, all the size of the virtual desktop and freed when the overlay closes:
+//! Pictures the size of the virtual desktop, freed when the overlay closes:
 //! - `base`: the capture, untouched.
-//! - `dim`: the capture darkened, shown outside the selection.
-//! - `committed`: the capture with every finished shape drawn on it.
 //! - the back buffer: a DIB the frame is composed into and blitted from.
+//! - `committed`: the capture with every finished shape drawn on it, made when there is one.
 //!
-//! A frame copies `dim`, then the selection from `committed` (or from `scratch`, which adds the
-//! shape being drawn), then draws the chrome. Only the area that changed is recomposed.
+//! A frame lays down the ground (the capture, dimmed outside the selection), then the shape being
+//! drawn, then the chrome. It's described as a `Scene` first, and only what differs from the
+//! last one is drawn: see `damage`. That happens once per paint, however many mouse moves came
+//! before it, so a fast mouse never queues up more drawing than the screen can show.
 
-use crate::capture::{self, WinRect};
+use crate::capture::{self, Dib, Monitor, WinRect};
+use crate::damage::{self, Kind, Part, Scene, look};
 use crate::text::GdiText;
 use crate::ui::{self, Btn, IconExtra};
 use crate::util::{SendHwnd, wide};
 use prism_core::doc::{self, Shape, Style, Tool};
-use prism_core::image::copy_rect;
+use prism_core::image::{copy_rect, lay};
 use prism_core::render::Canvas;
 use prism_core::steady::Steady;
 use prism_core::{Doc, IRect, Image, Pt, Rgba};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tiny_skia::PixmapMut;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, GdiFlush, HBITMAP, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, BeginPaint, BitBlt, EndPaint, GdiFlush, HDC, InvalidateRect, PAINTSTRUCT, RDW_INTERNALPAINT, RedrawWindow,
+    SRCCOPY, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -34,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_MENU, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT, IDC_CROSS,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_CROSS,
     IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
     SW_SHOW, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, HWND_TOPMOST,
     SWP_NOMOVE, SWP_NOSIZE, WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -134,17 +137,13 @@ enum Drag {
 /// Points of a pen stroke drawn live each frame before older ones are baked.
 const BAKE_AFTER: usize = 64;
 
+/// The start of a long pen stroke, drawn onto `committed` while the rest is still being drawn.
+#[derive(Default)]
 struct Baked {
-    /// The selection with the stroke's first `upto` points drawn over it.
-    image: Image,
-    sel: IRect,
+    /// The stroke's points up to this one are drawn.
     upto: usize,
-}
-
-impl Default for Baked {
-    fn default() -> Self {
-        Baked { image: Image::new(0, 0), sel: IRect::default(), upto: 0 }
-    }
+    /// Where, so it can be taken out again.
+    area: IRect,
 }
 
 /// The part of a freehand stroke from point `k` on, drawn exactly as the whole stroke draws it
@@ -166,13 +165,6 @@ struct TextEdit {
     index: Option<usize>,
 }
 
-struct Back {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
-}
-
 pub struct Overlay {
     hwnd: HWND,
     main: SendHwnd,
@@ -181,18 +173,23 @@ pub struct Overlay {
     origin: (i32, i32),
     bounds: IRect,
     base: Image,
-    dim: Image,
+    /// Empty until a shape is drawn: then `base` is what's shown.
     committed: Image,
-    scratch: Image,
-    scratch_live: bool,
-    /// The live shape changed: draw `scratch` again before the next paint, not on every mouse
-    /// move, so a fast mouse never queues up more drawing than the screen can show.
-    scratch_stale: bool,
-    /// The start of a long freehand stroke, already drawn over the selection.
+    /// The shapes `committed` has on it, as they were when they were drawn.
+    drawn: Vec<Rc<Shape>>,
+    /// Where `committed` changed since the last frame.
+    touched: IRect,
+    /// The shape being drawn, moved or typed, as the next frame draws it. Of a long pen stroke,
+    /// just the end that isn't baked.
+    sketch: Option<Shape>,
+    /// The shape changed: work `sketch` out again before the next frame.
+    sketch_stale: bool,
+    /// Goes up each time `sketch` is worked out.
+    sketch_version: u64,
     baked: Baked,
-    back: Back,
+    back: Dib,
     windows: Vec<WinRect>,
-    monitors: Vec<IRect>,
+    monitors: Vec<Monitor>,
     sel: Option<IRect>,
     doc: Doc,
     tool: Tool,
@@ -219,12 +216,14 @@ pub struct Overlay {
     toolbar_place: prism_core::settings::ToolbarPlace,
     smoothing: prism_core::settings::Smoothing,
     text: GdiText,
-    /// Everything drawn over plain `dim` in the last frame, so it can be cleared next frame.
-    last_bounds: IRect,
+    /// What the back buffer shows. None: nothing yet, so the next frame is drawn whole.
+    shown: Option<Scene>,
+    /// The size of the brush was just changed, and shows by the pointer.
+    brush_shown: bool,
     /// The window is layered (it was opened live), so frames go out with UpdateLayeredWindow
     /// rather than through WM_PAINT.
     layered: bool,
-    /// Still live: the screen hasn't been captured yet, so `base`, `dim` and `committed` are
+    /// Still live: the screen hasn't been captured yet, so `base` is
     /// empty and the desktop shows through.
     live: bool,
     /// Whether the window is kept out of screen captures, so the screen can be captured with it up.
@@ -278,6 +277,9 @@ const TIP_DELAY_MS: u32 = 400;
 const TIP_WARM: Duration = Duration::from_millis(500);
 const ANIM_TIMER: usize = 2;
 const TIP_TIMER: usize = 3;
+const BRUSH_TIMER: usize = 4;
+/// How long the size of the brush shows after it changes.
+const BRUSH_MS: u32 = 900;
 /// Asks for the next animation frame.
 const WM_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
 /// Asks for the Save As dialog, once the key press that wanted it has been dealt with.
@@ -422,13 +424,13 @@ pub fn open(main: HWND, opts: Options) -> bool {
     let t0 = std::time::Instant::now();
     let vs = capture::virtual_screen();
     let live = opts.live && opts.preset.is_none();
-    let base = if live { Image::new(0, 0) } else { match capture::grab(vs, opts.capture_cursor) { Some(b) => b, None => return false } };
+    // The screen is captured by way of the back buffer, which is about to be drawn over anyway.
+    let Some(back) = Dib::new(vs.w, vs.h) else { return false };
+    let base = if live { Image::new(0, 0) } else { match capture::grab_through(&back, vs, opts.capture_cursor) { Some(b) => b, None => return false } };
     let t_grab = t0.elapsed();
     register_class();
     let origin = (vs.x, vs.y);
     let (w, h) = (vs.w as u32, vs.h as u32);
-    let dim = if live { Image::new(0, 0) } else { base.dimmed(DIM_KEEP) };
-    let committed = base.clone();
     let monitors = capture::monitors(origin);
     unsafe {
         let class = wide(CLASS);
@@ -454,10 +456,6 @@ pub fn open(main: HWND, opts: Options) -> bool {
         // Live, the screen is captured with the overlay still up: keep it out of the capture.
         // Windows before 10 version 2004 can't, so there it's hidden for the moment of capture.
         let unseen = live && can_exclude_from_capture(crate::system::windows_build()) && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
-        let Some(back) = make_back(w as i32, h as i32) else {
-            let _ = DestroyWindow(hwnd);
-            return false;
-        };
         let windows = capture::windows_front_to_back(hwnd, origin);
         let mouse = crate::util::cursor_pos();
         let mut ov = Box::new(Overlay {
@@ -467,11 +465,12 @@ pub fn open(main: HWND, opts: Options) -> bool {
             origin,
             bounds: IRect::new(0, 0, w as i32, h as i32),
             base,
-            dim,
-            committed,
-            scratch: Image::new(0, 0),
-            scratch_live: false,
-            scratch_stale: false,
+            committed: Image::new(0, 0),
+            drawn: Vec::new(),
+            touched: IRect::default(),
+            sketch: None,
+            sketch_stale: false,
+            sketch_version: 0,
             baked: Baked::default(),
             back,
             windows,
@@ -499,7 +498,8 @@ pub fn open(main: HWND, opts: Options) -> bool {
             toolbar_place: opts.toolbar_place,
             smoothing: opts.smoothing,
             text: GdiText::new(),
-            last_bounds: IRect::default(),
+            shown: None,
+            brush_shown: false,
             layered: live,
             live,
             unseen,
@@ -521,8 +521,7 @@ pub fn open(main: HWND, opts: Options) -> bool {
         }
         ov.sync_motion();
         // Compose the whole first frame before showing, so nothing flashes.
-        ov.compose(ov.bounds);
-        ov.last_bounds = ov.chrome_bounds();
+        ov.draw_frame();
         if ov.layered {
             let _ = ov.present(ov.bounds);
         }
@@ -530,47 +529,14 @@ pub fn open(main: HWND, opts: Options) -> bool {
         OPEN.with(|o| *o.borrow_mut() = Some(SendHwnd::new(hwnd)));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        // The frame is ready, so it goes on the screen now, before anything else waiting here.
+        let _ = UpdateWindow(hwnd);
         crate::util::force_foreground(hwnd);
         // Opened with a region already chosen, its toolbar fades in from here.
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
         crate::util::log(&format!("overlay: grab {:?}, visible {:?}, live {live}", t_grab, t0.elapsed()));
     }
     true
-}
-
-fn make_back(w: i32, h: i32) -> Option<Back> {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        let old = SelectObject(dc, bmp.into());
-        Some(Back { dc, bmp, old, bits: bits as *mut u8 })
-    }
-}
-
-impl Drop for Back {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
 }
 
 fn key_down(vk: u16) -> bool {
@@ -580,19 +546,18 @@ fn key_down(vk: u16) -> bool {
 impl Overlay {
     // ---------- geometry ----------
 
+    /// The monitor at (x, y), or the nearest one for points in gaps between monitors.
+    fn monitor(&self, x: i32, y: i32) -> Monitor {
+        let away = |m: &&Monitor| {
+            let dx = (m.rect.x - x).max(0).max(x - m.rect.right() + 1) as i64;
+            let dy = (m.rect.y - y).max(0).max(y - m.rect.bottom() + 1) as i64;
+            dx * dx + dy * dy
+        };
+        self.monitors.iter().min_by_key(away).copied().unwrap_or(Monitor { rect: self.bounds, scale: 1.0 })
+    }
+
     fn monitor_of(&self, x: i32, y: i32) -> IRect {
-        self.monitors.iter().copied().find(|m| m.contains(x, y)).unwrap_or_else(|| {
-            // Nearest monitor for points in gaps between monitors.
-            self.monitors
-                .iter()
-                .copied()
-                .min_by_key(|m| {
-                    let dx = (m.x - x).max(0).max(x - m.right());
-                    let dy = (m.y - y).max(0).max(y - m.bottom());
-                    dx * dx + dy * dy
-                })
-                .unwrap_or(self.bounds)
-        })
+        self.monitor(x, y).rect
     }
 
     /// UI scale for the monitor the action is on.
@@ -601,8 +566,7 @@ impl Overlay {
             Some(s) => (s.x + s.w / 2, s.y + s.h / 2),
             None => self.mouse,
         };
-        let m = crate::util::monitor_at(POINT { x: x + self.origin.0, y: y + self.origin.1 });
-        crate::util::monitor_scale(m)
+        self.monitor(x, y).scale
     }
 
     /// The selection as it is right now, including one being dragged out.
@@ -809,8 +773,9 @@ impl Overlay {
             P::Left | P::Right => sel.y + sel.h / 2,
             _ => sel.bottom().min(self.bounds.bottom() - 1),
         };
-        let mon = self.monitor_of(sel.x + sel.w / 2, y);
-        Some(ui::layout_toolbar(sel, mon, self.scale(), self.toolbar_place))
+        // It's drawn at that monitor's scale, which needn't be that of the region's middle.
+        let mon = self.monitor(sel.x + sel.w / 2, y);
+        Some(ui::layout_toolbar(sel, mon.rect, mon.scale, self.toolbar_place))
     }
 
     fn palette_layout(&self, tb: &ui::ToolbarLayout) -> Option<ui::PaletteLayout> {
@@ -819,7 +784,7 @@ impl Overlay {
         }
         let anchor = tb.buttons.iter().find(|(b, _)| *b == Btn::Color).map(|(_, r)| *r)?;
         let mon = self.monitor_of(anchor.x, anchor.y);
-        Some(ui::layout_palette(anchor, tb.opens, &self.palette, mon, self.scale()))
+        Some(ui::layout_palette(anchor, tb.opens, &self.palette, mon, tb.scale))
     }
 
     fn handle_at(&self, x: i32, y: i32) -> Option<Handle> {
@@ -844,28 +809,28 @@ impl Overlay {
         if !show {
             return None;
         }
-        let s = self.scale();
-        let size = (MAG_CELLS as f32 * MAG_ZOOM * s) as i32;
+        let (mx, my) = self.mouse;
+        let Monitor { rect: mon, scale: s } = self.monitor(mx, my);
+        let size = MAG_CELLS as i32 * mag_cell(s);
         let info = (40.0 * s) as i32;
         let (w, h) = (size, size + info);
         let off = (22.0 * s) as i32;
-        let (mx, my) = self.mouse;
-        let mon = self.monitor_of(mx, my);
         let x = if mx + off + w <= mon.right() { mx + off } else { mx - off - w };
         let y = if my + off + h <= mon.bottom() { my + off } else { my - off - h };
         Some(IRect::new(x, y, w, h))
     }
 
-    fn size_label(&self) -> Option<(IRect, String)> {
+    /// The label with the region's size: where it goes, what it says, and at what scale.
+    fn size_label(&self) -> Option<(IRect, String, f32)> {
         let truth = self.live_sel().or(if self.drag_is_none() { self.hover_window } else { None })?;
-        let s = self.scale();
         let label = format!("{} × {}", truth.w, truth.h);
         // It goes with the outline as drawn, so it travels along when the outline glides.
         let sel = if self.live_sel().is_none() { self.hover_drawn().unwrap_or(truth) } else { truth };
+        let Monitor { rect: mon, scale: s } = self.monitor(sel.x, sel.y);
         let (w, h) = ui::pill_size(&self.text, &label, s);
         let gap = (6.0 * s) as i32;
-        let y = if sel.y - gap - h >= self.monitor_of(sel.x, sel.y).y { sel.y - gap - h } else { sel.y + gap };
-        let x = sel.x.max(self.monitor_of(sel.x, sel.y).x);
+        let y = if sel.y - gap - h >= mon.y { sel.y - gap - h } else { sel.y + gap };
+        let x = sel.x.max(mon.x);
         let mut r = IRect::new(x, y, w, h);
         // The toolbar may sit where the label goes: then the label goes under the region, or
         // just inside its bottom edge.
@@ -878,50 +843,29 @@ impl Overlay {
                 IRect::new(x + gap, sel.bottom() - gap - h, w, h)
             };
         }
-        Some((r, label))
+        Some((r, label, s))
     }
 
     fn drag_is_none(&self) -> bool {
         matches!(self.drag, Drag::None)
     }
 
-    /// Everything that differs from plain `dim` in the current frame.
-    fn chrome_bounds(&self) -> IRect {
-        let s = self.scale();
-        let pad = (14.0 * s) as i32;
-        let mut r = IRect::default();
-        if let Some(b) = self.bright() {
-            r = r.union(&b.inflate(pad));
-        }
-        if let Some((l, _)) = self.size_label() {
-            r = r.union(&l);
-        }
-        if let Some(m) = self.magnifier_rect() {
-            r = r.union(&m.inflate(pad));
-        }
-        if let Some(tb) = self.toolbar() {
-            r = r.union(&tb.panel.inflate(pad));
-            if let Some((t, _)) = self.tooltip(&tb) {
-                r = r.union(&t.inflate(pad));
-            }
-            if let Some(p) = self.palette_layout(&tb) {
-                r = r.union(&p.panel.inflate(pad));
-            }
-        }
-        if let Some(e) = &self.editing {
-            let (w, h) = self.text.measure(&e.text, doc::text_px(e.style.width), false);
-            r = r.union(&IRect::new(e.pos.x as i32 - pad, e.pos.y as i32 - pad, w + 2 * pad + 40, h + 2 * pad));
-        }
-        r.intersect(&self.bounds)
-    }
-
-    /// Repaint whatever changed since the last frame.
+    /// Show whatever changed since the last frame.
     fn refresh(&mut self) {
         self.sync_motion();
-        let now = self.chrome_bounds();
-        let dirty = now.union(&self.last_bounds);
-        self.last_bounds = now;
-        self.invalidate(dirty);
+        if self.layered {
+            // A layered window gets no WM_PAINT: draw the frame and hand it over now.
+            let changed = self.draw_frame().iter().fold(IRect::default(), |all, r| all.union(r));
+            if !changed.is_empty() {
+                let _ = self.present(changed);
+            }
+        } else if !self.hwnd.is_invalid() {
+            // What changed is worked out when the paint comes round, for every change since the
+            // last one at once.
+            unsafe {
+                let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INTERNALPAINT);
+            }
+        }
         self.publish_accessible();
     }
 
@@ -938,7 +882,7 @@ impl Overlay {
         if let Some(tb) = self.toolbar() {
             nodes.push(Node::new(NODE_TOOLBAR, Role::Group, "Toolbar", on_screen(tb.panel)));
             for (btn, r) in &tb.buttons {
-                let (name, key, more) = btn.says(&self.tool_keys);
+                let (name, key, more) = self.says(*btn);
                 let node = match btn {
                     Btn::Tool(tool) => Node::new(button_node(*btn), Role::Choice(*tool == self.tool), name, on_screen(*r)).keys(key).help(more),
                     Btn::Color => Node::new(button_node(*btn), Role::Button, name, on_screen(*r)).help("Opens the colours. Keys 1 to 8 pick one too."),
@@ -1022,26 +966,6 @@ impl Overlay {
         self.refresh();
     }
 
-    fn invalidate(&mut self, r: IRect) {
-        let r = r.intersect(&self.bounds);
-        if r.is_empty() {
-            return;
-        }
-        if self.layered {
-            // A layered window gets no WM_PAINT: compose and hand the frame over now.
-            if self.scratch_stale {
-                self.update_scratch();
-            }
-            self.compose(r);
-            let _ = self.present(r);
-            return;
-        }
-        let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
-        }
-    }
-
     /// Show the back buffer's `dirty` part on the layered window.
     fn present(&self, dirty: IRect) -> bool {
         let size = SIZE { cx: self.bounds.w, cy: self.bounds.h };
@@ -1086,12 +1010,10 @@ impl Overlay {
         };
         // If it can't be captured, an empty screen is better than a frozen overlay.
         let base = grabbed.filter(|b| b.w as i32 == vs.w && b.h as i32 == vs.h).unwrap_or_else(|| Image::new(vs.w as u32, vs.h as u32));
-        self.dim = base.dimmed(DIM_KEEP);
-        self.committed = base.clone();
         self.base = base;
         self.live = false;
         // From here every pixel is drawn opaque, so the whole window needs drawing once.
-        self.last_bounds = self.bounds;
+        self.shown = None;
     }
 
     /// Live, keep a copy of the pixels around the pointer for the magnifier.
@@ -1117,33 +1039,87 @@ impl Overlay {
 
     // ---------- layers ----------
 
-    /// Redraw `committed` from scratch, optionally leaving one shape out (it is being moved or
-    /// edited and is drawn live instead).
+    /// The capture with the finished shapes on it.
+    fn picture(&self) -> &Image {
+        if self.committed.data.is_empty() { &self.base } else { &self.committed }
+    }
+
+    /// Bring `committed` in line with the document, optionally leaving one shape out (it is
+    /// being moved or edited and is drawn live instead). Only where shapes came, went or changed
+    /// is drawn again.
     fn rebuild(&mut self, skip: Option<usize>) {
-        self.committed.data.copy_from_slice(&self.base.data);
-        let (w, h) = (self.committed.w, self.committed.h);
-        if let Some(mut c) = Canvas::new(&mut self.committed.data, w, h, (0, 0)) {
-            for (i, s) in self.doc.shapes().iter().enumerate() {
-                if Some(i) != skip {
-                    c.draw(s, &self.text);
+        let want: Vec<Rc<Shape>> = self.doc.shapes().iter().enumerate().filter(|(i, _)| Some(*i) != skip).map(|(_, s)| s.clone()).collect();
+        let missing = |these: &[Rc<Shape>], from: &[Rc<Shape>]| {
+            let gone = these.iter().filter(|s| !from.iter().any(|f| Rc::ptr_eq(f, s)));
+            gone.fold(IRect::default(), |area, s| area.union(&damage::shape_area(s)))
+        };
+        let area = missing(&self.drawn, &want).union(&missing(&want, &self.drawn)).union(&std::mem::take(&mut self.baked).area);
+        self.drawn = want;
+        // What was baked of a stroke still being drawn went with it.
+        self.sketch_stale |= self.sketch.is_some();
+        self.redraw(area);
+    }
+
+    /// Draw `committed` again inside `area`, from the capture up.
+    fn redraw(&mut self, area: IRect) {
+        let mut area = area.intersect(&self.bounds);
+        if area.is_empty() || (self.committed.data.is_empty() && self.drawn.is_empty()) {
+            return;
+        }
+        // A blur or pixelate is made from what's under it, so it's drawn again whole or not at all.
+        loop {
+            let before = area;
+            for shape in self.drawn.iter().filter(|s| matches!(***s, Shape::Blur { .. } | Shape::Pixelate { .. })) {
+                let all = damage::shape_area(shape).intersect(&self.bounds);
+                if !all.intersect(&area).is_empty() {
+                    area = area.union(&all);
                 }
             }
+            if area == before {
+                break;
+            }
         }
+        let mut patch = self.base.crop(area);
+        let (w, h) = (patch.w, patch.h);
+        if let Some(mut c) = Canvas::new(&mut patch.data, w, h, (area.x, area.y)) {
+            for shape in self.drawn.iter().filter(|s| !damage::shape_area(s).intersect(&area).is_empty()) {
+                c.draw(shape, &self.text);
+            }
+        }
+        self.make_committed();
+        copy_rect(&patch.data, w, patch.bounds(), &mut self.committed.data, self.bounds.w as u32, area.x, area.y);
+        self.touched = self.touched.union(&area);
+    }
+
+    /// The first shape needs somewhere to go.
+    fn make_committed(&mut self) {
+        if self.committed.data.is_empty() {
+            self.committed = self.base.crop(self.base.bounds());
+        }
+    }
+
+    /// Draw one more shape on top of `committed`.
+    fn draw_on_top(&mut self, shape: &Shape) {
+        self.make_committed();
+        let (w, h) = (self.committed.w, self.committed.h);
+        if let Some(mut c) = Canvas::new(&mut self.committed.data, w, h, (0, 0)) {
+            c.draw(shape, &self.text);
+        }
+        self.touched = self.touched.union(&damage::shape_area(shape));
     }
 
     /// Draw a finished shape onto `committed` and record it.
     fn commit_shape(&mut self, s: Shape) {
+        self.unbake();
         if s.is_degenerate() {
             return;
         }
-        let (w, h) = (self.committed.w, self.committed.h);
-        if let Some(mut c) = Canvas::new(&mut self.committed.data, w, h, (0, 0)) {
-            c.draw(&s, &self.text);
-        }
+        self.draw_on_top(&s);
         self.doc.push(s);
+        self.drawn.extend(self.doc.shapes().last().cloned());
     }
 
-    /// The shape currently drawn live (being drawn, moved or typed), if any.
+    /// The shape being worked on (being drawn, moved or typed), if any.
     fn live_shape(&self) -> Option<Shape> {
         match &self.drag {
             Drag::Draw { shape, .. } => return Some(self.snapped(shape.clone())),
@@ -1172,72 +1148,65 @@ impl Overlay {
         Shape::Text { pos: e.pos, text: e.text.clone(), style: e.style, w: w as f32, h: h as f32 }
     }
 
-    /// Prepare `scratch`: the selection from `committed` plus the live shape.
-    fn update_scratch(&mut self) {
-        self.scratch_stale = false;
+    /// Work out `sketch`, the live shape as the next frame draws it.
+    fn update_sketch(&mut self) {
+        self.sketch_stale = false;
+        self.sketch_version += 1;
         let (Some(sel), Some(shape)) = (self.sel, self.live_shape()) else {
-            self.scratch_live = false;
+            self.sketch = None;
             return;
         };
-        if self.scratch.w != sel.w as u32 || self.scratch.h != sel.h as u32 {
-            self.scratch = Image::new(sel.w as u32, sel.h as u32);
-        }
-        let (w, h) = (self.scratch.w, self.scratch.h);
-        // A long stroke: copy what's baked and draw only the newest points.
         let settled = match &self.drag {
             Drag::Draw { steady, .. } => Some(steady.settled()),
             _ => None,
         };
-        if let (Some(settled), Shape::Pen { pts, style }) = (settled, &shape)
-            && let Some(k) = self.bake(sel, pts, settled, *style)
-        {
-            self.scratch.data.copy_from_slice(&self.baked.image.data);
-            let tail = Shape::Pen { pts: stroke_from(pts, k), style: *style };
-            if let Some(mut c) = Canvas::new(&mut self.scratch.data, w, h, (sel.x, sel.y)) {
-                c.draw(&tail, &self.text);
+        // A blur or pixelate is made only from what's in the region: the rest is dimmed.
+        let inside = |a: Pt, b: Pt| Some(IRect::spanning(a.x as i32, a.y as i32, b.x as i32, b.y as i32).intersect(&sel)).filter(|r| !r.is_empty());
+        let corners = |r: IRect| (Pt::new(r.x as f32, r.y as f32), Pt::new((r.right() - 1) as f32, (r.bottom() - 1) as f32));
+        self.sketch = match (shape, settled) {
+            // A long stroke: only the end that isn't baked.
+            (Shape::Pen { pts, style }, Some(settled)) => {
+                let k = self.bake(&pts, settled, style);
+                Some(Shape::Pen { pts: stroke_from(&pts, k), style })
             }
-            self.scratch_live = true;
-            return;
-        }
-        copy_rect(&self.committed.data, self.committed.w, sel, &mut self.scratch.data, self.scratch.w, 0, 0);
-        if let Some(mut c) = Canvas::new(&mut self.scratch.data, w, h, (sel.x, sel.y)) {
-            c.draw(&shape, &self.text);
-        }
-        self.scratch_live = true;
+            (Shape::Blur { a, b, strength }, _) => inside(a, b).map(corners).map(|(a, b)| Shape::Blur { a, b, strength }),
+            (Shape::Pixelate { a, b, block }, _) => inside(a, b).map(corners).map(|(a, b)| Shape::Pixelate { a, b, block }),
+            (shape, _) => Some(shape),
+        };
     }
 
-    /// Draw the older points of a long pen stroke over the selection once, into `baked`, so
-    /// each frame draws at most `BAKE_AFTER` points however long the stroke gets. Returns the
-    /// point the live part starts at, or None while the stroke is short enough to draw whole.
+    /// Nothing is being drawn, moved or typed any more.
+    fn drop_sketch(&mut self) {
+        self.sketch = None;
+        self.sketch_stale = false;
+    }
+
+    /// Draw the older points of a long pen stroke onto `committed` once, so each frame draws
+    /// about `BAKE_AFTER` points however long the stroke gets. Returns the point the live part
+    /// starts at: 0 while the stroke is short enough to draw whole.
     ///
     /// Only the pen: it's opaque, so where the baked and live parts overlap looks the same.
-    /// Highlighter strokes are translucent and would darken there. When the stroke ends it's
-    /// drawn again whole, so what's kept is exact.
+    /// Highlighter strokes are translucent and would darken there. When the stroke ends this is
+    /// taken out again (`unbake`) and it's drawn whole, so what's kept is exact.
     ///
     /// Only the first `settled` points are baked: smoothing still moves the newer ones.
-    fn bake(&mut self, sel: IRect, pts: &[Pt], settled: usize, style: Style) -> Option<usize> {
-        if self.baked.sel != sel || self.baked.upto >= pts.len() {
-            // A new selection, or Shift made the stroke straight.
-            self.baked.upto = 0;
-        }
+    fn bake(&mut self, pts: &[Pt], settled: usize, style: Style) -> usize {
         let k = self.baked.upto;
         let live = pts.len() - k;
         let upto = if live > BAKE_AFTER { (pts.len() - BAKE_AFTER / 2).min(settled.saturating_sub(1)) } else { 0 };
         if upto <= k {
-            return (k > 0).then_some(k);
-        }
-        if k == 0 {
-            self.baked.sel = sel;
-            self.baked.image = Image::new(sel.w as u32, sel.h as u32);
-            copy_rect(&self.committed.data, self.committed.w, sel, &mut self.baked.image.data, sel.w as u32, 0, 0);
+            return k;
         }
         let chunk = Shape::Pen { pts: stroke_from(&pts[..=upto], k), style };
-        let (w, h) = (self.baked.image.w, self.baked.image.h);
-        if let Some(mut c) = Canvas::new(&mut self.baked.image.data, w, h, (sel.x, sel.y)) {
-            c.draw(&chunk, &self.text);
-        }
-        self.baked.upto = upto;
-        Some(upto)
+        self.draw_on_top(&chunk);
+        self.baked = Baked { upto, area: self.baked.area.union(&damage::shape_area(&chunk)) };
+        upto
+    }
+
+    /// Take the baked start of a stroke out of `committed`.
+    fn unbake(&mut self) {
+        let baked = std::mem::take(&mut self.baked);
+        self.redraw(baked.area);
     }
 
     // ---------- painting ----------
@@ -1249,22 +1218,47 @@ impl Overlay {
         PixmapMut::from_bytes(slice, self.bounds.w as u32, self.bounds.h as u32).expect("back buffer")
     }
 
-    fn compose(&mut self, r: IRect) {
-        let r = r.intersect(&self.bounds);
-        if r.is_empty() {
-            return;
+    /// Bring the back buffer up to date with how things are now. Returns the areas that changed.
+    fn draw_frame(&mut self) -> Vec<IRect> {
+        if self.sketch_stale {
+            self.update_sketch();
         }
+        let scene = self.scene();
+        let mut changed = match &self.shown {
+            Some(before) => damage::changed(before, &scene),
+            None => vec![self.bounds],
+        };
+        let touched = std::mem::take(&mut self.touched);
+        if let Some(bright) = scene.bright {
+            // Outside it, the capture shows without the shapes.
+            changed.push(touched.intersect(&bright));
+        }
+        let drawn = damage::settle(&mut changed, &scene.parts, self.bounds);
         unsafe {
             let _ = GdiFlush();
         }
-        let w = self.bounds.w as u32;
         let mut pm = self.back_pixmap();
+        for area in &changed {
+            self.draw_ground(&mut pm, *area, &scene);
+        }
+        for (part, _) in scene.parts.iter().zip(drawn).filter(|(_, drawn)| *drawn) {
+            self.draw_part(&mut pm, part, &scene);
+        }
+        self.shown = Some(scene);
+        changed
+    }
+
+    /// What's under everything else: the capture, dimmed except where it's bright.
+    fn draw_ground(&self, pm: &mut PixmapMut, r: IRect, scene: &Scene) {
+        let w = self.bounds.w as u32;
         let back = pm.data_mut();
+        let lit = scene.bright.unwrap_or_default().intersect(&r);
+        let lit_keep = if scene.hovering { HOVER_KEEP } else { 256 };
         if self.live {
             // The desktop shows through: a see-through black for the dim, nearly clear over the
             // bright area. Never fully clear, or clicks there would go to the window beneath.
-            let fill = |back: &mut [u8], area: IRect, keep: u16| {
-                let a = (256 - keep).min(255) as u8;
+            let mut fill = |area: IRect, keep: u16| {
+                let a = (256 - keep.min(255)).min(255) as u8;
                 for y in area.y..area.bottom() {
                     let row = (y as usize * w as usize + area.x as usize) * 4;
                     for px in back[row..row + area.w as usize * 4].chunks_exact_mut(4) {
@@ -1272,33 +1266,70 @@ impl Overlay {
                     }
                 }
             };
-            fill(back, r, DIM_KEEP);
-            if let Some(area) = self.bright().map(|b| b.intersect(&r)).filter(|a| !a.is_empty()) {
-                fill(back, area, if self.hovering() { HOVER_KEEP } else { 255 });
-            }
-            self.draw_chrome(&mut pm);
+            r.minus(&lit).into_iter().for_each(|area| fill(area, DIM_KEEP));
+            fill(lit, lit_keep);
             return;
         }
-        copy_rect(&self.dim.data, w, r, back, w, r.x, r.y);
-        if let Some(b) = self.bright() {
-            let area = b.intersect(&r);
-            if !area.is_empty() {
-                let use_scratch = self.scratch_live && self.sel == Some(b);
-                if use_scratch {
-                    let local = area.offset(-b.x, -b.y);
-                    copy_rect(&self.scratch.data, self.scratch.w, local, back, w, area.x, area.y);
-                } else {
-                    copy_rect(&self.committed.data, w, area, back, w, area.x, area.y);
-                }
-                if self.hovering() {
-                    for y in area.y..area.bottom() {
-                        let row = (y as usize * w as usize + area.x as usize) * 4;
-                        prism_core::image::dim_in_place(&mut back[row..row + area.w as usize * 4], HOVER_KEEP);
-                    }
-                }
+        for area in r.minus(&lit) {
+            lay(&self.base.data, back, w, area, DIM_KEEP);
+        }
+        lay(&self.picture().data, back, w, lit, lit_keep);
+    }
+
+    /// Everything the frame shows, as things are now.
+    fn scene(&self) -> Scene {
+        let s = self.scale();
+        let bright = self.bright();
+        let mut parts = Vec::new();
+        let mut add = |kind: Kind, areas: Vec<IRect>, look: u64| {
+            let areas: Vec<IRect> = areas.iter().map(|a| a.intersect(&self.bounds)).filter(|a| !a.is_empty()).collect();
+            if !areas.is_empty() {
+                parts.push(Part { kind, areas, look });
+            }
+        };
+        // Around a panel, for its shadow and for the few pixels it moves as it fades in.
+        let round = |r: IRect, s: f32| vec![r.inflate((16.0 * s).ceil() as i32)];
+        if let Some(shape) = &self.sketch {
+            add(Kind::Sketch, damage::shape_areas(shape), self.sketch_version);
+        }
+        if let Some(b) = bright {
+            let kind = self.frame_kind();
+            let mut areas = damage::rim(b, (3.0 * s).ceil() as i32 + 6);
+            if kind == ui::Frame::Dragging {
+                areas.extend(ui::guides(b, s));
+            }
+            add(Kind::Frame, areas, look(format_args!("{b:?} {kind:?} {s}")));
+        }
+        if let Some(r) = self.picked_outline() {
+            add(Kind::Picked, damage::rim(r, s.ceil() as i32 + 3), look(format_args!("{r:?} {s}")));
+        }
+        if let Some(e) = &self.editing {
+            add(Kind::Editing, vec![self.edit_box(e, s).inflate(s.ceil() as i32 + 3)], look(format_args!("{} {} {:?} {s}", e.text, self.caret_on, e.style)));
+        }
+        if let Some((r, label, _)) = self.size_label() {
+            add(Kind::Size, vec![r.inflate(4)], look(format_args!("{label}")));
+        }
+        if let Some(r) = self.magnifier_rect() {
+            add(Kind::Magnifier, round(r, self.monitor(self.mouse.0, self.mouse.1).scale), look(format_args!("{:?} {:?}", self.mouse, self.live.then_some(&self.sample.data))));
+        }
+        if let Some(tb) = self.toolbar() {
+            let uses = (self.can_undo(), self.doc.can_redo(), self.palette_open);
+            add(Kind::Toolbar, round(tb.panel, tb.scale), look(format_args!("{:?} {:?} {:?} {uses:?} {}", self.hover_btn, self.tool, self.style, self.toolbar_shown())));
+            if let Some(p) = self.palette_layout(&tb) {
+                add(Kind::Palette, round(p.panel, tb.scale), look(format_args!("{:?}", self.style)));
+            }
+            if let Some((r, tip)) = self.tooltip(&tb) {
+                add(Kind::Tooltip, round(r, tb.scale), look(format_args!("{tip:?} {}", self.tip_shown())));
             }
         }
-        self.draw_chrome(&mut pm);
+        if self.mode == Mode::Text && self.sel.is_none() && self.drag_is_none() {
+            let (r, _) = self.hint_rect();
+            add(Kind::Hint, vec![r.inflate(4)], 0);
+        }
+        if let Some((ring, label, text, _)) = self.brush() {
+            add(Kind::Brush, vec![ring.inflate(4), label.inflate(4)], look(format_args!("{text}")));
+        }
+        Scene { bright, hovering: self.hovering(), parts }
     }
 
     /// Whether nothing is chosen yet, so the bright area is just what a click would pick.
@@ -1316,95 +1347,183 @@ impl Overlay {
         }
     }
 
-    fn draw_chrome(&self, pm: &mut PixmapMut) {
+    /// The outline round the shape that's picked.
+    fn picked_outline(&self) -> Option<IRect> {
+        let i = self.selected_shape.filter(|_| self.sel.is_some())?;
+        let bounds = match &self.drag {
+            Drag::MoveShape { cur, .. } => cur.bounds(),
+            _ => self.doc.shapes().get(i)?.bounds(),
+        };
+        Some(bounds.inflate(3.0).to_irect())
+    }
+
+    /// The box round text being typed.
+    fn edit_box(&self, e: &TextEdit, s: f32) -> IRect {
+        let (tw, th) = self.text.measure(&e.text, doc::text_px(e.style.width), false);
+        let pad = (4.0 * s) as i32;
+        IRect::new(e.pos.x as i32 - pad, e.pos.y as i32 - pad, tw.max((8.0 * s) as i32) + 2 * pad + 2, th + 2 * pad)
+    }
+
+    fn draw_part(&self, pm: &mut PixmapMut, part: &Part, scene: &Scene) {
         let s = self.scale();
-        if let Some(b) = self.bright() {
-            ui::selection_frame(pm, b, self.frame_kind(), s, self.accent);
-        }
-        if let (Some(i), Some(_)) = (self.selected_shape, self.sel) {
-            let shape = match &self.drag {
-                Drag::MoveShape { cur, .. } => Some(cur.clone()),
-                _ => self.doc.shapes().get(i).map(|s| (**s).clone()),
-            };
-            if let Some(shape) = shape {
-                ui::dashed_rect(pm, shape.bounds().inflate(3.0).to_irect(), self.accent, s);
+        match part.kind {
+            Kind::Sketch => {
+                let (Some(shape), Some(sel)) = (&self.sketch, self.sel) else { return };
+                let (w, h) = (pm.width(), pm.height());
+                if let Some(mut c) = Canvas::new(pm.data_mut(), w, h, (0, 0)) {
+                    c.draw(shape, &self.text);
+                }
+                // A shape can go past the region's edge, but only what's inside is kept.
+                for outside in part.areas.iter().flat_map(|a| a.minus(&sel)) {
+                    self.draw_ground(pm, outside, scene);
+                }
             }
-        }
-        if let Some(e) = &self.editing {
-            let (tw, th) = self.text.measure(&e.text, doc::text_px(e.style.width), false);
-            let pad = (4.0 * s) as i32;
-            let box_ = IRect::new(e.pos.x as i32 - pad, e.pos.y as i32 - pad, tw.max((8.0 * s) as i32) + 2 * pad + 2, th + 2 * pad);
-            ui::dashed_rect(pm, box_, Rgba::WHITE, s);
-            if self.caret_on {
-                // Caret after the last character of the last line.
-                let last_line = e.text.rsplit('\n').next().unwrap_or("");
-                let (lw, lh) = self.text.measure(last_line, doc::text_px(e.style.width), false);
-                let line_count = e.text.split('\n').count() as i32;
-                let y = e.pos.y as i32 + lh * (line_count - 1);
-                ui::fill_rect(pm, IRect::new(e.pos.x as i32 + lw + 1, y + 1, (1.5 * s).max(1.0) as i32, lh - 2), e.style.color);
+            Kind::Frame => {
+                if let Some(b) = scene.bright {
+                    ui::selection_frame(pm, b, self.frame_kind(), s, self.accent);
+                }
             }
-        }
-        if let Some((r, label)) = self.size_label() {
-            ui::pill(pm, &self.text, &label, r.x, r.y, s);
-        }
-        if let Some(m) = self.magnifier_rect() {
-            self.draw_magnifier(pm, m, s);
-        }
-        if let Some(tb) = self.toolbar() {
-            self.draw_toolbar(pm, &tb, s);
-        }
-        if self.mode == Mode::Text && self.sel.is_none() && self.drag_is_none() {
-            self.draw_hint(pm, "Select the text to copy", s);
+            Kind::Picked => {
+                if let Some(r) = self.picked_outline() {
+                    ui::dashed_rect(pm, r, self.accent, s);
+                }
+            }
+            Kind::Editing => {
+                let Some(e) = &self.editing else { return };
+                ui::dashed_rect(pm, self.edit_box(e, s), Rgba::WHITE, s);
+                if self.caret_on {
+                    // Caret after the last character of the last line.
+                    let last_line = e.text.rsplit('\n').next().unwrap_or("");
+                    let (lw, lh) = self.text.measure(last_line, doc::text_px(e.style.width), false);
+                    let line_count = e.text.split('\n').count() as i32;
+                    let y = e.pos.y as i32 + lh * (line_count - 1);
+                    ui::fill_rect(pm, IRect::new(e.pos.x as i32 + lw + 1, y + 1, (1.5 * s).max(1.0) as i32, lh - 2), e.style.color);
+                }
+            }
+            Kind::Size => {
+                if let Some((r, label, s)) = self.size_label() {
+                    ui::pill(pm, &self.text, &label, r.x, r.y, s);
+                }
+            }
+            Kind::Magnifier => {
+                if let Some(m) = self.magnifier_rect() {
+                    self.draw_magnifier(pm, m, self.monitor(self.mouse.0, self.mouse.1).scale);
+                }
+            }
+            Kind::Toolbar => {
+                if let Some(tb) = self.toolbar() {
+                    self.draw_toolbar(pm, &tb);
+                }
+            }
+            Kind::Palette => {
+                if let Some(p) = self.toolbar().and_then(|tb| self.palette_layout(&tb).map(|p| (p, tb.scale))) {
+                    self.draw_palette(pm, &p.0, p.1);
+                }
+            }
+            Kind::Tooltip => {
+                if let Some(tb) = self.toolbar() {
+                    self.draw_tooltip(pm, &tb);
+                }
+            }
+            Kind::Hint => {
+                let (r, s) = self.hint_rect();
+                ui::pill(pm, &self.text, HINT, r.x, r.y, s);
+            }
+            Kind::Brush => {
+                if let Some((ring, label, text, s)) = self.brush() {
+                    ui::brush_ring(pm, ring, s);
+                    ui::pill(pm, &self.text, &text, label.x, label.y, s);
+                }
+            }
         }
     }
 
-    fn draw_hint(&self, pm: &mut PixmapMut, msg: &str, s: f32) {
-        let mon = self.monitor_of(self.mouse.0, self.mouse.1);
-        let (w, _) = ui::pill_size(&self.text, msg, s);
-        ui::pill(pm, &self.text, msg, mon.x + (mon.w - w) / 2, mon.y + (24.0 * s) as i32, s);
+    /// Where the hint goes, and its scale.
+    fn hint_rect(&self) -> (IRect, f32) {
+        let Monitor { rect: mon, scale: s } = self.monitor(self.mouse.0, self.mouse.1);
+        let (w, h) = ui::pill_size(&self.text, HINT, s);
+        (IRect::new(mon.x + (mon.w - w) / 2, mon.y + (24.0 * s) as i32, w, h), s)
     }
 
-    fn draw_toolbar(&self, pm: &mut PixmapMut, tb: &ui::ToolbarLayout, s: f32) {
-        // Just shown: it fades in, moving the last few pixels in from the side away from the
-        // region. It takes clicks where it ends up from the first frame.
-        let shown = match self.motion.toolbar_at {
+    /// The brush's size, just changed: a ring round the pointer as wide as what it draws (empty
+    /// for tools with no width to show), where its label goes, the label, and the scale.
+    fn brush(&self) -> Option<(IRect, IRect, String, f32)> {
+        let (x, y) = self.mouse;
+        let sel = self.sel.filter(|sel| self.brush_shown && sel.contains(x, y))?;
+        let width = self.style.width;
+        let across = match self.tool {
+            Tool::Select => return None,
+            Tool::Highlighter => doc::highlighter_width(width),
+            Tool::Counter => doc::counter_radius(width) * 2.0,
+            Tool::Text | Tool::Blur | Tool::Pixelate => 0.0,
+            _ => width,
+        };
+        let Monitor { rect: mon, scale: s } = self.monitor(x, y);
+        let d = across.round() as i32;
+        let ring = IRect::new(x - d / 2, y - d / 2, d, d);
+        let text = format!("Size {}", width as i32);
+        let (w, h) = ui::pill_size(&self.text, &text, s);
+        let off = d / 2 + (14.0 * s) as i32;
+        let area = mon.intersect(&sel);
+        let lx = if x + off + w <= area.right() { x + off } else { x - off - w };
+        let ly = if y + off + h <= area.bottom() { y + off } else { y - off - h };
+        Some((ring, IRect::new(lx, ly, w, h), text, s))
+    }
+
+    fn can_undo(&self) -> bool {
+        self.doc.can_undo() || self.editing.is_some()
+    }
+
+    /// How far the toolbar has faded in.
+    fn toolbar_shown(&self) -> f32 {
+        match self.motion.toolbar_at {
             Some(at) if self.motion.on => progress(at, TOOLBAR_FADE),
             _ => 1.0,
+        }
+    }
+
+    /// How far the tooltip has faded in.
+    fn tip_shown(&self) -> f32 {
+        match self.motion.tip {
+            Some((_, at)) if self.motion.on => progress(at, TIP_FADE),
+            _ => 1.0,
+        }
+    }
+
+    fn draw_toolbar(&self, pm: &mut PixmapMut, tb: &ui::ToolbarLayout) {
+        // Just shown: it fades in, moving the last few pixels in from the side away from the
+        // region. It takes clicks where it ends up from the first frame.
+        let (s, shown) = (tb.scale, self.toolbar_shown());
+        if shown >= 1.0 {
+            return self.draw_toolbar_body(pm, tb, s);
+        }
+        let away = (TOOLBAR_RISE * s * (1.0 - shown)).round() as i32;
+        let shift = match tb.opens {
+            ui::Side::Above => (0, -away),
+            ui::Side::Below => (0, away),
+            ui::Side::Left => (-away, 0),
+            ui::Side::Right => (away, 0),
         };
-        if shown < 1.0 {
-            let away = (TOOLBAR_RISE * s * (1.0 - shown)).round() as i32;
-            let shift = match tb.opens {
-                ui::Side::Above => (0, -away),
-                ui::Side::Below => (0, away),
-                ui::Side::Left => (-away, 0),
-                ui::Side::Right => (away, 0),
-            };
-            let area = tb.panel.inflate((12.0 * s) as i32);
-            ui::faded(pm, area, shown, shift, |layer, dx, dy| self.draw_toolbar_body(layer, &tb.offset(dx, dy), s));
-        } else {
-            self.draw_toolbar_body(pm, tb, s);
+        let area = tb.panel.inflate((12.0 * s) as i32);
+        ui::faded(pm, area, shown, shift, |layer, dx, dy| self.draw_toolbar_body(layer, &tb.offset(dx, dy), s));
+    }
+
+    fn draw_palette(&self, pm: &mut PixmapMut, p: &ui::PaletteLayout, s: f32) {
+        ui::panel(pm, p.panel, 9.0 * s, s);
+        for (c, r) in &p.swatches {
+            ui::swatch(pm, *r, *c, *c == self.style.color, s);
         }
-        if let Some(p) = self.palette_layout(tb) {
-            ui::panel(pm, p.panel, 9.0 * s, s);
-            for (c, r) in &p.swatches {
-                ui::swatch(pm, *r, *c, *c == self.style.color, s);
-            }
-            ui::fill_toggle(pm, p.fill, self.style.fill, self.style.color, s);
+        ui::fill_toggle(pm, p.fill, self.style.fill, self.style.color, s);
+    }
+
+    fn draw_tooltip(&self, pm: &mut PixmapMut, tb: &ui::ToolbarLayout) {
+        let Some((r, tip)) = self.tooltip(tb) else { return };
+        let (s, shown) = (tb.scale, self.tip_shown());
+        if shown >= 1.0 {
+            return ui::tip(pm, &self.text, &tip, r, s);
         }
-        if let Some((r, tip)) = self.tooltip(tb) {
-            let shown = match self.motion.tip {
-                Some((_, at)) if self.motion.on => progress(at, TIP_FADE),
-                _ => 1.0,
-            };
-            if shown < 1.0 {
-                let area = r.inflate((2.0 * s) as i32 + 1);
-                ui::faded(pm, area, shown, (0, 0), |layer, dx, dy| {
-                    ui::pill(layer, &self.text, &tip, r.x + dx, r.y + dy, s);
-                });
-            } else {
-                ui::pill(pm, &self.text, &tip, r.x, r.y, s);
-            }
-        }
+        let area = r.inflate((12.0 * s) as i32);
+        ui::faded(pm, area, shown, (0, 0), |layer, dx, dy| ui::tip(layer, &self.text, &tip, r.offset(dx, dy), s));
     }
 
     /// The toolbar's panel and buttons.
@@ -1421,7 +1540,7 @@ impl Overlay {
                 _ => false,
             };
             let enabled = match btn {
-                Btn::Undo => self.doc.can_undo() || self.editing.is_some(),
+                Btn::Undo => self.can_undo(),
                 Btn::Redo => self.doc.can_redo(),
                 _ => true,
             };
@@ -1444,14 +1563,24 @@ impl Overlay {
         }
     }
 
+    /// What a button is called, its key, and anything more worth knowing. Esc is only the Close
+    /// button's key when it isn't set to finish the capture.
+    fn says(&self, btn: Btn) -> (&'static str, String, &'static str) {
+        let (name, keys, more) = btn.says(&self.tool_keys);
+        let keys = if btn == Btn::Close && self.finish_key.escape() { String::new() } else { keys };
+        (name, keys, more)
+    }
+
     /// The hovered button's tooltip and where it goes: just off the toolbar, away from the region.
-    fn tooltip(&self, tb: &ui::ToolbarLayout) -> Option<(IRect, String)> {
+    fn tooltip(&self, tb: &ui::ToolbarLayout) -> Option<(IRect, ui::Tip)> {
         // Only once its delay is over.
         let btn = self.hover_btn.filter(|_| !self.palette_open).filter(|b| self.motion.tip.is_some_and(|(t, _)| t == *b))?;
         let (_, r) = tb.buttons.iter().find(|(b, _)| *b == btn)?;
-        let s = self.scale();
-        let tip = if btn == Btn::Width { format!("Size {}  scroll wheel", self.style.width as i32) } else { btn.tooltip(&self.tool_keys) };
-        let (w, h) = ui::pill_size(&self.text, &tip, s);
+        let s = tb.scale;
+        let (name, keys, more) = self.says(btn);
+        let name = if btn == Btn::Width { format!("Size {}", self.style.width as i32) } else { name.to_string() };
+        let tip = ui::Tip { name, keys, more };
+        let (w, h) = ui::tip_size(&self.text, &tip, s);
         let anchor = match tb.opens {
             ui::Side::Above | ui::Side::Below => IRect::new(r.x, tb.panel.y, r.w, tb.panel.h),
             ui::Side::Left | ui::Side::Right => IRect::new(tb.panel.x, r.y, tb.panel.w, r.h),
@@ -1461,7 +1590,7 @@ impl Overlay {
     }
 
     fn draw_magnifier(&self, pm: &mut PixmapMut, r: IRect, s: f32) {
-        let cell = (MAG_ZOOM * s).round().max(4.0) as i32;
+        let cell = mag_cell(s);
         let grid = MAG_CELLS as i32 * cell;
         let area = IRect::new(r.x, r.y, grid, grid);
         ui::panel(pm, IRect::new(r.x, r.y, r.w, r.h), 8.0 * s, s);
@@ -1474,7 +1603,7 @@ impl Overlay {
                     let (sx, sy) = (self.mouse.0 - half + i, self.mouse.1 - half + j);
                     let (b, g, rr) = match self.rgb_at(sx, sy) {
                         Some((r_, g_, b_)) => (b_, g_, r_),
-                        None => (20, 20, 24),
+                        None => (20, 20, 20),
                     };
                     for y in 0..cell {
                         let py = area.y + j * cell + y;
@@ -1514,20 +1643,26 @@ impl Overlay {
         ui::fill_rrect(pm, swatch, 2.0 * s, Rgba::rgb(color.0, color.1, color.2));
         ui::stroke_rrect(pm, swatch, 2.0 * s, 1.0, ui::PANEL_BORDER);
         ui::text(pm, &self.text, &hex, px, true, swatch.right() + (6.0 * s) as i32, ty + (15.0 * s) as i32, ui::FG);
-        ui::text(pm, &self.text, "C", px, false, r.right() - (18.0 * s) as i32, ty + (15.0 * s) as i32, ui::FG_DIM);
+        // C copies the colour.
+        let (kw, kh) = ui::key_size(&self.text, "C", s);
+        ui::key(pm, &self.text, "C", IRect::new(r.right() - (7.0 * s) as i32 - kw, r.bottom() - (6.0 * s) as i32 - kh, kw, kh), s);
     }
 
     fn paint(&mut self) {
+        let changed = self.draw_frame();
         unsafe {
+            for r in &changed {
+                let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+                let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
+            }
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(self.hwnd, &mut ps);
+            // Windows clips this to what changed, and to whatever it wanted painted besides:
+            // the back buffer always holds the whole frame.
             let rc = ps.rcPaint;
-            if self.scratch_stale {
-                self.update_scratch();
+            if rc.right > rc.left && rc.bottom > rc.top {
+                let _ = BitBlt(dc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, Some(self.back.dc), rc.left, rc.top, SRCCOPY);
             }
-            let r = IRect::from_ltrb(rc.left, rc.top, rc.right, rc.bottom);
-            self.compose(r);
-            let _ = BitBlt(dc, r.x, r.y, r.w, r.h, Some(self.back.dc), r.x, r.y, SRCCOPY);
             let _ = EndPaint(self.hwnd, &ps);
         }
         if self.moving() {
@@ -1540,7 +1675,10 @@ impl Overlay {
     fn result_image(&mut self) -> Option<Image> {
         self.commit_text();
         let sel = self.sel?;
-        Some(self.committed.crop(sel))
+        // A stroke still being drawn isn't part of the picture yet, and a shape still being
+        // moved is where it was.
+        self.rebuild(None);
+        Some(self.picture().crop(sel))
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -1653,7 +1791,7 @@ impl Overlay {
             None => {}
         }
         self.rebuild(None);
-        self.scratch_live = false;
+        self.drop_sketch();
     }
 
     fn start_text(&mut self, p: Pt) {
@@ -1678,7 +1816,7 @@ impl Overlay {
         unsafe {
             SetTimer(Some(self.hwnd), CARET_TIMER, 530, None);
         }
-        self.update_scratch();
+        self.sketch_stale = true;
         self.refresh();
     }
 
@@ -1694,8 +1832,15 @@ impl Overlay {
         }
     }
 
+    /// A button can go down or up somewhere no move has said the mouse is yet.
+    fn catch_up(&mut self, x: i32, y: i32) {
+        if (x, y) != self.mouse {
+            self.on_mouse_move(x, y);
+        }
+    }
+
     fn on_mouse_down(&mut self, x: i32, y: i32) {
-        self.mouse = (x, y);
+        self.catch_up(x, y);
         self.land_outline();
         let p = Pt::new(x as f32, y as f32);
         unsafe {
@@ -1801,9 +1946,8 @@ impl Overlay {
                 };
                 let sigma = if matches!(tool, Tool::Draw | Tool::Highlighter) { self.smoothing.sigma() * self.scale() } else { 0.0 };
                 let steady = Steady::new(p, sigma);
-                self.baked.upto = 0;
                 self.drag = Drag::Draw { shape, start: p, steady };
-                self.update_scratch();
+                self.sketch_stale = true;
             }
         }
         self.refresh();
@@ -1818,6 +1962,7 @@ impl Overlay {
         self.sample_under_cursor();
         let shift = key_down(VK_SHIFT.0);
         let bounds = self.bounds;
+        let mut straightened = false;
         match &mut self.drag {
             Drag::None => {
                 self.update_hover();
@@ -1861,6 +2006,7 @@ impl Overlay {
                             // stroke carries on from there.
                             pts.truncate(1);
                             pts.push(doc::snap_angle(start, p));
+                            straightened = true;
                             steady.restart(pts);
                         } else {
                             steady.follow(pts, p);
@@ -1870,7 +2016,11 @@ impl Overlay {
                     // Only made from a finished highlighter stroke, never drawn directly.
                     Shape::Text { .. } | Shape::Highlight { .. } => {}
                 }
-                self.scratch_stale = true;
+                self.sketch_stale = true;
+                if straightened {
+                    // The curve that was baked isn't the stroke's any more.
+                    self.unbake();
+                }
             }
             Drag::MoveShape { idx, start, orig, cur, lifted } => {
                 let (dx, dy) = (p.x - start.x, p.y - start.y);
@@ -1885,14 +2035,14 @@ impl Overlay {
                     *lifted = true;
                     self.rebuild(Some(idx));
                 }
-                self.scratch_stale = true;
+                self.sketch_stale = true;
             }
         }
         self.refresh();
     }
 
     fn on_mouse_up(&mut self, x: i32, y: i32) {
-        self.mouse = (x, y);
+        self.catch_up(x, y);
         // Take the drag before releasing the mouse: ReleaseCapture sends WM_CAPTURECHANGED
         // straight away, and with a drag still set that handler would run this again, nested.
         // If the nested run finished the capture, the overlay would be freed under this one.
@@ -1934,14 +2084,14 @@ impl Overlay {
             Drag::Draw { shape, .. } => {
                 let shape = self.snapped(shape);
                 self.commit_shape(shape);
-                self.scratch_live = false;
+                self.drop_sketch();
             }
             Drag::MoveShape { idx, cur, lifted, .. } => {
                 if lifted {
                     self.doc.replace(idx, cur);
                     self.rebuild(None);
                 }
-                self.scratch_live = false;
+                self.drop_sketch();
             }
             Drag::MoveSel { .. } | Drag::Resize { .. } | Drag::None => {}
         }
@@ -1978,7 +2128,7 @@ impl Overlay {
         self.style.color = c;
         if let Some(e) = &mut self.editing {
             e.style.color = c;
-            self.update_scratch();
+            self.sketch_stale = true;
         }
     }
 
@@ -1987,7 +2137,7 @@ impl Overlay {
             // Undo while typing drops what was typed (or the change to an existing text).
             self.editing = None;
             self.rebuild(None);
-            self.scratch_live = false;
+            self.drop_sketch();
             return;
         }
         if self.doc.undo() {
@@ -2007,7 +2157,14 @@ impl Overlay {
         self.style.width = doc::next_width(self.style.width, delta > 0);
         if let Some(e) = &mut self.editing {
             e.style.width = self.style.width;
-            self.update_scratch();
+            self.sketch_stale = true;
+        }
+        // Over the toolbar, the size is said there.
+        self.brush_shown = self.hover_btn.is_none() && self.tool != Tool::Select;
+        if self.brush_shown && !self.hwnd.is_invalid() {
+            unsafe {
+                SetTimer(Some(self.hwnd), BRUSH_TIMER, BRUSH_MS, None);
+            }
         }
         self.refresh();
     }
@@ -2056,7 +2213,7 @@ impl Overlay {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                    self.scratch_live = false;
+                    self.drop_sketch();
                     if let Some(previous) = self.reselect_from.take() {
                         self.sel = Some(previous);
                         self.update_hover();
@@ -2127,6 +2284,8 @@ impl Overlay {
             }
             _ => return false,
         }
+        // The region may have moved from under the shape being drawn.
+        self.sketch_stale |= self.sketch.is_some();
         self.refresh();
         true
     }
@@ -2183,9 +2342,20 @@ impl Overlay {
     fn cursor(&self) -> PCWSTR {
         let (x, y) = self.mouse;
         if let Some(tb) = self.toolbar()
-            && (tb.panel.contains(x, y) || self.palette_layout(&tb).is_some_and(|p| p.panel.contains(x, y)))
+            && self.drag_is_none()
         {
-            return IDC_HAND;
+            // A hand only where a click does something.
+            let hand = |does: bool| if does { IDC_HAND } else { IDC_ARROW };
+            if let Some(p) = self.palette_layout(&tb).filter(|p| p.panel.contains(x, y)) {
+                return hand(p.fill.contains(x, y) || p.swatches.iter().any(|(_, r)| r.contains(x, y)));
+            }
+            if tb.panel.contains(x, y) {
+                return hand(match tb.buttons.iter().find(|(_, r)| r.contains(x, y)) {
+                    Some((Btn::Undo, _)) => self.can_undo(),
+                    Some((Btn::Redo, _)) => self.doc.can_redo(),
+                    found => found.is_some(),
+                });
+            }
         }
         match &self.drag {
             Drag::MoveSel { .. } | Drag::MoveShape { .. } => return IDC_SIZEALL,
@@ -2223,6 +2393,12 @@ fn handle_cursor(h: Handle) -> PCWSTR {
 
 const MAG_CELLS: u32 = 15;
 const MAG_ZOOM: f32 = 8.0;
+const HINT: &str = "Select the text to copy";
+
+/// How big each of the screen's pixels is in the magnifier, at scale `s`.
+fn mag_cell(s: f32) -> i32 {
+    (MAG_ZOOM * s).round().max(4.0) as i32
+}
 
 fn lparam_xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
@@ -2364,7 +2540,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             WM_KEYDOWN | WM_KEYUP
                 if (wp.0 as u16 == VK_CONTROL.0 || wp.0 as u16 == VK_SHIFT.0) && matches!(ov.drag, Drag::Draw { .. }) =>
             {
-                ov.scratch_stale = true;
+                ov.sketch_stale = true;
                 ov.refresh();
                 LRESULT(0)
             }
@@ -2414,6 +2590,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 ov.tip_due();
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == BRUSH_TIMER => {
+                let _ = KillTimer(Some(hwnd), BRUSH_TIMER);
+                ov.brush_shown = false;
+                ov.refresh();
+                LRESULT(0)
+            }
             WM_CAPTURECHANGED => {
                 // Lost the mouse mid-drag (e.g. a system dialog): drop the drag cleanly.
                 if !ov.drag_is_none() && HWND(lp.0 as *mut _) != hwnd {
@@ -2432,19 +2614,20 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 /// An overlay over the picture `base` that no window shows: for pictures of it, and for tests.
 fn offscreen(base: Image, origin: (i32, i32)) -> Option<Overlay> {
     let (w, h) = (base.w, base.h);
-    let back = make_back(w as i32, h as i32)?;
+    let back = Dib::new(w as i32, h as i32)?;
     Some(Overlay {
         hwnd: HWND::default(),
         main: SendHwnd(0),
         mode: Mode::Capture,
         origin,
         bounds: IRect::new(0, 0, w as i32, h as i32),
-        dim: base.dimmed(DIM_KEEP),
-        committed: base.clone(),
         base,
-        scratch: Image::new(0, 0),
-        scratch_live: false,
-        scratch_stale: false,
+        committed: Image::new(0, 0),
+        drawn: Vec::new(),
+        touched: IRect::default(),
+        sketch: None,
+        sketch_stale: false,
+        sketch_version: 0,
         baked: Baked::default(),
         back,
         windows: capture::windows_front_to_back(HWND::default(), origin),
@@ -2477,7 +2660,8 @@ fn offscreen(base: Image, origin: (i32, i32)) -> Option<Overlay> {
         capture_cursor: false,
         sample: Image::new(0, 0),
         text: GdiText::new(),
-        last_bounds: IRect::default(),
+        shown: None,
+        brush_shown: false,
         accent: crate::system::accent(Default::default(), true),
         // Still: the picture is of where everything ends up.
         motion: Motion::new(false),
@@ -2489,10 +2673,12 @@ fn offscreen(base: Image, origin: (i32, i32)) -> Option<Overlay> {
 /// `--selftest-render` to check the look without taking over the screen.
 pub fn render_offscreen(script: &str) -> Option<Image> {
     let vs = capture::virtual_screen();
-    let base = capture::grab(vs, false)?;
-    let (w, h) = (base.w, base.h);
     let origin = (vs.x, vs.y);
-    let mut ov = offscreen(base, origin)?;
+    draw_scripted(offscreen(capture::grab(vs, false)?, origin)?, script)
+}
+
+fn draw_scripted(mut ov: Overlay, script: &str) -> Option<Image> {
+    let (w, h, origin) = (ov.base.w, ov.base.h, ov.origin);
     let (cx, cy) = (w as i32 / 2, h as i32 / 2);
     match script {
         "hover" => ov.update_hover(),
@@ -2533,8 +2719,10 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
                 _ => P::BelowRight,
             };
             ov.sel = Some(IRect::new(cx - 400, cy - 250, 700, 450));
-            ov.hover_btn = Some(Btn::Tool(Tool::Select));
+            ov.hover_btn = ov.hover_btn.or(Some(Btn::Tool(Tool::Select)));
         }
+        // As it was set up.
+        "chosen-already" => {}
         "text-mode" => {
             ov.mode = Mode::Text;
             ov.update_hover();
@@ -2597,9 +2785,6 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
                 }
             }
             ov.layered = false;
-            if ov.scratch_stale {
-                ov.update_scratch();
-            }
         }
         _ => {
             // "annotated": a selection with one of each shape, the palette open and a tooltip.
@@ -2651,7 +2836,8 @@ pub fn render_offscreen(script: &str) -> Option<Image> {
         ov.motion.tip = Instant::now().checked_sub(Duration::from_secs(1)).map(|at| (btn, at));
     }
     let composing = std::time::Instant::now();
-    ov.compose(ov.bounds);
+    ov.shown = None;
+    ov.draw_frame();
     // How long a whole-screen frame takes to draw, for checking paint cost.
     if let Some(path) = std::env::var_os("PRISM_COMPOSE_LOG") {
         let _ = std::fs::write(path, format!("compose {:?}\n", composing.elapsed()));
@@ -2877,5 +3063,286 @@ mod tests {
         ov.accessible_act(ACT_INVOKE, button_node(Btn::Width));
         assert!(ov.style.width != was);
         assert_eq!(node(&ov.accessible(), button_node(Btn::Width)).name, format!("Size {}", ov.style.width as i32));
+    }
+
+    /// An overlay over a picture with something everywhere, so a pixel in the wrong place shows.
+    fn over_a_page() -> Overlay {
+        let mut img = Image::new(1200, 800);
+        for (i, p) in img.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % 1200, i as u32 / 1200);
+            p.copy_from_slice(&[(x * 7 + y * 3) as u8, (x ^ y) as u8, (x / 5 * 11 + y / 7 * 29) as u8, 255]);
+        }
+        let mut ov = offscreen(img, (0, 0)).expect("an overlay");
+        ov.layered = true;
+        ov.windows = vec![WinRect { rect: IRect::new(100, 80, 500, 400) }, WinRect { rect: IRect::new(300, 200, 800, 550) }];
+        // Side by side, at 100% and 150%.
+        ov.monitors = vec![Monitor { rect: IRect::new(0, 0, 700, 800), scale: 1.0 }, Monitor { rect: IRect::new(700, 0, 500, 800), scale: 1.5 }];
+        ov
+    }
+
+    fn frame(ov: &Overlay) -> Vec<u8> {
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(ov.back.bits, ov.bounds.w as usize * ov.bounds.h as usize * 4).to_vec()
+        }
+    }
+
+    /// What's on the screen, drawn a change at a time, is what drawing it all afresh gives. And
+    /// what would be captured is what drawing every shape once on the capture gives.
+    fn check(ov: &mut Overlay, step: &str) {
+        ov.draw_frame();
+        let shown = frame(ov);
+        ov.shown = None;
+        ov.draw_frame();
+        let place = |i: usize| (i / 4 % 1200, i / 4 / 1200);
+        if let Some(i) = shown.iter().zip(&frame(ov)).position(|(a, b)| a != b) {
+            panic!("{step}: the screen is out of date at {:?}", place(i));
+        }
+        if ov.baked.upto > 0 {
+            return;
+        }
+        let mut fresh = ov.base.clone();
+        let mut canvas = Canvas::new(&mut fresh.data, 1200, 800, (0, 0)).unwrap();
+        ov.drawn.iter().for_each(|shape| canvas.draw(shape, &ov.text));
+        // A shape drawn on a piece of the picture can round differently at its soft edges, where
+        // the piece cuts through it. One missing or in the wrong place is far more than that.
+        if let Some(i) = ov.picture().data.iter().zip(&fresh.data).position(|(a, b)| a.abs_diff(*b) > 64) {
+            panic!("{step}: the picture is wrong at {:?}: {} for {}", place(i), ov.picture().data[i], fresh.data[i]);
+        }
+    }
+
+    fn drag(ov: &mut Overlay, step: &str, path: &[(i32, i32)]) {
+        ov.on_mouse_move(path[0].0, path[0].1);
+        ov.on_mouse_down(path[0].0, path[0].1);
+        for (i, (x, y)) in path.iter().enumerate().skip(1) {
+            ov.on_mouse_move(*x, *y);
+            // Every few moves: more than one change can come between two frames.
+            if i.is_multiple_of((path.len() / 12).max(3)) {
+                check(ov, &format!("{step}, move {i}"));
+            }
+        }
+        let (x, y) = path[path.len() - 1];
+        ov.on_mouse_up(x, y);
+        check(ov, &format!("{step}, let go"));
+    }
+
+    fn line(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+        (0..=12).map(|i| (from.0 + (to.0 - from.0) * i / 12, from.1 + (to.1 - from.1) * i / 12)).collect()
+    }
+
+    // Two tests rather than one twice as long: they run side by side.
+    #[test]
+    fn drawing_only_what_changed_shows_the_same_as_drawing_it_all() {
+        a_session(false);
+    }
+
+    #[test]
+    fn drawing_only_what_changed_shows_the_same_with_shapes_filled_in() {
+        a_session(true);
+    }
+
+    fn a_session(fill: bool) {
+        let mut ov = over_a_page();
+        ov.update_hover();
+        check(&mut ov, "opened");
+        for (x, y) in [(150, 100), (650, 500), (1150, 790), (720, 10), (3, 3)] {
+            ov.on_mouse_move(x, y);
+            check(&mut ov, "looking for a window");
+        }
+        drag(&mut ov, "choosing", &line((900, 640), (180, 150)));
+        assert_eq!(ov.sel, Some(IRect::new(180, 150, 721, 491)));
+
+        let long: Vec<_> = (0..260).map(|i| (200 + i * 2, 400 + ((i as f32 * 0.11).sin() * 130.0) as i32)).collect();
+        ov.style.fill = fill;
+        for tool in Tool::ALL.into_iter().filter(|t| !matches!(t, Tool::Select | Tool::Text)) {
+            ov.set_tool(tool);
+            let path = if matches!(tool, Tool::Draw | Tool::Highlighter) { long.clone() } else { line((300, 250), (620, 520)) };
+            drag(&mut ov, &format!("{tool:?}"), &path);
+        }
+        // Out past the region's edge.
+        ov.set_tool(Tool::Ellipse);
+        drag(&mut ov, "past the edge", &line((800, 560), (1100, 790)));
+        ov.set_tool(Tool::Blur);
+        drag(&mut ov, "a blur past the edge", &line((260, 200), (20, 20)));
+
+        ov.set_tool(Tool::Draw);
+        ov.on_wheel(120);
+        check(&mut ov, "a bigger brush");
+        ov.on_mouse_move(500, 300);
+        check(&mut ov, "the bigger brush moved");
+        ov.brush_shown = false;
+        ov.refresh();
+        check(&mut ov, "its size put away");
+
+        ov.set_tool(Tool::Select);
+        drag(&mut ov, "moving a shape", &line((460, 385), (700, 300)));
+        for _ in 0..7 {
+            ov.undo();
+            ov.refresh();
+            check(&mut ov, "undo");
+        }
+        for _ in 0..5 {
+            ov.redo();
+            ov.refresh();
+            check(&mut ov, "redo");
+        }
+
+        ov.set_tool(Tool::Text);
+        ov.on_mouse_down(500, 300);
+        ov.on_mouse_up(500, 300);
+        for c in "Words\nand more".chars() {
+            ov.on_char(c);
+            check(&mut ov, "typing");
+        }
+        ov.set_tool(Tool::Select);
+        ov.refresh();
+        check(&mut ov, "typed");
+
+        ov.palette_open = true;
+        ov.refresh();
+        check(&mut ov, "colours");
+        ov.palette_open = false;
+        ov.hover_btn = Some(Btn::Undo);
+        ov.motion.tip = Some((Btn::Undo, Instant::now()));
+        ov.refresh();
+        check(&mut ov, "a tooltip");
+        ov.hover_btn = None;
+
+        // By its corner, then all of it, then a new one from outside it.
+        let sel = ov.sel.unwrap();
+        drag(&mut ov, "resizing", &line((sel.right(), sel.bottom()), (690, 500)));
+        assert!(ov.sel.unwrap().right() < 700, "{:?}", ov.sel);
+        ov.doc = Doc::default();
+        ov.rebuild(None);
+        drag(&mut ov, "moving the region", &line((400, 300), (800, 400)));
+        drag(&mut ov, "a new region", &line((30, 30), (290, 90)));
+        assert_eq!(ov.sel, Some(IRect::new(30, 30, 261, 61)));
+    }
+
+    #[test]
+    fn a_long_stroke_is_drawn_once_whole_when_it_ends() {
+        let mut ov = over_a_page();
+        ov.sel = Some(IRect::new(50, 50, 1000, 700));
+        ov.set_tool(Tool::Draw);
+        ov.on_mouse_down(100, 100);
+        for i in 0..400 {
+            ov.on_mouse_move(100 + i * 2, 300 + ((i as f32 * 0.2).sin() * 60.0) as i32);
+        }
+        assert!(ov.baked.upto > 200, "only its end is drawn again each time: {}", ov.baked.upto);
+        // Finishing in the middle of a stroke captures the picture without it.
+        let taken = ov.result_image().unwrap();
+        assert_eq!(taken.data, ov.base.crop(ov.sel.unwrap()).data);
+        ov.on_mouse_up(900, 300);
+        assert_eq!((ov.baked.upto, ov.drawn.len(), ov.doc.shapes().len()), (0, 1, 1));
+        check(&mut ov, "the stroke ended");
+    }
+
+    #[test]
+    fn each_part_is_drawn_at_the_scale_of_the_monitor_it_is_on() {
+        let mut ov = over_a_page();
+        ov.mouse = (100, 100);
+        let small = ov.magnifier_rect().unwrap();
+        ov.mouse = (1000, 100);
+        let large = ov.magnifier_rect().unwrap();
+        assert_eq!((small.w, large.w), (15 * 8, 15 * 12));
+        ov.sel = Some(IRect::new(100, 100, 300, 200));
+        assert_eq!(ov.toolbar().unwrap().scale, 1.0);
+        ov.sel = Some(IRect::new(760, 100, 300, 200));
+        let toolbar = ov.toolbar().unwrap();
+        assert_eq!(toolbar.scale, 1.5);
+        assert!(toolbar.buttons.iter().all(|(_, r)| r.w == 48));
+        // In a gap between monitors, the nearest one.
+        ov.monitors[0].rect = IRect::new(0, 300, 700, 500);
+        assert_eq!(ov.monitor(100, 200).scale, 1.0);
+        assert_eq!(ov.monitor(690, 10).scale, 1.5);
+    }
+
+    #[test]
+    fn the_close_button_only_claims_esc_when_esc_closes() {
+        use prism_core::settings::FinishKey;
+        let mut ov = overlay();
+        assert_eq!(ov.says(Btn::Close).1, "Esc");
+        for key in [FinishKey::Escape, FinishKey::Both] {
+            ov.finish_key = key;
+            assert_eq!(ov.says(Btn::Close).1, "");
+        }
+    }
+
+    #[test]
+    fn a_press_and_a_release_count_where_they_happen_not_at_the_last_move() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        let tool = ov.toolbar().unwrap().buttons.iter().find(|(b, _)| *b == Btn::Tool(Tool::Ellipse)).unwrap().1;
+        ov.on_mouse_move(tool.x + 2, tool.y + 2);
+        assert_eq!(ov.hover_btn, Some(Btn::Tool(Tool::Ellipse)));
+        ov.set_tool(Tool::Arrow);
+        ov.on_mouse_down(450, 250);
+        assert_eq!(ov.hover_btn, None, "the mouse isn't on the toolbar any more");
+        ov.on_mouse_move(600, 300);
+        ov.on_mouse_up(700, 400);
+        let Shape::Arrow { a, b, .. } = &**ov.doc.shapes().last().unwrap() else { panic!("no arrow") };
+        assert_eq!((a.x, a.y, b.x, b.y), (450.0, 250.0, 700.0, 400.0));
+
+        // The window clicked is the one under the click.
+        let mut ov = over_a_page();
+        ov.windows = vec![WinRect { rect: IRect::new(0, 0, 300, 300) }, WinRect { rect: IRect::new(400, 0, 300, 300) }];
+        ov.on_mouse_move(100, 100);
+        ov.on_mouse_down(500, 100);
+        ov.on_mouse_up(500, 100);
+        assert_eq!(ov.sel, Some(IRect::new(400, 0, 300, 300)));
+    }
+
+    #[test]
+    fn the_pointer_is_a_hand_only_where_a_click_does_something() {
+        let mut ov = overlay();
+        chosen(&mut ov);
+        let toolbar = ov.toolbar().unwrap();
+        let at = |btn: Btn| toolbar.buttons.iter().find(|(b, _)| *b == btn).map(|(_, r)| (r.x + r.w / 2, r.y + r.h / 2)).unwrap();
+        ov.mouse = at(Btn::Copy);
+        assert_eq!(ov.cursor(), IDC_HAND);
+        ov.mouse = at(Btn::Undo);
+        assert_eq!(ov.cursor(), IDC_ARROW, "there's nothing to undo");
+        ov.mouse = (toolbar.panel.x + 1, toolbar.panel.y + 1);
+        assert_eq!(ov.cursor(), IDC_ARROW, "between buttons");
+    }
+
+    /// Pictures of the overlay in use, over a made-up page rather than the screen:
+    /// `PRISM_PICTURES=<folder> cargo test -p prism-windows pictures_to_look_at -- --ignored`
+    #[test]
+    #[ignore = "only draws pictures, for a person to look at"]
+    fn pictures_to_look_at() {
+        let Some(folder) = std::env::var_os("PRISM_PICTURES").map(std::path::PathBuf::from) else { return };
+        for (scale, w, h) in [(1.0, 1600, 900), (1.5, 2400, 1350)] {
+            for script in ["hover", "selecting", "chosen", "annotated", "palette", "draw", "text-mode", "toolbar-left", "toolbar-below-center", "keys", "brush", "brush-highlighter"] {
+                let mut page = Image::new(w, h);
+                for (i, p) in page.data.chunks_exact_mut(4).enumerate() {
+                    let (x, y) = ((i as u32 % w) as f32 / scale, (i as u32 / w) as f32 / scale);
+                    let card = (x as u32 - x as u32 % 400, y as u32 - y as u32 % 220);
+                    let (cx, cy) = (x - card.0 as f32, y - card.1 as f32);
+                    let words = cx > 40.0 && cx < 360.0 - (cy as u32 / 22 * 47 % 130) as f32 && (60.0..180.0).contains(&cy) && cy % 22.0 < 9.0 && !(cx as u32 / 6 + cy as u32 / 22 * 5).is_multiple_of(8);
+                    let v = if words { 90 } else if (20.0..380.0).contains(&cx) && (30.0..200.0).contains(&cy) { 255 } else { 232 };
+                    p.copy_from_slice(&[v, v, v, 255]);
+                }
+                let mut ov = offscreen(page, (0, 0)).unwrap();
+                ov.monitors = vec![Monitor { rect: ov.bounds, scale }];
+                let at = |n: f32| (n * scale) as i32;
+                ov.windows = vec![WinRect { rect: IRect::new(at(420.0), at(250.0), at(360.0), at(170.0)) }];
+                let mut name = script;
+                if script == "keys" {
+                    name = "toolbar-below-center";
+                    ov.hover_btn = Some(Btn::Undo);
+                }
+                if let Some(tool) = script.strip_prefix("brush") {
+                    name = "chosen-already";
+                    ov.sel = Some(IRect::new(at(300.0), at(200.0), at(700.0), at(450.0)));
+                    ov.mouse = (at(600.0), at(400.0));
+                    ov.tool = if tool.is_empty() { Tool::Draw } else { Tool::Highlighter };
+                    ov.style.width = 9.0;
+                    ov.brush_shown = true;
+                }
+                let picture = draw_scripted(ov, name).unwrap();
+                std::fs::write(folder.join(format!("{script}-{}.png", (scale * 100.0) as i32)), prism_core::image::encode_png(&picture).unwrap()).unwrap();
+            }
+        }
     }
 }

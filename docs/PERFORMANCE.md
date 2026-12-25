@@ -1,8 +1,42 @@
 # Performance
 
-Everything here was measured on one machine: an AMD Ryzen 5 5600X with 16 GB of RAM, running Windows 11 Pro 10.0.26200 on a single 2560×1440 monitor. The build is the release build (`lto = "fat"`, static CRT). The figures describe this machine only, not a guarantee for others.
+Unless a table says otherwise, everything here was measured on one machine: an AMD Ryzen 5 5600X with 16 GB of RAM, running Windows 11 Pro 10.0.26200 on a single 2560×1440 monitor. The build is the release build (`lto = "fat"`, static CRT). The figures describe this machine only, not a guarantee for others.
 
-The figures come from two days, and each table says which.
+The figures come from three days, and each table says which.
+
+## Measured on 2026-12-24, on 1.3.1 and the faster overlay after it
+
+Both versions were run in turn on the same machine, old then new and new then old. Each figure is the middle one of the rounds' medians.
+
+On the machine above, with no window open, five rounds:
+
+| Work | 1.3.1 | After |
+|---|---:|---:|
+| Making a PNG of a 4K picture | 42 ms | 34 ms |
+| Getting a 4K picture ready for the clipboard | 6.0 ms | 3.9 ms |
+| Blurring 1200×800, radius 10 | 37 ms | 18 ms |
+
+In a virtual machine with 4 processor cores, on a 1280×800 screen at 64 Hz. Other virtual machines were busy on the same computer, so compare the two columns rather than reading either as what a desktop PC would show:
+
+| Measurement | 1.3.1 | After | Rounds |
+|---|---:|---:|---:|
+| Shortcut to overlay seen on the screen | 96 ms | 80 ms | 6 |
+| Shortcut to overlay window | 41 ms | 33 ms | 6 |
+| Mouse move to ink on the screen | 45 ms | 26 ms | 4 and 6 |
+| Enter to ready to paste | 33 ms | 26 ms | 6 |
+| Ctrl+S to file written | 39 ms | 37 ms, too close to call | 6 |
+| Processor time for each move of a long pen stroke | 1.6 ms | 0.1 ms | 4 and 6 |
+| Processor time for each move with the magnifier | 1.9 ms | 0.7 ms | 4 and 6 |
+| Processor time for each move dragging out a blur | 3.0 ms | 0.6 ms | 4 and 6 |
+| Private memory, overlay open | 17.9 MB | 10.0 MB | 4 and 6 |
+| Private memory, one shape drawn | 24.9 MB | 15.0 MB | 4 and 6 |
+| Private memory, 5 s after 50 more captures | 8.3 MB | 7.2 MB | 4 and 6 |
+| Private memory, idle, just started | 1.8 MB | 1.8 MB | 4 and 6 |
+| Processor time, idle, in 10 s | 0 ms | 0 ms | 4 and 6 |
+
+With 700 moves a millisecond apart, the ink ends 26 to 28 ms behind the pointer in both versions.
+
+The exe grew from 2,449,920 to 2,567,680 bytes.
 
 ## Measured on 2026-11-30, on version 1.3.0
 
@@ -49,9 +83,13 @@ These need the overlay opened over the whole screen and timed, which hasn't been
 
 ## Where the overlay's memory goes
 
-The overlay holds four buffers the size of the virtual desktop: the capture, a dimmed copy, the capture with finished shapes, and the back buffer. All four are freed when it closes. On a 4K monitor that's about 130 MB for as long as the overlay is open.
+The overlay holds two pictures the size of the virtual desktop: the capture, and the frame it draws and sends to the screen. A third, the capture with the finished shapes on it, is made when the first shape is drawn. On a 4K monitor each is 32 MB. All of them are freed when the overlay closes.
 
-If that becomes a problem, there are two easy cuts. The dimmed copy could be computed per frame, which costs about 2 ms a frame. The committed layer could cover only the selection.
+The dimmed screen isn't kept. It's worked out where it's needed, as a frame is drawn. Each frame draws only what differs from the last one (see `platforms/windows/src/damage.rs`).
+
+## Measuring it again
+
+`platforms/windows/examples/measure.rs` works a built Prism from the outside: it presses the shortcut, moves the mouse and watches the screen. One build of it times any version alike. It takes over the desktop and replaces the settings of the portable copy it's given, so run it in a test machine. `crates/prism-core/examples/timings.rs` times the slow work on its own.
 
 ## Not measured
 
@@ -59,4 +97,4 @@ If that becomes a problem, there are two easy cuts. The dimmed copy could be com
 - HDR displays. GDI capture of HDR desktops is known to look washed out; Desktop Duplication would fix that.
 - Low-end hardware.
 - Live capture, where the screen keeps running while a region is chosen.
-- The overlay's timings and memory on the current version (see above).
+- The overlay on a 4K screen. The 4K figures above are for the work on a picture that size, without a screen.
