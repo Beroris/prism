@@ -1020,6 +1020,8 @@ fn welcome_page(top: Option<&gtk::Widget>, title: &str, text: &str, below: &[gtk
     // the window, as the longer text did where the desktop has no shortcuts to give.
     let scroll = gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    // A scrolling area doesn't pass its child's wish for width on, and the pages would sit side by side.
+    scroll.set_hexpand(true);
     scroll.set_vexpand(true);
     scroll.set_child(Some(&clamp));
     scroll.upcast()
