@@ -67,7 +67,7 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 | The mouse pointer in a capture | Yes | On X11. Wayland's screenshots leave it out. |
 | Live capture | Yes | Not yet: the screen is always frozen |
 | Copy text (OCR) | Built in, through Vision. The first read after installing or updating Prism took up to 26 s on the Mac it was measured on, while macOS got its model ready, and about a third of a second after that. | Needs Tesseract (`tesseract-ocr`) installed. Without it, Prism says so and gives the command. |
-| Shortcuts | Work everywhere | Work everywhere on X11. On Wayland they go through the desktop's global shortcuts portal, which GNOME offers only to an installed copy, and it asks you to confirm them once. A copy run from a folder shows the commands to bind by hand instead. |
+| Shortcuts | Work everywhere | Work everywhere on X11. On Wayland they go through the desktop's global shortcuts portal, which GNOME offers only to an installed copy, and it asks you to confirm them once. Ubuntu 24.04's GNOME (46) has no such portal. There, and for a copy run from a folder, Settings shows the commands to bind by hand instead. |
 | Where it sits | The menu bar | The tray. GNOME needs the AppIndicator extension for that, which Ubuntu turns on. |
 | Settings are kept in | `~/Library/Application Support/Prism` | `~/.config/prism` |
 
