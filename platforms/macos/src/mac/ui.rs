@@ -383,8 +383,8 @@ define_class!(
             }
         }
 
-        // Keys with Command come this way, before the menus get them: while listening, Command-Q
-        // is a shortcut being recorded, not a reason to quit.
+        // Keys with Command come this way, before the menus get them: while listening, Command-H
+        // is a shortcut being recorded, not a reason to hide.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             self.ivars().listening.get() && self.key(event)
@@ -477,6 +477,13 @@ impl RecorderButton {
             cmd: flags.contains(NSEventModifierFlags::Command),
         };
         let bare = !(held.ctrl || held.alt || held.cmd);
+        let typed = event.charactersIgnoringModifiers().map(|text| text.to_string()).unwrap_or_default();
+        if hotkey::closes_window(held, &typed) {
+            // Left as it was, and the menu closes the window.
+            self.stop();
+            self.tell(Heard::Cancelled);
+            return false;
+        }
         let heard = match (self.ivars().listens, code) {
             // Esc.
             (_, 53) if bare => Heard::Cancelled,
@@ -491,7 +498,7 @@ impl RecorderButton {
             },
             (Listens::Letter, _) if !bare => Heard::Refused("Just the letter, without \u{2318}, \u{2303} or \u{2325}.".to_string()),
             (Listens::Letter, _) => {
-                let typed = event.charactersIgnoringModifiers().map(|text| text.to_string().to_uppercase()).unwrap_or_default();
+                let typed = typed.to_uppercase();
                 let mut chars = typed.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) if c.is_ascii_uppercase() => Heard::Letter(c),

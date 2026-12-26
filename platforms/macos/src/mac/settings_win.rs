@@ -330,6 +330,11 @@ define_class!(
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
+            // A folder or a file name still being typed counts, as it does when clicked away from.
+            let window = self.ivars().window.borrow().clone();
+            if let Some(window) = window {
+                window.makeFirstResponder(None);
+            }
             // A shortcut that was being recorded is let go of, and Prism's own are taken back.
             app::pause_shortcuts(false);
             // The window is in the middle of closing: it's let go of once that's done.

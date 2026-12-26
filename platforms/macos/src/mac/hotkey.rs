@@ -112,6 +112,12 @@ pub fn recorded(held: Held, code: u16) -> Result<String, String> {
     Ok(parts.join("+"))
 }
 
+/// Whether these are the keys that close a window, Command-Q and Command-W, by what the key types
+/// as the menus go by. They're never recorded: held system-wide, they'd stop working everywhere.
+pub fn closes_window(held: Held, typed: &str) -> bool {
+    held == Held { cmd: true, ..Held::default() } && ["q", "w"].iter().any(|key| typed.eq_ignore_ascii_case(key))
+}
+
 /// Whether two shortcut texts mean the same keys, however they're written.
 pub fn same(a: &str, b: &str) -> bool {
     match (parse(a), parse(b)) {
@@ -307,6 +313,14 @@ pub fn system_uses(chord: Chord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_q_and_command_w_are_left_for_the_window() {
+        let cmd = Held { cmd: true, ..Held::default() };
+        assert!(closes_window(cmd, "q") && closes_window(cmd, "w") && closes_window(cmd, "Q"));
+        assert!(!closes_window(cmd, "s") && !closes_window(cmd, "") && !closes_window(Held::default(), "q"));
+        assert!(!closes_window(Held { shift: true, ..cmd }, "q"), "with another key held, it can be a shortcut");
+    }
 
     #[test]
     fn parses_common_shortcuts() {
