@@ -68,7 +68,7 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 | Live capture | Yes | Not yet: the screen is always frozen |
 | Copy text (OCR) | Built in, through Vision. The first read after installing or updating Prism took up to 26 s on the Mac it was measured on, while macOS got its model ready, and about a third of a second after that. | Needs Tesseract (`tesseract-ocr`) installed. Without it, Prism says so and gives the command. |
 | Shortcuts | Work everywhere | Work everywhere on X11. On Wayland they go through the desktop's global shortcuts portal, which GNOME offers only to an installed copy, and it asks you to confirm them once. Ubuntu 24.04's GNOME (46) has no such portal. There, and for a copy run from a folder, Settings shows the commands to bind by hand instead. |
-| Where it sits | The menu bar | The tray. GNOME needs the AppIndicator extension for that, which Ubuntu turns on. |
+| Where it sits | The menu bar. ⌘Q and ⌘W close Settings and leave Prism running; Quit is in the menu-bar menu. | The tray. GNOME needs the AppIndicator extension for that, which Ubuntu turns on. |
 | Settings are kept in | `~/Library/Application Support/Prism` | `~/.config/prism` |
 
 Not there on either yet: the update check, the importer for other screenshot apps' settings, a portable copy that keeps its settings beside itself, and anything said to a screen reader by the capture toolbar. Replace Snipping Tool is a Windows matter and has no counterpart.

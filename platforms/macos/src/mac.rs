@@ -135,7 +135,7 @@ define_class!(
             crash::guarded(|| app::start(launch.first.take(), launch.background));
         }
 
-        // Quit from the menu or by Command-Q, or the user signing out: a capture that's still
+        // Quit from the menu, or the user signing out: a capture that's still
         // being copied or saved is finished first.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, sender: &NSApplication) -> NSApplicationTerminateReply {
@@ -174,34 +174,50 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str, flags: 
     item
 }
 
+/// What one item of the main menu says, does, and is pressed with.
+struct Entry(&'static str, Sel, &'static str, NSEventModifierFlags);
+
+/// The main menu's menus, with `None` for a dividing line.
+///
+/// Command-Q closes the window in front, as Command-W does. Prism is still there after that, in
+/// the menu bar, where its own menu has Quit: somebody done with Settings isn't done with their
+/// shortcuts. With no window in front, both do nothing.
+fn main_menu_entries() -> [(&'static str, Vec<Option<Entry>>); 3] {
+    let cmd = NSEventModifierFlags::Command;
+    [
+        (APP_NAME, vec![Some(Entry("Hide", sel!(hide:), "h", cmd)), Some(Entry("Close Window", sel!(performClose:), "q", cmd))]),
+        (
+            "Edit",
+            vec![
+                Some(Entry("Undo", sel!(undo:), "z", cmd)),
+                Some(Entry("Redo", sel!(redo:), "z", cmd | NSEventModifierFlags::Shift)),
+                None,
+                Some(Entry("Cut", sel!(cut:), "x", cmd)),
+                Some(Entry("Copy", sel!(copy:), "c", cmd)),
+                Some(Entry("Paste", sel!(paste:), "v", cmd)),
+                Some(Entry("Select All", sel!(selectAll:), "a", cmd)),
+            ],
+        ),
+        ("Window", vec![Some(Entry("Close", sel!(performClose:), "w", cmd)), Some(Entry("Minimize", sel!(performMiniaturize:), "m", cmd))]),
+    ]
+}
+
 /// The main menu. A menu-bar app never shows it, but it's where AppKit looks up what Command
 /// keys do: without an Edit menu, Command-V wouldn't paste into Settings' text boxes.
 fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
-    let cmd = NSEventModifierFlags::Command;
     let bar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(APP_NAME));
-    let add = |title: &str, items: Vec<Retained<NSMenuItem>>| {
+    for (title, entries) in main_menu_entries() {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(title));
-        for item in &items {
-            menu.addItem(item);
+        for entry in entries {
+            match entry {
+                Some(Entry(title, action, key, flags)) => menu.addItem(&menu_item(mtm, title, action, key, flags)),
+                None => menu.addItem(&NSMenuItem::separatorItem(mtm)),
+            }
         }
         let holder = NSMenuItem::new(mtm);
         holder.setSubmenu(Some(&menu));
         bar.addItem(&holder);
-    };
-    add(APP_NAME, vec![menu_item(mtm, &format!("Hide {APP_NAME}"), sel!(hide:), "h", cmd), menu_item(mtm, &format!("Quit {APP_NAME}"), sel!(terminate:), "q", cmd)]);
-    add(
-        "Edit",
-        vec![
-            menu_item(mtm, "Undo", sel!(undo:), "z", cmd),
-            menu_item(mtm, "Redo", sel!(redo:), "z", cmd | NSEventModifierFlags::Shift),
-            NSMenuItem::separatorItem(mtm),
-            menu_item(mtm, "Cut", sel!(cut:), "x", cmd),
-            menu_item(mtm, "Copy", sel!(copy:), "c", cmd),
-            menu_item(mtm, "Paste", sel!(paste:), "v", cmd),
-            menu_item(mtm, "Select All", sel!(selectAll:), "a", cmd),
-        ],
-    );
-    add("Window", vec![menu_item(mtm, "Close", sel!(performClose:), "w", cmd), menu_item(mtm, "Minimize", sel!(performMiniaturize:), "m", cmd)]);
+    }
     bar
 }
 
@@ -265,4 +281,19 @@ pub fn main() {
         NSNotificationCenter::defaultCenter().addObserver_selector_name_object(observer, sel!(screensChanged:), Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification), None);
     }
     application.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_q_and_command_w_close_a_window_and_nothing_quits() {
+        let entries: Vec<Entry> = main_menu_entries().into_iter().flat_map(|(_, entries)| entries).flatten().collect();
+        for key in ["q", "w"] {
+            let does: Vec<Sel> = entries.iter().filter(|e| e.2 == key).map(|e| e.1).collect();
+            assert_eq!(does, [sel!(performClose:)], "Command-{key}");
+        }
+        assert!(entries.iter().all(|e| e.1 != sel!(terminate:)), "Quit is only in the menu-bar menu");
+    }
 }
