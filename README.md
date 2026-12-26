@@ -73,7 +73,7 @@ Both apps share the capture itself with Windows: choosing a region, the toolbar,
 
 Not there on either yet: the update check, the importer for other screenshot apps' settings, a portable copy that keeps its settings beside itself, and anything said to a screen reader by the capture toolbar. Replace Snipping Tool is a Windows matter and has no counterpart.
 
-Neither has been used day to day by anyone yet. The Linux app has been worked with a mouse and keyboard on Xfce (X11), and on GNOME and Sway (Wayland), in a virtual machine. The macOS app has only been checked by tests and scripted captures, never by a real key press. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
+Neither has been used day to day by anyone yet. The Linux app has been worked with a mouse and keyboard on Xfce (X11), and on GNOME and Sway (Wayland), in a virtual machine. The macOS app has been checked by tests and scripted captures, and tried by hand once, on one Apple silicon MacBook. [docs/ROADMAP.md](docs/ROADMAP.md) lists what was checked and what wasn't.
 
 ## Install
 

@@ -57,7 +57,7 @@ In no promised order:
 
 ## macOS and Linux
 
-Both apps were built in December 2026. The Mac's screen was locked throughout, with nobody at the keyboard. The Linux app was first run on a laptop where nothing could press keys or click, and later in a virtual machine worked with a mouse and keyboard. So what follows separates what was seen to work from what is only written.
+Both apps were built in December 2026. The Mac's screen was locked while the app was built and tested, with nobody at the keyboard. It was tried by hand once after that, on 26 December. The Linux app was first run on a laptop where nothing could press keys or click, and later in a virtual machine worked with a mouse and keyboard. So what follows separates what was seen to work from what is only written.
 
 ### What was checked
 
@@ -90,8 +90,7 @@ On Linux, earlier, on one laptop (Ubuntu 26.04, GNOME on Wayland, one monitor at
 
 ### What hasn't been checked
 
-- **A real key press or click on a Mac.** No shortcut has started a capture there, and nobody has dragged a region with a real mouse.
-- **A capture of a desktop somebody was looking at, on macOS.** The Mac's screen was locked throughout, and nobody has walked through the Screen Recording prompt from the welcome.
+- **Everyday use on a Mac.** One person has tried it by hand, for a short while, and what they tried wasn't written down step by step.
 - **More than one display on a Mac.** Each display gets its own overlay window there, and that has only run with one.
 - **A shortcut bound by hand on Ubuntu 24.04's GNOME.** The commands work, but keys bound in GNOME's settings ran nothing at all in the test container, Prism's or any other.
 - **GNOME as a whole session.** It ran in a window on the virtual machine's own desktop, not as the desktop someone had signed in to.
