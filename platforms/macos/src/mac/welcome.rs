@@ -31,6 +31,11 @@ const PERMISSION: isize = 10;
 /// The description of the shortcut row.
 const SHORTCUT: isize = 11;
 
+/// For when the switch looks on and macOS still refuses. It remembers which build it allowed, by
+/// how the build is signed, and one signed differently isn't it. Turning the switch off and on
+/// again keeps what it remembered. Removing Prism from the list doesn't.
+const ALREADY_ON: &str = "Already switched on there? macOS may be remembering an earlier copy of Prism. Select Prism in the list, remove it with the minus button, then come back here, choose Open System Settings and turn Prism on.";
+
 const SHORTCUT_ABOUT: &str = "Press it anywhere, in any app, to capture a region or a window.";
 
 struct State {
@@ -247,6 +252,12 @@ fn build(mtm: MainThreadMarker, whole: bool) -> Retained<Controller> {
     }
     page.group(if whole { "Permission" } else { "" }, vec![permission]);
 
+    if !whole {
+        page.space(-10.0);
+        page.note(ALREADY_ON);
+        page.space(10.0);
+    }
+
     if whole && system::autostart() != system::Autostart::Unavailable {
         let switch = NSSwitch::initWithFrame(NSSwitch::alloc(mtm), rect(0.0, 0.0, 40.0, 22.0));
         switch.setControlSize(objc2_app_kit::NSControlSize::Small);
@@ -366,6 +377,7 @@ mod tests {
             assert!(says.contains("Privacy & Security") && says.contains("Screen Recording"));
         }
         assert!(permission_about(true, true).starts_with("Allowed"));
+        assert!(ALREADY_ON.contains("minus button") && ALREADY_ON.contains("Open System Settings"), "and what to do if it's on and doesn't count");
     }
 
     #[test]

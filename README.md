@@ -96,7 +96,7 @@ pwsh scripts/install-windows.ps1 -Uninstall   # removes it (add -Purge to delete
 
 Both are on the [Releases](https://github.com/Beroris/prism/releases/latest) page too.
 
-**macOS 14 or later.** Download **Prism-<version>.dmg**, open it, and drag Prism to Applications. It isn't signed with a Developer ID, so the first time, macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. macOS then asks you to allow Screen Recording, which Prism needs to see the screen. After an update it may ask again. Prism lives in the menu bar, with no Dock icon.
+**macOS 14 or later.** Download **Prism-<version>.dmg**, open it, and drag Prism to Applications. It isn't signed with a Developer ID, so the first time, macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. macOS then asks you to allow Screen Recording, which Prism needs to see the screen. If Prism is switched on there and still can't capture, which can happen after an update, remove it from the list with the minus button and allow it again. Prism lives in the menu bar, with no Dock icon.
 
 **Ubuntu 24.04 or later, and systems like it.** Download **prism_<version>_amd64.deb**, then:
 

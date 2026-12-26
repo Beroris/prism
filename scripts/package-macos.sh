@@ -6,8 +6,14 @@
 # Needs Rust and the Xcode command line tools (for lipo, iconutil, codesign and hdiutil). The
 # app is one binary for Apple silicon and Intel if both Rust targets are installed
 # (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`), and for this Mac's own
-# processor if not. It is signed ad hoc: enough to run, and for macOS to remember the Screen
-# Recording permission by, but not a Developer ID, so Gatekeeper asks before the first start.
+# processor if not.
+#
+# macOS remembers the Screen Recording permission by how the app is signed. To keep it across
+# updates, every release has to be signed with the same certificate:
+#   PRISM_SIGN_IDENTITY   the certificate, by its name or SHA-1 (as `security find-identity` has it)
+#   PRISM_SIGN_KEYCHAIN   the keychain it's in, unlocked, if it isn't one macOS searches
+# With neither, the app is signed ad hoc. That's enough to run, but macOS takes each build for a
+# different app, and the permission has to be given again. See docs/SIGNING.md.
 # Nothing is published from here.
 set -eu
 
@@ -91,9 +97,31 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad hoc: "-" in place of an identity.
-codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
+# "-" in place of an identity is ad hoc.
+IDENTITY=${PRISM_SIGN_IDENTITY:--}
+if [ -n "${PRISM_SIGN_KEYCHAIN:-}" ]; then
+    codesign --force --sign "$IDENTITY" --keychain "$PRISM_SIGN_KEYCHAIN" --timestamp=none --identifier "$BUNDLE_ID" "$APP"
+else
+    codesign --force --sign "$IDENTITY" --timestamp=none --identifier "$BUNDLE_ID" "$APP"
+fi
 codesign --verify --strict "$APP"
+if [ "$IDENTITY" = "-" ]; then
+    echo "Signed ad hoc: macOS will ask for Screen Recording again after every update to this build."
+else
+    # An "Apple Development" certificate has its owner's email address in its name, for anyone
+    # who downloads the app to read.
+    if codesign -dvv "$APP" 2>&1 | grep '^Authority=' | grep -qE '@|Apple Development'; then
+        echo "That certificate is a personal one, not for releases. Nothing was packaged." >&2
+        rm -rf "$APP" "$WORK"
+        exit 1
+    fi
+    # What macOS will remember the permission by. It has to name the certificate, not this build.
+    REQUIREMENT=$(codesign -d -r- "$APP" 2>/dev/null)
+    case "$REQUIREMENT" in
+        *certificate*) echo "Signed. macOS knows it by: $REQUIREMENT" ;;
+        *) echo "The signature doesn't name the certificate: $REQUIREMENT" >&2; exit 1 ;;
+    esac
+fi
 
 # The disk image: the app beside a shortcut to Applications, to drag it onto.
 mkdir -p "$WORK/image"

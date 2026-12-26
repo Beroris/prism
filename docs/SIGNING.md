@@ -108,6 +108,21 @@ A certificate issued to you as an individual carries your legal name, and everyo
 
 A certificate you make yourself doesn't help: Windows doesn't trust it, so nothing changes for the people downloading. It's only good for testing, which is what the build does.
 
+## On the Mac
+
+macOS adds a reason of its own to sign. When someone allows Prism to record the screen, macOS stores what the app's signature says it is, and holds every later copy to that.
+
+- **Signed ad hoc**, as `scripts/package-macos.sh` does with no certificate, an app is known by the fingerprint of that one build. An update doesn't match. Prism's switch in System Settings still looks on, but macOS refuses it, and turning the switch off and on again doesn't help. Prism has to be removed from the list and allowed again.
+- **Signed with a certificate**, it's known by its bundle identifier and the certificate. Every build signed with the same certificate matches, so the permission stays.
+
+The certificate doesn't have to come from Apple for that. One you make yourself does it, but macOS still stops the first start of a downloaded copy until the person chooses Open Anyway. Only a Developer ID certificate, from Apple's paid programme, and Apple's notarization take that away.
+
+`PRISM_SIGN_IDENTITY` and `PRISM_SIGN_KEYCHAIN` tell the script what to sign with. Whichever certificate it is:
+
+- **Keep to it.** A release signed with another one, or with none, makes everyone allow Prism again, once.
+- **Keep the key safe, and a copy of it.** With it, someone could make a program that macOS takes for Prism, and that has the permission wherever Prism does.
+- **Don't use an "Apple Development" certificate.** It has its owner's email address in its name. The script refuses one.
+
 ## How it's tested
 
 - The build on GitHub (`.github/workflows/ci.yml`) makes a throwaway certificate, trusts it on the build machine only, and runs the packaging script with it. That checks the signing steps, that Prism reads the signed installer's publisher and rejects a copy of it with one byte changed, and that the signed installer passes the whole check an update gets.
