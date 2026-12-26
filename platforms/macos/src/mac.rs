@@ -250,12 +250,19 @@ Usage: Prism [command] [--background]
 The first start stays running, in the menu bar. Starting Prism again hands the command to the
 copy that's running.";
 
-/// The first argument that's neither a command nor a switch. macOS and Xcode pass settings of
-/// their own, with one dash and a value after it (`-AppleLanguages (en)`), so those and what
-/// follows them are let through.
+/// The first argument that's neither a command nor a switch. macOS and Xcode can pass some of
+/// their own, which are let through: `-psn_0_12345`, and settings such as `-AppleLanguages (en)`
+/// with the value after them.
 fn unknown(args: &[String]) -> Option<&String> {
-    let ours = |a: &String| Command::parse(a).is_some() || a == "--background";
-    args.iter().take_while(|a| ours(a) || !a.starts_with('-') || a.starts_with("--")).find(|a| !ours(a))
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg.starts_with("-NS") || arg.starts_with("-Apple") {
+            args.next();
+        } else if Command::parse(arg).is_none() && arg != "--background" && !arg.starts_with("-psn_") {
+            return Some(arg);
+        }
+    }
+    None
 }
 
 pub fn main() {
@@ -332,7 +339,7 @@ mod tests {
         for fine in [&[][..], &["--region"], &["--background"], &["--settings", "--background"], &["quit"], &["-psn_0_12345"], &["-AppleLanguages", "(en)"], &["--region", "-NSQuitAlwaysKeepsWindows", "NO"]] {
             assert_eq!(first(fine), None, "{fine:?}");
         }
-        for (args, refused) in [(&["--draw-permission", "x.png"][..], "--draw-permission"), (&["--region", "--nonsense"], "--nonsense"), (&["regoin"], "regoin"), (&["--update"], "--update")] {
+        for (args, refused) in [(&["--draw-permission", "x.png"][..], "--draw-permission"), (&["--region", "--nonsense"], "--nonsense"), (&["regoin"], "regoin"), (&["--update"], "--update"), (&["-screeen"], "-screeen"), (&["-NSQuitAlwaysKeepsWindows", "NO", "--nonsense"], "--nonsense")] {
             assert_eq!(first(args).as_deref(), Some(refused));
         }
     }

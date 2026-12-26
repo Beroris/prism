@@ -1,6 +1,6 @@
 # Signing releases
 
-Prism's releases are **not signed yet**. Everything needed to sign them is in place and checked on every build, and waits for a certificate. This page says what signing changes, how to turn it on, and which certificates are worth looking at.
+Prism's Windows releases are **not signed yet**. Everything needed to sign them is in place and checked on every build, and waits for a certificate. The Mac app is signed with a certificate of its own, which is [further down](#on-the-mac). This page says what signing changes, how to turn it on, and which certificates are worth looking at.
 
 ## What it changes
 

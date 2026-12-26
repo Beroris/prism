@@ -113,7 +113,7 @@ sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>-test.dm
 sh scripts/package-linux.sh   # dist/: the .deb and the .tar.gz
 ```
 
-An app you build on your own Mac opens like any other. Its name ends in `-test` because it isn't signed with [the release's certificate](docs/SIGNING.md#on-the-mac). The Linux program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
+An app you build on your own Mac opens like any other. The disk image's name ends in `-test` because the app isn't signed with [the release's certificate](docs/SIGNING.md#on-the-mac). The Linux program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
 
 ## Running it from other tools
 

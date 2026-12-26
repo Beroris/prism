@@ -127,7 +127,7 @@ if codesign --verify --strict -R="identifier \"$BUNDLE_ID\" and certificate leaf
 else
     DMG="$DIST/Prism-$VERSION-test.dmg"
     echo "Not signed with the release certificate, so this is a test build and named as one."
-    echo "macOS will ask for Screen Recording again when it takes another build's place."
+    echo "If macOS refuses it Screen Recording, remove Prism from that list and allow it again."
 fi
 
 # The disk image: the app beside a shortcut to Applications, to drag it onto.
