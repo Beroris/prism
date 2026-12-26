@@ -96,7 +96,7 @@ pwsh scripts/install-windows.ps1 -Uninstall   # removes it (add -Purge to delete
 
 Both are on the [Releases](https://github.com/Beroris/prism/releases/latest) page too.
 
-**macOS 14 or later.** Download **Prism-<version>.dmg**, open it, and drag Prism to Applications. It isn't signed with a Developer ID, so the first time, macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. macOS then asks you to allow Screen Recording, which Prism needs to see the screen. If Prism is switched on there and still can't capture, which can happen after an update, remove it from the list with the minus button and allow it again. Prism lives in the menu bar, with no Dock icon.
+**macOS 14 or later.** Download **Prism-<version>.dmg**, open it, and drag Prism to Applications. It isn't signed with a Developer ID, so the first time, macOS says it can't check it. Open it once, then go to System Settings, under Privacy & Security, and choose **Open Anyway**. macOS then asks you to allow Screen Recording, which Prism needs to see the screen. If Prism is switched on there and still can't capture, which can happen if you had a copy signed differently before, remove it from the list with the minus button and allow it again. Prism lives in the menu bar, with no Dock icon.
 
 **Ubuntu 24.04 or later, and systems like it.** Download **prism_<version>_amd64.deb**, then:
 
@@ -109,11 +109,11 @@ sudo apt install ./prism_<version>_amd64.deb
 From a clone of this repo ([Build](#build) has what you need first):
 
 ```sh
-sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>.dmg
+sh scripts/package-macos.sh   # dist/Prism.app, and dist/Prism-<version>-test.dmg
 sh scripts/package-linux.sh   # dist/: the .deb and the .tar.gz
 ```
 
-An app you build on your own Mac opens like any other. The Linux program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
+An app you build on your own Mac opens like any other. Its name ends in `-test` because it isn't signed with [the release's certificate](docs/SIGNING.md#on-the-mac). The Linux program is built against the C library of the machine it's built on, so build it on the oldest distribution you want it to run on.
 
 ## Running it from other tools
 
@@ -129,7 +129,7 @@ prism.exe --quit
 prism.exe --restore-keys   # close Prism and give Print Screen and Win+Shift+S back to Windows, as they were
 ```
 
-On macOS the program is `Prism.app/Contents/MacOS/Prism`, and on Linux it's `prism`. Both take `--region`, `--screen`, `--text`, `--last`, `--last-markup`, `--settings`, `--welcome` and `--quit`, and neither has `--update` or `--restore-keys`.
+On macOS the program is `Prism.app/Contents/MacOS/Prism`, and on Linux it's `prism`. Both take `--region`, `--screen`, `--text`, `--last`, `--last-markup`, `--settings`, `--welcome`, `--quit`, `--version` and `--help`, and neither has `--update` or `--restore-keys`.
 
 ## Resource use
 
@@ -161,7 +161,7 @@ On macOS, with the Xcode command line tools:
 cargo build --release -p prism-macos          # target/release/prism-macos
 cargo test -p prism-core -p prism-overlay -p prism-macos
 cargo clippy -p prism-macos --all-targets -- -D warnings
-sh scripts/package-macos.sh                   # dist/Prism.app and dist/Prism-<version>.dmg
+sh scripts/package-macos.sh                   # dist/Prism.app and dist/Prism-<version>-test.dmg
 ```
 
 The packaged app is one binary for Apple silicon and Intel if both targets are installed (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`), and for your Mac's own processor if not.

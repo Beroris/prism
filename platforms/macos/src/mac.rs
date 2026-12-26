@@ -233,6 +233,31 @@ fn application(mtm: MainThreadMarker) -> Retained<NSApplication> {
     application
 }
 
+const USAGE: &str = "\
+Usage: Prism [command] [--background]
+
+  --region        Capture a region (what happens with no command)
+  --screen        Capture the whole screen
+  --text          Copy the text in a region
+  --last          Capture the last region again
+  --last-markup   Choose the last region again, to mark up
+  --settings      Open Settings
+  --welcome       Show the welcome again
+  --quit          Close Prism
+  --background    Start Prism without opening anything
+  --version       Say which version this is
+
+The first start stays running, in the menu bar. Starting Prism again hands the command to the
+copy that's running.";
+
+/// The first argument that's neither a command nor a switch. macOS and Xcode pass settings of
+/// their own, with one dash and a value after it (`-AppleLanguages (en)`), so those and what
+/// follows them are let through.
+fn unknown(args: &[String]) -> Option<&String> {
+    let ours = |a: &String| Command::parse(a).is_some() || a == "--background";
+    args.iter().take_while(|a| ours(a) || !a.starts_with('-') || a.starts_with("--")).find(|a| !ours(a))
+}
+
 pub fn main() {
     // First, so that whatever goes wrong from here on is written down.
     crash::install();
@@ -242,6 +267,20 @@ pub fn main() {
     // Switches for building and checking Prism, which need no running copy.
     if let Some(code) = dev::run(mtm, &args) {
         std::process::exit(code);
+    }
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // Before anything is said to a running copy, which would otherwise start a capture.
+    if let Some(unknown) = unknown(&args) {
+        eprintln!("Prism doesn't know {unknown}. Try --help.");
+        std::process::exit(2);
     }
 
     let command = args.iter().find_map(|a| Command::parse(a));
@@ -286,6 +325,17 @@ pub fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_argument_is_refused_and_macos_own_are_not() {
+        let first = |args: &[&str]| unknown(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).cloned();
+        for fine in [&[][..], &["--region"], &["--background"], &["--settings", "--background"], &["quit"], &["-psn_0_12345"], &["-AppleLanguages", "(en)"], &["--region", "-NSQuitAlwaysKeepsWindows", "NO"]] {
+            assert_eq!(first(fine), None, "{fine:?}");
+        }
+        for (args, refused) in [(&["--draw-permission", "x.png"][..], "--draw-permission"), (&["--region", "--nonsense"], "--nonsense"), (&["regoin"], "regoin"), (&["--update"], "--update")] {
+            assert_eq!(first(args).as_deref(), Some(refused));
+        }
+    }
 
     #[test]
     fn command_q_and_command_w_close_a_window_and_nothing_quits() {

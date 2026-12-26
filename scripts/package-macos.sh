@@ -9,11 +9,15 @@
 # processor if not.
 #
 # macOS remembers the Screen Recording permission by how the app is signed. To keep it across
-# updates, every release has to be signed with the same certificate:
-#   PRISM_SIGN_IDENTITY   the certificate, by its name or SHA-1 (as `security find-identity` has it)
-#   PRISM_SIGN_KEYCHAIN   the keychain it's in, unlocked, if it isn't one macOS searches
+# updates, every release has to be signed with the same certificate. One of these says how:
+#   PRISM_SIGN_WITH       a program that signs, given the app and its bundle identifier. It's for
+#                         a key that's kept locked: the program opens it, signs, and locks it.
+#   PRISM_SIGN_IDENTITY   a certificate in a keychain macOS searches, by its name or SHA-1
 # With neither, the app is signed ad hoc. That's enough to run, but macOS takes each build for a
 # different app, and the permission has to be given again. See docs/SIGNING.md.
+#
+# Only a build signed with the release certificate gets the release's file name. Any other is
+# Prism-<version>-test.dmg, so it can't be published by mistake.
 # Nothing is published from here.
 set -eu
 
@@ -21,13 +25,16 @@ cd "$(dirname "$0")/.."
 
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 BUNDLE_ID=com.beroris.prism
+# The SHA-1 of the certificate releases are signed with. It's no secret: every signed copy has the
+# certificate in it. A different one makes everybody allow Prism again.
+RELEASE_CERTIFICATE=AFE9AA506CE529828D6FB8B1961E582CCD19DF8D
 # The oldest macOS Prism runs on: the one that brought ScreenCaptureKit's screenshot call.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
 DIST=dist
 APP="$DIST/Prism.app"
 WORK="$DIST/macos-build"
-rm -rf "$APP" "$WORK" "$DIST/Prism-$VERSION.dmg"
+rm -rf "$APP" "$WORK" "$DIST/Prism-$VERSION.dmg" "$DIST/Prism-$VERSION-test.dmg"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$WORK"
 
 # One build for each processor that has a target installed.
@@ -99,35 +106,35 @@ PLIST
 
 # "-" in place of an identity is ad hoc.
 IDENTITY=${PRISM_SIGN_IDENTITY:--}
-if [ -n "${PRISM_SIGN_KEYCHAIN:-}" ]; then
-    codesign --force --sign "$IDENTITY" --keychain "$PRISM_SIGN_KEYCHAIN" --timestamp=none --identifier "$BUNDLE_ID" "$APP"
+if [ -n "${PRISM_SIGN_WITH:-}" ]; then
+    "$PRISM_SIGN_WITH" "$APP" "$BUNDLE_ID"
 else
     codesign --force --sign "$IDENTITY" --timestamp=none --identifier "$BUNDLE_ID" "$APP"
 fi
 codesign --verify --strict "$APP"
-if [ "$IDENTITY" = "-" ]; then
-    echo "Signed ad hoc: macOS will ask for Screen Recording again after every update to this build."
+# An "Apple Development" certificate has its owner's email address in its name, for anyone who
+# downloads the app to read.
+if codesign -dvv "$APP" 2>&1 | grep '^Authority=' | grep -qE '@|Apple Development'; then
+    echo "That certificate is a personal one, not for releases. Nothing was packaged." >&2
+    rm -rf "$APP" "$WORK"
+    exit 1
+fi
+# The release needs its own identifier and the release certificate: what macOS will remember the
+# permission by. `codesign` checks the signature against that itself.
+if codesign --verify --strict -R="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$RELEASE_CERTIFICATE\"" "$APP" 2>/dev/null; then
+    DMG="$DIST/Prism-$VERSION.dmg"
+    echo "Signed with the release certificate: macOS keeps Prism's permission across updates."
 else
-    # An "Apple Development" certificate has its owner's email address in its name, for anyone
-    # who downloads the app to read.
-    if codesign -dvv "$APP" 2>&1 | grep '^Authority=' | grep -qE '@|Apple Development'; then
-        echo "That certificate is a personal one, not for releases. Nothing was packaged." >&2
-        rm -rf "$APP" "$WORK"
-        exit 1
-    fi
-    # What macOS will remember the permission by. It has to name the certificate, not this build.
-    REQUIREMENT=$(codesign -d -r- "$APP" 2>/dev/null)
-    case "$REQUIREMENT" in
-        *certificate*) echo "Signed. macOS knows it by: $REQUIREMENT" ;;
-        *) echo "The signature doesn't name the certificate: $REQUIREMENT" >&2; exit 1 ;;
-    esac
+    DMG="$DIST/Prism-$VERSION-test.dmg"
+    echo "Not signed with the release certificate, so this is a test build and named as one."
+    echo "macOS will ask for Screen Recording again when it takes another build's place."
 fi
 
 # The disk image: the app beside a shortcut to Applications, to drag it onto.
 mkdir -p "$WORK/image"
 cp -R "$APP" "$WORK/image/"
 ln -s /Applications "$WORK/image/Applications"
-hdiutil create -quiet -volname "Prism $VERSION" -srcfolder "$WORK/image" -format UDZO -ov "$DIST/Prism-$VERSION.dmg"
+hdiutil create -quiet -volname "Prism $VERSION" -srcfolder "$WORK/image" -format UDZO -ov "$DMG"
 rm -rf "$WORK"
 
-echo "Made $APP and $DIST/Prism-$VERSION.dmg"
+echo "Made $APP and $DMG"
