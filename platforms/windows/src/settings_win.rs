@@ -107,9 +107,11 @@ const TOOLS_NOTE: &str = "Click a letter, then press another. Giving a tool a le
 const TOOL_LISTENING: &str = "Press a letter for this tool. Esc cancels and Backspace puts back its default.";
 /// What each of Snipping Tool's keys says as it's switched off, and on.
 const WIN_SHIFT_S_OFF: &str = "Windows' own capture shortcut. It opens Snipping Tool now.";
-const PRINT_SCREEN_OFF: &str = "One key, where your keyboard has it. Windows decides what it does now.";
-const KEY_ON: &str = "Opens Prism instead of Snipping Tool.";
-const KEY_WAITING: &str = "Opens Prism. Over apps running as administrator it still opens Snipping Tool, until you sign out and back in once.";
+const PRINT_SCREEN_OFF: &str = "Print Screen on its own. It opens Snipping Tool now.";
+/// The same, where Windows has been told not to give it to Snipping Tool, or never did.
+const PRINT_SCREEN_COPIES: &str = "Print Screen on its own. It copies the whole screen now.";
+const KEY_ON: &str = "Captures a region or a window, instead of Snipping Tool.";
+const KEY_WAITING: &str = "Works now. For apps run as administrator, sign out and back in once.";
 const KEY_FAILED: &str = "Windows wouldn't let Prism have this key. Try turning it off and on again.";
 const KEY_NOT_NOTED: &str = "Windows' own setting was left alone: Prism couldn't save a note of how it was, to put it back later. Once its settings file can be written, turn this off and on again.";
 const KEY_UNREAD: &str = "Windows' own setting was left alone: Windows wouldn't let Prism read how it's set, so there was nothing to note for putting it back later. Try turning this off and on again.";
@@ -631,6 +633,9 @@ struct Row {
     caps_right: i32,
     caps_dy: i32,
     caps_on: bool,
+    /// Keys drawn large where the label would be: the welcome's answers to which keys open Prism.
+    /// The label still names the row for a screen reader.
+    lead: Option<String>,
 }
 
 struct Note {
@@ -994,6 +999,8 @@ struct Layout<'a> {
     reserve: Vec<String>,
     /// Key caps for the next row.
     caps: Vec<String>,
+    /// Keys for the next row to show large, in place of its label.
+    lead: Option<String>,
 }
 
 impl Layout<'_> {
@@ -1058,7 +1065,8 @@ impl Layout<'_> {
         let desc_lines = if desc.is_empty() { Vec::new() } else { self.s.wrap(desc, SMALL, text_w) };
         let reserved = std::mem::take(&mut self.reserve).iter().map(|d| self.s.wrap(d, SMALL, text_w).len()).max().unwrap_or(0);
         let lines = desc_lines.len().max(reserved) as i32;
-        let mut h = if lines == 0 { self.px(46.0) } else { self.px(31.0) + self.s.line_h(SMALL) * lines + self.px(12.0) };
+        let lead = self.lead.take();
+        let mut h = if lines == 0 { self.px(46.0) } else { desc_top(self.s, lead.is_some()) + self.s.line_h(SMALL) * lines + self.px(12.0) };
         let below = self.y + h - self.px(2.0);
         if let Some((_, _, _, ch)) = &control {
             h = if stack { h + ch + self.px(12.0) } else { h.max(ch + self.px(24.0)) };
@@ -1075,8 +1083,14 @@ impl Layout<'_> {
         } else {
             (x + w - pad - control_w - self.px(20.0), h / 2)
         };
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_dy, caps_on });
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_dy, caps_on, lead });
         self.y += h + self.px(1.0);
+    }
+
+    /// A switch for the keys `lead`, which it shows large in place of a label.
+    fn key_toggle(&mut self, lead: &str, label: &str, desc: &str, tone: Tone, ctl: Ctl, on: bool) {
+        self.lead = Some(lead.to_string());
+        self.toggle(label, desc, tone, ctl, on);
     }
 
     fn toggle(&mut self, label: &str, desc: &str, tone: Tone, ctl: Ctl, on: bool) {
@@ -1109,10 +1123,15 @@ impl Layout<'_> {
         }
         let h = top + ch + extra_h + self.px(14.0) - self.y;
         let rect = IRect::new(x, self.y, w, h);
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_dy: 0, caps_on: true });
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_dy: 0, caps_on: true, lead: None });
         self.y += h + self.px(1.0);
         IRect::new(x + pad, top + ch, w - 2 * pad, extra_h)
     }
+}
+
+/// How far below a row's top its description starts: under its label, or under large keys.
+fn desc_top(s: &State, lead: bool) -> i32 {
+    if lead { s.px(LEAD_TOP + LEAD_CAP_H + 8.0) } else { s.px(31.0) }
 }
 
 fn layout(s: &State) -> Scene {
@@ -1121,7 +1140,7 @@ fn layout(s: &State) -> Scene {
     }
     let (width, _) = s.size();
     let x = s.px(NAV_W) + s.px(MARGIN);
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), reserve: Vec::new(), caps: Vec::new(), lead: None };
     l.title(TABS[s.page]);
     match s.page {
         0 => general_page(&mut l),
@@ -1207,6 +1226,7 @@ fn shortcuts_page(l: &mut Layout) {
             caps_right: 0,
             caps_dy: 0,
             caps_on: true,
+            lead: None,
         });
     }
     let rows = (Tool::ALL.len() as i32 + columns - 1) / columns;
@@ -1524,15 +1544,21 @@ pub fn refresh() {
     }
 }
 
-/// A switch for each of Snipping Tool's keys, with what it's doing now. After Win+Shift+S comes
-/// what Win+S does, since Windows lets go of the two together.
+/// A switch for each of Snipping Tool's keys, with what it's doing now. The welcome shows the
+/// keys large, as the answers to its question. In Settings, what Win+S does comes after
+/// Win+Shift+S, since Windows lets go of the two together.
 fn windows_key_rows(l: &mut Layout) {
     let s = l.s;
     for key in WindowsKey::ALL {
         let on = s.settings.takes(key);
         let (desc, tone) = key_state(s, key);
+        let label = format!("{} opens Prism", spoken(key.keys()));
+        if s.welcome.is_some() {
+            l.key_toggle(key.keys(), &label, &desc, tone, Ctl::TakeKey(key), on);
+            continue;
+        }
         l.caps = vec![key.keys().to_string()];
-        l.toggle(&format!("{} opens Prism", spoken(key.keys())), &desc, tone, Ctl::TakeKey(key), on);
+        l.toggle(&label, &desc, tone, Ctl::TakeKey(key), on);
         if key == WindowsKey::WinShiftS && on {
             let search = if s.settings.win_s_search { SEARCH_ON } else { SEARCH_OFF };
             l.caps = vec!["Win+S".to_string()];
@@ -1568,7 +1594,8 @@ fn key_state(s: &State, key: WindowsKey) -> (String, Tone) {
     }
     let off = match key {
         WindowsKey::WinShiftS => WIN_SHIFT_S_OFF,
-        WindowsKey::PrintScreen => PRINT_SCREEN_OFF,
+        WindowsKey::PrintScreen if crate::system::snipping_owns_printscreen() => PRINT_SCREEN_OFF,
+        WindowsKey::PrintScreen => PRINT_SCREEN_COPIES,
     };
     (off.to_string(), Tone::Subtle)
 }
@@ -1662,6 +1689,9 @@ const BUTTON_W: f32 = 128.0;
 const LOGO_MS: f32 = 800.0;
 
 const BIG_CAP_H: f32 = 52.0;
+/// The keys the welcome offers, and how far below their row's top they are.
+const LEAD_CAP_H: f32 = 30.0;
+const LEAD_TOP: f32 = 14.0;
 
 fn rail_w(s: &State) -> i32 {
     s.px(RAIL_W)
@@ -1695,7 +1725,7 @@ fn capture_keys(s: &State) -> (String, Vec<String>) {
 }
 
 fn welcome_layout(s: &State, page: usize) -> Scene {
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), reserve: Vec::new(), caps: Vec::new(), lead: None };
     let title_gap = 6.0;
     let step = welcome_steps(s).get(page).copied().unwrap_or(Step::Done);
     match step {
@@ -1876,15 +1906,31 @@ fn draw_big_caps(s: &State, pm: &mut PixmapMut, keys: &str, others: &[String], t
         s.draw_text(pm, "or", SMALL, left, middle - or_h / 2, s.palette.muted);
         draw_cap_groups(s, pm, others, left + total, middle, 1.0);
     }
+    let left = content_x(s) + (content_w(s) - large_caps_width(s, keys, BIG_CAP_H)) / 2 + s.page_dx(top);
+    draw_large_caps(s, pm, keys, left, top, BIG_CAP_H);
+}
+
+/// The keys of a shortcut drawn as large caps `height` tall, each with its width, their lettering,
+/// and the gap between them.
+fn large_caps<'a>(s: &State, keys: &'a str, height: f32) -> (Vec<(&'a str, i32)>, Font, i32) {
+    let font = Font { px: (height * 0.42).round().max(14.0), weight: 600 };
+    let pad = s.px(height * 0.42);
+    let caps = keys.split('+').map(|k| hotkey::cap_label(k.trim())).map(|name| (name, (s.measure(name, font).0 + pad * 2).max(s.px(height)))).collect();
+    (caps, font, s.px(height * 0.23))
+}
+
+fn large_caps_width(s: &State, keys: &str, height: f32) -> i32 {
+    let (caps, _, gap) = large_caps(s, keys, height);
+    caps.iter().map(|(_, w)| w).sum::<i32>() + gap * (caps.len() as i32 - 1)
+}
+
+/// Large key caps, with a lip along the bottom, from `x` and `top`.
+fn draw_large_caps(s: &State, pm: &mut PixmapMut, keys: &str, mut x: i32, top: i32, height: f32) {
     let p = s.palette;
-    let names: Vec<&str> = keys.split('+').map(|k| hotkey::cap_label(k.trim())).collect();
-    let font = Font { px: 22.0, weight: 600 };
-    let (h, gap, pad) = (s.px(BIG_CAP_H), s.px(12.0), s.px(22.0));
-    let widths: Vec<i32> = names.iter().map(|k| (s.measure(k, font).0 + pad * 2).max(h)).collect();
-    let total: i32 = widths.iter().sum::<i32>() + gap * (names.len() as i32 - 1);
-    let mut x = content_x(s) + (content_w(s) - total) / 2 + s.page_dx(top);
-    let radius = s.px(11.0) as f32;
-    for (name, w) in names.iter().zip(widths) {
+    let (caps, font, gap) = large_caps(s, keys, height);
+    let h = s.px(height);
+    let radius = s.px(height * 0.21) as f32;
+    for (name, w) in caps {
         let (fx, fy, fw, fh) = (x as f32, top as f32, w as f32, h as f32);
         fill_rr(pm, fx, fy + 2.0 * s.scale, fw, fh, radius, p.ink(0.16));
         fill_rr(pm, fx, fy, fw, fh - 2.0 * s.scale, radius, over(over(p.bg, p.ink(0.07)), p.ink(0.08)));
@@ -2175,13 +2221,18 @@ fn draw_row(s: &mut State, pm: &mut PixmapMut, row: &Row, header: i32, height: i
         let box_ = IRect::new(label_x - s.px(30.0), r.y, s.px(22.0), r.h);
         ui::icon(pm, &s.font, Btn::Tool(tool), box_, p.secondary, s.scale, IconExtra { color: p.secondary, width: 4.0 });
     }
-    s.draw_text(pm, &row.label, LABEL, label_x, label_y, p.text);
+    match &row.lead {
+        Some(keys) => {
+            draw_large_caps(s, pm, keys, label_x, r.y + s.px(LEAD_TOP), LEAD_CAP_H);
+        }
+        None => s.draw_text(pm, &row.label, LABEL, label_x, label_y, p.text),
+    }
     if !row.caps.is_empty() {
         draw_cap_groups(s, pm, &row.caps, row.caps_right + (label_x - row.label_x), r.y + row.caps_dy, if row.caps_on { 1.0 } else { 0.4 });
     }
     let line_h = s.line_h(SMALL);
     for (i, text) in row.desc.iter().enumerate() {
-        s.draw_text(pm, text, SMALL, label_x, r.y + s.px(31.0) + i as i32 * line_h, p.tone(row.tone));
+        s.draw_text(pm, text, SMALL, label_x, r.y + desc_top(s, row.lead.is_some()) + i as i32 * line_h, p.tone(row.tone));
     }
 }
 
@@ -4813,7 +4864,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
 
 // --- Developer preview ------------------------------------------------------------------------
 
-/// `prism.exe --preview-settings <tab>[-recording|-problem|-saved|-end|-light|-hover] <out.png>`:
+/// `prism.exe --preview-settings <tab>[-winkey|-printkey|-recording|-problem|-saved|-end|-light|-hover] <out.png>`:
 /// draws Settings off-screen to a PNG and exits. Nothing is saved and nothing global is touched:
 /// no hotkeys, hook, tray icon or registry writes. The settings shown are read from the settings
 /// file, or the defaults if there isn't one.
@@ -4883,6 +4934,9 @@ pub fn preview(what: &str, out: &Path) -> i32 {
             "failed" => PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(crate::update::Phase::Failed("Couldn't reach GitHub. Check your connection.".into()))),
             // The first app found, brought over.
             "imported" => import_or_undo(s),
+            // Snipping Tool's keys as taken.
+            "winkey" => s.settings.take_win_shift_s = true,
+            "printkey" => s.settings.take_print_screen = true,
             "recording" => start_recording(s, 0),
             "problem" => s.slot_notes[0] = Some("Ctrl+Alt+S is already used by another app, so Ctrl+Alt+Shift+S still works. Click to try another.".into()),
             "saved" => {
