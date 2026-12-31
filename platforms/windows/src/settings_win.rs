@@ -107,6 +107,8 @@ const TOOLS_NOTE: &str = "Click a letter, then press another. Giving a tool a le
 const TOOL_LISTENING: &str = "Press a letter for this tool. Esc cancels and Backspace puts back its default.";
 /// What each of Snipping Tool's keys says as it's switched off, and on.
 const WIN_SHIFT_S_OFF: &str = "Windows' own capture shortcut. It opens Snipping Tool now.";
+/// The same, where Windows has been told to leave the Win+S shortcuts alone.
+const WIN_SHIFT_S_DEAD: &str = "Windows' own capture shortcut. It's turned off in Windows now.";
 const PRINT_SCREEN_OFF: &str = "Print Screen on its own. It opens Snipping Tool now.";
 /// The same, where Windows has been told not to give it to Snipping Tool, or never did.
 const PRINT_SCREEN_COPIES: &str = "Print Screen on its own. It copies the whole screen now.";
@@ -1593,6 +1595,7 @@ fn key_state(s: &State, key: WindowsKey) -> (String, Tone) {
         return (KEY_OWED.to_string(), Tone::Warning);
     }
     let off = match key {
+        WindowsKey::WinShiftS if crate::system::win_s_keys_off() => WIN_SHIFT_S_DEAD,
         WindowsKey::WinShiftS => WIN_SHIFT_S_OFF,
         WindowsKey::PrintScreen if crate::system::snipping_owns_printscreen() => PRINT_SCREEN_OFF,
         WindowsKey::PrintScreen => PRINT_SCREEN_COPIES,
@@ -3027,6 +3030,13 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
         }
         Ctl::TakeKey(key) => {
             let on = !s.settings.takes(key);
+            let clash = (0..SHORTCUTS.len()).find(|slot| hotkey::same(shortcut(&s.settings.hotkeys, *slot), key.keys()));
+            if let Some(slot) = clash.filter(|_| on) {
+                // Two shortcuts can't share a key. The one that has it says so, to be changed first.
+                s.slot_notes[slot] = Some(format!("This already uses {}. Change it first, then turn that switch on.", spoken(key.keys())));
+                s.restage();
+                return;
+            }
             let applied = commit(s, |settings| settings.set_takes(key, on));
             note_key_trouble(s, &applied);
             s.restage();
@@ -5572,6 +5582,15 @@ mod tests {
         use_shortcut(s, 1, "PrintScreen".into());
         use_shortcut(s, 2, "Win+Shift+S".into());
         assert!(s.settings == before && s.slot_notes[1].is_some() && s.slot_notes[2].is_some());
+        // And a shortcut that already has the key keeps it, and says so, until it's changed.
+        s.settings.take_print_screen = false;
+        s.settings.hotkeys.screen = "PrintScreen".into();
+        s.slot_notes = Default::default();
+        activate(s, Ctl::TakeKey(WindowsKey::PrintScreen), 0);
+        assert!(!s.settings.take_print_screen && s.slot_notes[1].is_some());
+        s.settings.hotkeys.screen = String::new();
+        activate(s, Ctl::TakeKey(WindowsKey::PrintScreen), 0);
+        assert!(s.settings.take_print_screen);
     }
 
     #[test]

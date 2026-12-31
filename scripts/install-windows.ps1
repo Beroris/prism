@@ -38,14 +38,19 @@ if ($Uninstall) {
     }
     $settings = Join-Path $env:APPDATA "$name\settings.json"
     # Read as text rather than as JSON: the settings file may be the thing that's broken, and
-    # even then it shows which keys were switched on. Files from before version 1.4 have one
-    # switch for both.
+    # even then it can show which keys Prism holds, and how Windows was set. With no such note,
+    # the switches say. Files from before version 1.4 have one switch for both.
     $text = if (Test-Path $settings) { (Get-Content $settings -Raw) -replace '\s', '' } else { '' }
-    $unknown = $restored -notin 0, 1
-    if ($unknown -and $text -match '"(take_print_screen|replace_snipping)":true') {
-        Set-ItemProperty 'HKCU:\Control Panel\Keyboard' PrintScreenKeyForSnippingEnabled 1 -Type DWord
+    function Test-Took($switch, $held) {
+        if ($text -match "`"$held`":") { $text -match "`"$held`":true" } else { $text -match "`"($switch|replace_snipping)`":true" }
     }
-    if ($unknown -and $text -match '"(take_win_shift_s|replace_snipping)":true') {
+    $unknown = $restored -notin 0, 1
+    if ($unknown -and (Test-Took 'take_print_screen' 'print_screen_held')) {
+        $keyboard = 'HKCU:\Control Panel\Keyboard'
+        if ($text -match '"print_screen":null') { Remove-ItemProperty $keyboard PrintScreenKeyForSnippingEnabled -ErrorAction SilentlyContinue }
+        else { Set-ItemProperty $keyboard PrintScreenKeyForSnippingEnabled $(if ($text -match '"print_screen":0') { 0 } else { 1 }) -Type DWord }
+    }
+    if ($unknown -and (Test-Took 'take_win_shift_s' 'win_s_held') -and $text -notmatch '"win_s_off":true') {
         $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
         $letters = (Get-ItemProperty $advanced -Name DisabledHotkeys -ErrorAction SilentlyContinue).DisabledHotkeys
         if ($null -ne $letters) {
@@ -56,7 +61,9 @@ if ($Uninstall) {
     }
     Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' $name -ErrorAction SilentlyContinue
     Remove-Item $lnk, $dir -Recurse -Force -ErrorAction SilentlyContinue
-    if ($Purge) { Remove-Item (Join-Path $env:APPDATA $name) -Recurse -Force -ErrorAction SilentlyContinue }
+    # When Windows refused, the settings hold the only note of how it was, so they stay.
+    if ($restored -eq 1) { Write-Host "Windows wouldn't let its shortcut settings be put back. Prism's settings were kept, as they say how Windows was set: $settings" }
+    elseif ($Purge) { Remove-Item (Join-Path $env:APPDATA $name) -Recurse -Force -ErrorAction SilentlyContinue }
     Write-Host "Removed $name."
     return
 }

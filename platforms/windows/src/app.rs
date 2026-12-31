@@ -223,7 +223,7 @@ impl App {
             return Vec::new();
         }
         let h = &self.settings.hotkeys;
-        let print_screen = if uses_print_screen(&self.settings) { "PrintScreen" } else { "" }.to_string();
+        let print_screen = if has_key(&self.settings, WindowsKey::PrintScreen) && uses_print_screen(&self.settings) { "PrintScreen" } else { "" }.to_string();
         let failed = [(HK_REGION, &h.region), (HK_SCREEN, &h.screen), (HK_TEXT, &h.text), (HK_LAST, &h.last), (HK_LAST_MARKUP, &h.last_markup), (HK_PRINT_SCREEN, &print_screen)]
             .into_iter()
             .filter_map(|(id, text)| hotkey::register(self.hwnd, id, text).err().map(|e| (id, e)))
@@ -240,7 +240,7 @@ impl App {
         if PAUSED.with(|p| p.get()) {
             return true;
         }
-        let on = self.settings.take_win_shift_s;
+        let on = has_key(&self.settings, WindowsKey::WinShiftS);
         let handed_back = !on && HANDED_BACK.with(|h| h.get());
         let snip = (on || handed_back) && hotkey::register(self.hwnd, HK_SNIP, "Win+Shift+S").is_ok();
         if !snip {
@@ -260,7 +260,7 @@ impl App {
     /// a hotkey registered before that is dropped along with it, without a word: registering
     /// succeeded, and the key does nothing. So it's registered again until that's over.
     fn hold_print_screen(&self) {
-        if uses_print_screen(&self.settings) && !PAUSED.with(|p| p.get()) {
+        if has_key(&self.settings, WindowsKey::PrintScreen) && uses_print_screen(&self.settings) && !PAUSED.with(|p| p.get()) {
             let _ = hotkey::register(self.hwnd, HK_PRINT_SCREEN, WindowsKey::PrintScreen.keys());
         }
     }
@@ -289,6 +289,12 @@ impl App {
         self.settings.keys_before = noted;
         Err(NotNoted::Unsaved)
     }
+}
+
+/// Whether Prism may answer to one of Snipping Tool's keys: it's switched on, and how Windows had
+/// it is noted. Without the note Windows was left alone, and so is the key.
+fn has_key(settings: &Settings, key: WindowsKey) -> bool {
+    settings.takes(key) && settings.keys_before.is_some_and(|note| note.holds(key))
 }
 
 /// Whether giving one of Snipping Tool's keys back is still owed: its switch is off, and the
@@ -1318,6 +1324,16 @@ mod tests {
         let mut a = app(dir.0.join("no such folder").join("settings.json"), Settings { take_win_shift_s: true, take_print_screen: true, keys_before: Some(first), ..Settings::default() });
         assert_eq!(a.note_key_before(WindowsKey::PrintScreen), Err(NotNoted::Unsaved));
         assert_eq!(a.settings.keys_before, Some(first));
+    }
+
+    #[test]
+    fn a_key_with_no_note_is_not_answered_to() {
+        let mut s = Settings { take_win_shift_s: true, take_print_screen: true, ..Settings::default() };
+        assert!(!WindowsKey::ALL.into_iter().any(|key| has_key(&s, key)), "nothing noted");
+        s.keys_before = KeysBefore::ASSUMED.without(WindowsKey::PrintScreen);
+        assert!(has_key(&s, WindowsKey::WinShiftS) && !has_key(&s, WindowsKey::PrintScreen));
+        s.take_win_shift_s = false;
+        assert!(!has_key(&s, WindowsKey::WinShiftS), "switched off");
     }
 
     #[test]

@@ -160,11 +160,20 @@ pub fn note_key(key: WindowsKey, mut note: KeysBefore) -> Option<KeysBefore> {
             note.print_screen_held = true;
         }
         WindowsKey::WinShiftS => {
-            note.win_s_off = disabled_hotkeys_read().ok()?.chars().any(|c| c.eq_ignore_ascii_case(&'S'));
+            note.win_s_off = has_s(&disabled_hotkeys_read().ok()?);
             note.win_s_held = true;
         }
     }
     Some(note)
+}
+
+fn has_s(letters: &str) -> bool {
+    letters.chars().any(|c| c.eq_ignore_ascii_case(&'S'))
+}
+
+/// Whether Explorer is set to leave the Win+S shortcuts alone, so Win+Shift+S does nothing.
+pub fn win_s_keys_off() -> bool {
+    disabled_hotkeys_read().is_ok_and(|letters| has_s(&letters))
 }
 
 /// Take `key` from Windows for Prism: Print Screen, or the Win+S keys, Win+Shift+S among them.

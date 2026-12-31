@@ -162,9 +162,9 @@ begin
       Result := Code;
 end;
 
-{ Whether Prism had taken one of Snipping Tool's keys, going by its settings file: the switch
-  for that key, or the single one for both that files from before version 1.4 have. }
-function TookKey(Switch: String): Boolean;
+{ Whether the settings file has this in it, spaces aside. Read as text, as the file may be the
+  thing that's broken. }
+function SettingsSay(What: String): Boolean;
 var
   Text: AnsiString;
   Flat: String;
@@ -174,8 +174,19 @@ begin
   begin
     Flat := String(Text);
     StringChangeEx(Flat, ' ', '', True);
-    Result := (Pos('"' + Switch + '":true', Flat) > 0) or (Pos('"replace_snipping":true', Flat) > 0);
+    Result := Pos(What, Flat) > 0;
   end;
+end;
+
+{ Whether Prism had taken one of Snipping Tool's keys: its note says which it holds. With no
+  such note, the switch for the key says, or the single one for both that files from before
+  version 1.4 have. }
+function TookKey(Switch: String; Held: String): Boolean;
+begin
+  if SettingsSay('"' + Held + '":') then
+    Result := SettingsSay('"' + Held + '":true')
+  else
+    Result := SettingsSay('"' + Switch + '":true') or SettingsSay('"replace_snipping":true');
 end;
 
 { Let Explorer have the Win+S keys again (Win+Shift+S among them), keeping any other letters
@@ -194,9 +205,11 @@ begin
   end;
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
+  { What RestoreKeys said, for the step after. }
   Restored: Integer;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -208,14 +221,23 @@ begin
       back right. }
     if (Restored <> 0) and (Restored <> 1) then
     begin
-      if TookKey('take_print_screen') then
-        RegWriteDWordValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled', 1);
-      if TookKey('take_win_shift_s') then
+      { What the note says of how each was, where it can still be made out. }
+      if TookKey('take_print_screen', 'print_screen_held') then
+      begin
+        if SettingsSay('"print_screen":null') then
+          RegDeleteValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled')
+        else if SettingsSay('"print_screen":0') then
+          RegWriteDWordValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled', 0)
+        else
+          RegWriteDWordValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled', 1);
+      end;
+      if TookKey('take_win_shift_s', 'win_s_held') and not SettingsSay('"win_s_off":true') then
         GiveBackWinS();
     end;
     RegDeleteValue(HKCU, RunKey, '{#AppName}');
   end;
-  if (CurUninstallStep = usPostUninstall) and DirExists(ExpandConstant('{userappdata}\{#AppName}')) and not UninstallSilent() then
+  { When Windows refused, the settings hold the only note of how it was, so they stay. }
+  if (CurUninstallStep = usPostUninstall) and (Restored <> 1) and DirExists(ExpandConstant('{userappdata}\{#AppName}')) and not UninstallSilent() then
   begin
     if MsgBox('Also remove your Prism settings?' #13#10#13#10 'Keep them if you might install Prism again.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
