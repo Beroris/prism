@@ -9,7 +9,7 @@ Prism is at version 1.3, for Windows 10 (1809 and later) and Windows 11. The [RE
 - Copy, save, save as, and copying text out of a capture (OCR)
 - The last region again, straight away or ready to mark up
 - A Settings window with a shortcut recorder, a welcome on first start, and an importer for other screenshot apps' settings
-- Replacing Snipping Tool on Print Screen and Win+Shift+S, and giving the keys back as they were
+- Replacing Snipping Tool on Win+Shift+S, Print Screen or both, and giving the keys back as they were
 - An installer, a portable exe, and an updater that checks what it downloads
 - Screen reader support in Settings, the welcome, the capture toolbar and the popups
 
