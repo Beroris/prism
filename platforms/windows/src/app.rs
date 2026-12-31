@@ -48,6 +48,10 @@ const HK_SNIP: i32 = 7;
 const HK_SEARCH: i32 = 8;
 const WIN_SLOTS: [i32; 2] = [HK_SNIP, HK_SEARCH];
 const TRAY_CLICK_TIMER: usize = 10;
+/// Registers Print Screen again a few times after it's taken: see `App::hold_print_screen`.
+const PRINT_SCREEN_TIMER: usize = 13;
+const PRINT_SCREEN_EVERY_MS: u32 = 400;
+const PRINT_SCREEN_TIMES: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -116,6 +120,8 @@ thread_local! {
     /// when it next starts, so until then Prism holds them and passes them on to Snipping Tool
     /// and Search.
     static HANDED_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many more times to register Print Screen again.
+    static PRINT_SCREEN_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The popup about the settings file not being writable has been shown since it last saved.
     static SAVE_FAILURE_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -248,6 +254,15 @@ impl App {
         }
         let hooked = keyhook::set_enabled(on && !snip, SendHwnd::new(self.hwnd), WM_SNIP_KEY);
         !on || snip || hooked
+    }
+
+    /// Take Print Screen again. Windows lets go of the key a moment after its setting changes, and
+    /// a hotkey registered before that is dropped along with it, without a word: registering
+    /// succeeded, and the key does nothing. So it's registered again until that's over.
+    fn hold_print_screen(&self) {
+        if uses_print_screen(&self.settings) && !PAUSED.with(|p| p.get()) {
+            let _ = hotkey::register(self.hwnd, HK_PRINT_SCREEN, WindowsKey::PrintScreen.keys());
+        }
     }
 
     fn save_dir(&self) -> PathBuf {
@@ -546,7 +561,18 @@ fn apply_windows_key(key: WindowsKey) -> Takeover {
     let changed: Result<bool, NotNoted> = with(|a| {
         if a.settings.takes(key) {
             a.note_key_before(key)?;
-            return Ok(system::take_key(key));
+            let taken = system::take_key(key);
+            if key == WindowsKey::PrintScreen {
+                PRINT_SCREEN_LEFT.with(|left| left.set(PRINT_SCREEN_TIMES));
+                unsafe {
+                    SetTimer(Some(a.hwnd), PRINT_SCREEN_TIMER, PRINT_SCREEN_EVERY_MS, None);
+                }
+            }
+            return Ok(taken);
+        }
+        if key == WindowsKey::PrintScreen {
+            // Let go first, so it's free when Windows takes it up again.
+            hotkey::unregister(a.hwnd, HK_PRINT_SCREEN);
         }
         let noted = a.settings.keys_before;
         let given_back = system::give_back_key(key, &mut a.settings.keys_before);
@@ -1092,6 +1118,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             crate::update::WM_UPDATE => {
                 crate::update::on_message();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == PRINT_SCREEN_TIMER => {
+                let left = PRINT_SCREEN_LEFT.with(|left| left.replace(left.get().saturating_sub(1)));
+                if left <= 1 {
+                    let _ = KillTimer(Some(hwnd), PRINT_SCREEN_TIMER);
+                }
+                with(|a| a.hold_print_screen());
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TRAY_CLICK_TIMER => {
