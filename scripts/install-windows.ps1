@@ -38,10 +38,14 @@ if ($Uninstall) {
     }
     $settings = Join-Path $env:APPDATA "$name\settings.json"
     # Read as text rather than as JSON: the settings file may be the thing that's broken, and
-    # even then it shows whether the switch was on.
-    $took = (Test-Path $settings) -and (((Get-Content $settings -Raw) -replace '\s', '') -match '"replace_snipping":true')
-    if ($restored -notin 0, 1 -and $took) {
+    # even then it shows which keys were switched on. Files from before version 1.4 have one
+    # switch for both.
+    $text = if (Test-Path $settings) { (Get-Content $settings -Raw) -replace '\s', '' } else { '' }
+    $unknown = $restored -notin 0, 1
+    if ($unknown -and $text -match '"(take_print_screen|replace_snipping)":true') {
         Set-ItemProperty 'HKCU:\Control Panel\Keyboard' PrintScreenKeyForSnippingEnabled 1 -Type DWord
+    }
+    if ($unknown -and $text -match '"(take_win_shift_s|replace_snipping)":true') {
         $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
         $letters = (Get-ItemProperty $advanced -Name DisabledHotkeys -ErrorAction SilentlyContinue).DisabledHotkeys
         if ($null -ne $letters) {

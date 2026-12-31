@@ -1,7 +1,7 @@
 //! Takes Win+Shift+S away from Snipping Tool, until Windows lets Prism register it.
 //!
 //! Windows handles Win+Shift+S inside the shell, so `RegisterHotKey` can't claim it while
-//! Explorer has it. Replace Snipping Tool tells Explorer to leave the Win+S keys alone, which
+//! Explorer has it. Taking the key tells Explorer to leave the Win+S keys alone, which
 //! takes effect when Explorer next starts; from then on Win+Shift+S is an ordinary hotkey. Until
 //! then a low-level keyboard hook sees the key before the shell does: it swallows the S, sends a
 //! harmless "mask" key so that releasing Win doesn't open the Start menu, and posts a capture

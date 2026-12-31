@@ -7,7 +7,7 @@
 use crate::overlay::{self, Finished, Mode, Outcome};
 use crate::util::{APP_NAME, Mailbox, SendHwnd, wide};
 use crate::{capture, clipboard, hotkey, keyhook, settings_win, system, toast, tray};
-use prism_core::settings::{EnterAction, Loaded, Settings};
+use prism_core::settings::{EnterAction, Loaded, Settings, WindowsKey};
 use prism_core::{IRect, Image, naming};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -36,10 +36,10 @@ const HK_SCREEN: i32 = 2;
 const HK_TEXT: i32 = 3;
 const HK_LAST: i32 = 5;
 const HK_LAST_MARKUP: i32 = 6;
-/// Print Screen on its own, which captures a region while Replace Snipping Tool is on.
+/// Print Screen on its own, which captures a region once it's taken from Snipping Tool.
 const HK_PRINT_SCREEN: i32 = 4;
 /// The hotkey ids in the order the settings window lists them: region, screen, text, the last
-/// region straight away and to mark up, and then Print Screen, which goes with the Replace Snipping Tool switch.
+/// region straight away and to mark up, and then Print Screen, which has a switch of its own.
 const HOTKEY_SLOTS: [i32; 6] = [HK_REGION, HK_SCREEN, HK_TEXT, HK_LAST, HK_LAST_MARKUP, HK_PRINT_SCREEN];
 /// Where Print Screen comes in `HOTKEY_SLOTS`, for the settings window.
 pub const PRINT_SCREEN_SLOT: usize = 5;
@@ -111,7 +111,7 @@ thread_local! {
     /// The settings window is listening for a new shortcut, so Prism's own are let go until it's
     /// done. Otherwise pressing Print Screen there would start a capture.
     static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Snipping Tool's keys were given back since Prism started, and they're Explorer's to have
+    /// Win+Shift+S was given back since Prism started, and the Win+S keys are Explorer's to have
     /// again (see `passes_keys_on`). Explorer only notices that it may have Win+Shift+S and Win+S
     /// when it next starts, so until then Prism holds them and passes them on to Snipping Tool
     /// and Search.
@@ -226,7 +226,7 @@ impl App {
         failed
     }
 
-    /// Take Win+Shift+S, and Win+S for Search, while Replace Snipping Tool is on. Explorer is told
+    /// Take Win+Shift+S, and Win+S for Search, while that key is switched on. Explorer is told
     /// to leave them alone, and once it has (from its next start) they're ordinary hotkeys, which
     /// also work over admin windows. Until then the keyboard hook catches Win+Shift+S, everywhere
     /// but over admin windows. Returns false if Win+Shift+S couldn't be taken either way.
@@ -234,7 +234,7 @@ impl App {
         if PAUSED.with(|p| p.get()) {
             return true;
         }
-        let on = self.settings.replace_snipping;
+        let on = self.settings.take_win_shift_s;
         let handed_back = !on && HANDED_BACK.with(|h| h.get());
         let snip = (on || handed_back) && hotkey::register(self.hwnd, HK_SNIP, "Win+Shift+S").is_ok();
         if !snip {
@@ -254,37 +254,38 @@ impl App {
         if self.settings.save_dir.trim().is_empty() { crate::util::default_save_dir() } else { PathBuf::from(self.settings.save_dir.trim()) }
     }
 
-    /// Before Snipping Tool's keys are taken: note how Windows has them set, and get that note
-    /// into the settings file. If Windows won't say, or the file can't be written, nothing is
-    /// noted and nothing must be taken: Prism can stop at any moment after changing Windows'
+    /// Before one of Snipping Tool's keys is taken: note how Windows has it set, and get that
+    /// note into the settings file. If Windows won't say, or the file can't be written, nothing
+    /// is noted and nothing must be taken: Prism can stop at any moment after changing Windows'
     /// settings, and the file is the only thing that would still know what to put back.
-    fn note_keys_before(&mut self) -> Result<(), NotNoted> {
-        if self.settings.keys_before.is_some() {
-            // Noted when the keys were first taken. They're taken again on every start, and how
+    fn note_key_before(&mut self, key: WindowsKey) -> Result<(), NotNoted> {
+        let noted = self.settings.keys_before;
+        if noted.is_some_and(|note| note.holds(key)) {
+            // Noted when the key was first taken. It's taken again on every start, and how
             // Windows is set by then is Prism's doing: it mustn't take the note's place.
             return Ok(());
         }
-        // If Windows won't say how they're set, there's nothing true to note.
-        let Some(now) = system::snipping_keys_now() else { return Err(NotNoted::Unread) };
+        // If Windows won't say how it's set, there's nothing true to note.
+        let Some(now) = system::note_key(key, noted.unwrap_or_default()) else { return Err(NotNoted::Unread) };
         self.settings.keys_before = Some(now);
         if self.save_settings() == Saved::Yes {
             return Ok(());
         }
-        self.settings.keys_before = None;
+        self.settings.keys_before = noted;
         Err(NotNoted::Unsaved)
     }
 }
 
-/// Whether giving Snipping Tool's keys back is still owed: Replace Snipping Tool is off, and
-/// the note of how Windows was set is still held. Windows refused when it was tried, or Prism
+/// Whether giving one of Snipping Tool's keys back is still owed: its switch is off, and the
+/// note of how Windows was set still holds it. Windows refused when it was tried, or Prism
 /// stopped before it got that far.
-fn hand_back_owed(settings: &Settings) -> bool {
-    !settings.replace_snipping && settings.keys_before.is_some()
+fn hand_back_owed(settings: &Settings, key: WindowsKey) -> bool {
+    !settings.takes(key) && settings.keys_before.is_some_and(|note| note.holds(key))
 }
 
 /// [`hand_back_owed`] as things stand, for the settings window to say so.
-pub fn snipping_hand_back_owed() -> bool {
-    with(|a| hand_back_owed(&a.settings)).unwrap_or(false)
+pub fn key_hand_back_owed(key: WindowsKey) -> bool {
+    with(|a| hand_back_owed(&a.settings, key)).unwrap_or(false)
 }
 
 /// What the settings window shows: the settings as they are now.
@@ -303,67 +304,58 @@ pub struct Applied {
     /// Shortcuts that couldn't be registered, by their place in the settings window (region,
     /// second region shortcut, screen, text).
     pub hotkey_problems: Vec<(usize, String)>,
-    /// False if Snipping Tool's keys couldn't be taken, or given back: Windows' own settings
-    /// couldn't be changed, or Win+Shift+S couldn't be claimed.
-    pub snipping_ok: bool,
-    /// The keys weren't taken because how Windows had them couldn't be noted in the settings
-    /// file first, and what stopped it. Windows' own settings are as they were.
-    pub snipping_unnoted: Option<NotNoted>,
+    /// How it went for each of Snipping Tool's keys whose switch moved.
+    pub windows_keys: Vec<(WindowsKey, Takeover)>,
 }
 
-/// What stopped a note being made of how Windows had Snipping Tool's keys set. The two are
+/// What stopped a note being made of how Windows had one of Snipping Tool's keys set. The two are
 /// put right in different places, so each is said in its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotNoted {
-    /// Windows wouldn't say how they're set.
+    /// Windows wouldn't say how it's set.
     Unread,
     /// The settings file couldn't be written.
     Unsaved,
 }
 
-/// How taking Snipping Tool's keys, or giving them back, went.
+/// How taking one of Snipping Tool's keys, or giving it back, went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Takeover {
+pub enum Takeover {
     Done,
-    /// Windows' own settings couldn't be changed, or Win+Shift+S couldn't be claimed.
+    /// Windows' own setting couldn't be changed, or Win+Shift+S couldn't be claimed.
     Failed,
     /// Nothing in Windows was changed: the note of how it was set couldn't be made first.
     NotNoted(NotNoted),
 }
 
 /// Make one change from the settings window, save it, and put it into effect. Only what
-/// changed is re-applied: shortcuts are registered again only if they changed, and Snipping
-/// Tool's keys are only touched when that switch moves.
+/// changed is re-applied: shortcuts are registered again only if they changed, and each of
+/// Snipping Tool's keys is only touched when its own switch moves.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Applied {
-    let Some((saved, keys_changed, search_changed, snipping)) = with(|a| {
+    let Some((saved, keys_changed, search_changed, moved)) = with(|a| {
         let before = a.settings.clone();
         change(&mut a.settings);
-        let snipping = (before.replace_snipping != a.settings.replace_snipping).then_some(a.settings.replace_snipping);
-        if snipping.is_some() {
+        let moved: Vec<WindowsKey> = WindowsKey::ALL.into_iter().filter(|key| before.takes(*key) != a.settings.takes(*key)).collect();
+        if !moved.is_empty() {
             // Choosing here counts as being asked, so the first-run question never comes back.
             a.settings.printscreen_prompted = true;
         }
         let saved = a.save_settings();
         let keys_changed = before.hotkeys != a.settings.hotkeys;
-        if keys_changed {
+        if keys_changed || !moved.is_empty() {
             tray::set_tip(a.hwnd, WM_TRAY, &tray_tip(&a.settings));
         }
-        (saved, keys_changed, before.win_s_search != a.settings.win_s_search, snipping)
+        (saved, keys_changed, before.win_s_search != a.settings.win_s_search, moved)
     }) else {
         return Applied { saved: Saved::CouldNotWrite, ..Applied::default() };
     };
-    let took = snipping.map(apply_replace_snipping);
-    let snipping_ok = matches!(took, None | Some(Takeover::Done));
-    let snipping_unnoted = match took {
-        Some(Takeover::NotNoted(why)) => Some(why),
-        _ => None,
-    };
+    let windows_keys: Vec<(WindowsKey, Takeover)> = moved.into_iter().map(|key| (key, apply_windows_key(key))).collect();
     if search_changed {
         with(|a| a.take_win_keys());
     }
-    let failed = if keys_changed || snipping.is_some() { with(|a| a.register_hotkeys()).unwrap_or_default() } else { Vec::new() };
+    let failed = if keys_changed || !windows_keys.is_empty() { with(|a| a.register_hotkeys()).unwrap_or_default() } else { Vec::new() };
     let hotkey_problems = failed.into_iter().filter_map(|(id, message)| HOTKEY_SLOTS.iter().position(|slot| *slot == id).map(|at| (at, message))).collect();
-    Applied { saved, hotkey_problems, snipping_ok, snipping_unnoted }
+    Applied { saved, hotkey_problems, windows_keys }
 }
 
 /// Let go of Prism's shortcuts while the settings window records a new one (`true`), and take
@@ -388,7 +380,7 @@ fn release_all(hwnd: HWND) {
 }
 
 /// Whether Win+Shift+S is still caught by the keyboard hook rather than registered, because
-/// Explorer hasn't restarted since Replace Snipping Tool was turned on. Over admin windows it
+/// Explorer hasn't restarted since that key was turned on. Over admin windows it
 /// still opens Snipping Tool until then.
 pub fn snip_key_waiting() -> bool {
     keyhook::enabled()
@@ -449,11 +441,15 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     tray::add(hwnd, WM_TRAY, &tray_tip(&app.settings));
     let failures = app.register_hotkeys();
     let prompted = app.settings.printscreen_prompted;
-    // Someone new gets the welcome, which asks about Snipping Tool itself. A command from a
-    // launcher runs instead, and the welcome waits for the next ordinary start.
-    let welcome = !app.settings.onboarded && first_command.is_none();
-    let replace_snipping = app.settings.replace_snipping;
-    let hand_back = hand_back_owed(&app.settings);
+    // Someone new gets the welcome, which asks which keys open Prism. A command from a launcher
+    // runs instead, and the welcome, with its question, waits for the next ordinary start.
+    let new_here = !app.settings.onboarded;
+    let welcome = new_here && first_command.is_none();
+    // Taken again on every start, as Windows updates sometimes reset the Print Screen setting.
+    // And a key that was turned off without Windows being put back as it was: tried again on
+    // every start until it is, so a refusal or a stop part-way doesn't leave it so for good.
+    let to_apply: Vec<WindowsKey> = WindowsKey::ALL.into_iter().filter(|key| app.settings.takes(*key) || hand_back_owed(&app.settings, *key)).collect();
+    let takes_any = WindowsKey::ALL.into_iter().any(|key| app.settings.takes(key));
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     if let Some(e) = load_error {
@@ -462,32 +458,27 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
 
     let region_failed = failures.iter().any(|(id, _)| *id == HK_REGION);
     let mut reported = false;
-    if hand_back {
-        // The switch was turned off and Windows isn't back as it was. Tried again on every
-        // start until it is, so a refusal or a stop part-way doesn't leave it so for good.
-        apply_replace_snipping(false);
+    for key in to_apply {
+        apply_windows_key(key);
     }
-    if replace_snipping {
-        // Re-assert on every start: Windows updates sometimes reset the Print Screen setting.
-        apply_replace_snipping(true);
-    } else if welcome {
+    if welcome {
         if !prompted {
             with(|a| {
                 a.settings.printscreen_prompted = true;
                 a.save_quietly();
             });
         }
-    } else if !prompted && system::snipping_owns_printscreen() {
+    } else if !new_here && !takes_any && !prompted && system::snipping_owns_printscreen() {
         with(|a| {
             a.settings.printscreen_prompted = true;
             a.save_quietly();
         });
         let yes = system::ask(
             hwnd,
-            "Windows Snipping Tool is using Print Screen and Win+Shift+S.\n\nLet Prism use both shortcuts instead? You can give them back any time in Settings, under Shortcuts.",
+            "Windows Snipping Tool is using Win+Shift+S and Print Screen.\n\nLet Prism use both shortcuts instead? You can choose just one, or give them back, any time in Settings, under Shortcuts.",
         );
         if yes {
-            set_replace_snipping(true);
+            take_both_keys();
         }
         reported = region_failed;
     }
@@ -520,16 +511,16 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     }
 }
 
-/// Whether Print Screen on its own needs registering for region capture: it comes with Replace
-/// Snipping Tool, unless the region shortcut already is Print Screen.
+/// Whether Print Screen on its own needs registering for region capture: its switch is on, and
+/// the region shortcut isn't already Print Screen.
 fn uses_print_screen(s: &Settings) -> bool {
-    s.replace_snipping && !prism_core::settings::is_print_screen(&s.hotkeys.region)
+    s.take_print_screen && !prism_core::settings::is_print_screen(&s.hotkeys.region)
 }
 
 /// Every shortcut that starts a region capture, the main one first: Win+Shift+S once it's
 /// Prism's, as it's the one most people reach for, then Print Screen, then Prism's own.
 pub fn region_key_list(s: &Settings) -> Vec<String> {
-    let snipping = if s.replace_snipping { "Win+Shift+S" } else { "" };
+    let snipping = if s.take_win_shift_s { "Win+Shift+S" } else { "" };
     let print_screen = if uses_print_screen(s) { "PrintScreen" } else { "" };
     [snipping, print_screen, s.hotkeys.region.trim()].into_iter().filter(|k| !k.is_empty()).map(String::from).collect()
 }
@@ -543,58 +534,58 @@ fn tray_tip(s: &Settings) -> String {
     format!("{APP_NAME} ({})", region_keys(s))
 }
 
-/// Take Snipping Tool's shortcuts (`true`) or hand them back (`false`): the Windows Print
-/// Screen setting, and Explorer's Win+S keys, which come with Win+Shift+S (see
+/// Take one of Snipping Tool's keys, or hand it back, as its switch says: the Windows Print
+/// Screen setting, or Explorer's Win+S keys, which come with Win+Shift+S (see
 /// `App::take_win_keys`). How Windows was set is noted in the settings file before anything is
-/// taken, and handing the keys back puts it as it was.
+/// taken, and handing the key back puts it as it was. The other key is left alone.
 ///
 /// The order matters both ways. Taking: the note is on the disk before Windows is touched.
 /// Handing back: Windows is put right before the note is dropped, and a note that couldn't be
 /// acted on is kept for another try.
-fn apply_replace_snipping(on: bool) -> Takeover {
-    // Asked before the note is given back and forgotten.
-    let passes_on = with(|a| passes_keys_on(a.settings.keys_before)).unwrap_or(true);
+fn apply_windows_key(key: WindowsKey) -> Takeover {
     let changed: Result<bool, NotNoted> = with(|a| {
-        if on {
-            a.note_keys_before()?;
-            return Ok(system::take_snipping_keys());
+        if a.settings.takes(key) {
+            a.note_key_before(key)?;
+            return Ok(system::take_key(key));
         }
         let noted = a.settings.keys_before;
-        let given_back = system::give_back_snipping_keys(&mut a.settings.keys_before);
+        let given_back = system::give_back_key(key, &mut a.settings.keys_before);
         if a.settings.keys_before != noted {
             a.save_quietly();
+        }
+        if key == WindowsKey::WinShiftS {
+            // Going by the note as it was before it let the key go.
+            HANDED_BACK.with(|h| h.set(passes_keys_on(noted)));
         }
         Ok(given_back)
     })
     .unwrap_or(Ok(false));
-    if !on {
-        HANDED_BACK.with(|h| h.set(passes_on));
-    }
     // The shortcuts themselves are Prism's for as long as it runs, whatever Windows' settings
     // say, and they go when it quits.
-    let taken = with(|a| {
+    let claimed = with(|a| {
         let _ = a.register_hotkeys();
         a.take_win_keys()
     })
     .unwrap_or(false);
     match changed {
         Err(why) => Takeover::NotNoted(why),
-        Ok(changed) if changed && taken => Takeover::Done,
+        // Print Screen is an ordinary hotkey: if another app has it, `register_hotkeys` says so.
+        Ok(true) if claimed || key == WindowsKey::PrintScreen => Takeover::Done,
         Ok(_) => Takeover::Failed,
     }
 }
 
-/// Whether, once Snipping Tool's keys are given back, Prism goes on holding Win+Shift+S and
+/// Whether, once Win+Shift+S is given back, Prism goes on holding Win+Shift+S and
 /// Win+S and passes them on until Explorer next starts (see `HANDED_BACK`). Only where they're
 /// Explorer's to have again. If the note says Explorer had been told to leave them alone before
 /// Prism came, it still is: they go back to doing nothing, as they did then.
 fn passes_keys_on(noted: Option<prism_core::settings::KeysBefore>) -> bool {
-    noted.is_none_or(|was| !was.win_s_off)
+    noted.is_none_or(|was| !(was.win_s_held && was.win_s_off))
 }
 
 /// `prism.exe --restore-keys`, which the uninstaller runs: put Windows' Print Screen and Win+S
-/// settings back as they were before Prism took them, if it has them. The settings file keeps
-/// its Replace Snipping Tool choice, for a later reinstall, but no longer says the keys are
+/// settings back as they were before Prism took them, whichever it has. The settings file keeps
+/// the choice of keys, for a later reinstall, but no longer says the keys are
 /// held. No window, no tray icon.
 ///
 /// The exit code is 0 only when the keys are back, or Prism knows it never took them. It's 1 if
@@ -611,15 +602,14 @@ pub fn restore_keys() -> i32 {
     };
     let Some(held) = keys_held(&text) else { return 2 };
     let Some(mut settings) = held else { return 0 };
-    if !system::give_back_snipping_keys(&mut settings.keys_before) {
-        return 1;
-    }
-    // Uninstalling goes ahead either way: the keys are back, which is what matters here.
+    // Both are tried, even if Windows refuses one.
+    let back = WindowsKey::ALL.map(|key| system::give_back_key(key, &mut settings.keys_before));
+    // Uninstalling goes ahead either way: the keys that are back are back, which is what matters.
     let _ = crate::util::write_atomic(&path, settings.to_json().as_bytes());
-    0
+    if back.contains(&false) { 1 } else { 0 }
 }
 
-/// From a settings file's text: the settings, if they say Prism holds Snipping Tool's keys, and
+/// From a settings file's text: the settings, if they say Prism holds any of Snipping Tool's keys, and
 /// `Some(None)` if they say it doesn't. `None` if the text can't be made sense of, which is not
 /// the same as holding nothing.
 fn keys_held(text: &str) -> Option<Option<Settings>> {
@@ -629,19 +619,26 @@ fn keys_held(text: &str) -> Option<Option<Settings>> {
     }
 }
 
-/// The user's choice, from the first-run question.
-fn set_replace_snipping(on: bool) {
+/// A yes to the question asked of someone from before the welcome: both keys.
+fn take_both_keys() {
     let saved = with(|a| {
-        a.settings.replace_snipping = on;
+        for key in WindowsKey::ALL {
+            a.settings.set_takes(key, true);
+        }
         a.settings.printscreen_prompted = true;
         a.save_quietly();
+        tray::set_tip(a.hwnd, WM_TRAY, &tray_tip(&a.settings));
     });
     if saved.is_none() {
         return;
     }
-    let how = apply_replace_snipping(on);
-    let ok = how == Takeover::Done;
-    if let Takeover::NotNoted(why) = how {
+    let went = WindowsKey::ALL.map(|key| (key, apply_windows_key(key)));
+    let unnoted = went.iter().find_map(|(_, how)| match how {
+        Takeover::NotNoted(why) => Some(*why),
+        _ => None,
+    });
+    let refused: Vec<String> = went.iter().filter(|(_, how)| *how != Takeover::Done).map(|(key, _)| key.keys().replace("PrintScreen", "Print Screen")).collect();
+    if let Some(why) = unnoted {
         let (body, click) = match why {
             // Nothing of Prism's is at fault here, so there's no file of its to point at.
             NotNoted::Unread => (
@@ -653,19 +650,17 @@ fn set_replace_snipping(on: bool) {
                 toast::Click::Reveal(with(|a| a.path.clone()).unwrap_or_default()),
             ),
         };
-        toast::show_for("Snipping Tool's shortcuts weren't changed", &body, None, None, click, toast::ATTENTION_MS);
-    } else if on && ok {
+        toast::show_for(&format!("{} wasn't changed", refused.join(" or ")), &body, None, None, click, toast::ATTENTION_MS);
+    } else if refused.is_empty() {
         toast::show(
             "Snipping Tool's shortcuts are now yours",
-            "Print Screen and Win+Shift+S open Prism. Sign out and back in once so they also work over apps running as administrator.",
+            "Win+Shift+S and Print Screen open Prism. Sign out and back in once so they also work over apps running as administrator.",
             None,
             None,
             toast::Click::None,
         );
-    } else if on {
-        toast::show("Couldn't take over Win+Shift+S", "Print Screen still works. Try again from the tray menu.", None, None, toast::Click::None);
     } else {
-        toast::show("Snipping Tool's shortcuts are back", "Print Screen and Win+Shift+S open Snipping Tool again.", None, None, toast::Click::None);
+        toast::show(&format!("Couldn't take over {}", refused.join(" or ")), "Try again in Settings, under Shortcuts.", None, None, toast::Click::None);
     }
 }
 
@@ -1071,12 +1066,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     HK_TEXT => run(Command::Text),
                     HK_LAST => run(Command::Last),
                     HK_LAST_MARKUP => run(Command::LastMarkup),
-                    HK_SNIP if with(|a| a.settings.replace_snipping).unwrap_or(false) => {
+                    HK_SNIP if with(|a| a.settings.take_win_shift_s).unwrap_or(false) => {
                         // Releasing Win after a hotkey can still open the Start menu.
                         keyhook::mask_start_menu();
                         run(Command::Region);
                     }
-                    // Replace Snipping Tool was turned off, and Explorer hasn't taken these back yet.
+                    // Win+Shift+S was given back, and Explorer hasn't taken these again yet.
                     HK_SNIP => crate::util::shell_open(Path::new("ms-screenclip:")),
                     HK_SEARCH => keyhook::open_windows_search(),
                     _ => {}
@@ -1162,6 +1157,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prism_core::settings::KeysBefore;
 
     /// A folder of this test's own, emptied first and removed when the test is done.
     struct Folder(PathBuf);
@@ -1257,19 +1253,47 @@ mod tests {
     fn how_windows_was_set_is_on_the_disk_before_its_keys_are_taken() {
         let dir = Folder::new("note");
         let path = dir.0.join("settings.json");
-        let mut a = app(path.clone(), Settings { replace_snipping: true, ..Settings::default() });
-        assert_eq!(a.note_keys_before(), Ok(()));
+        let mut a = app(path.clone(), Settings { take_win_shift_s: true, ..Settings::default() });
+        assert_eq!(a.note_key_before(WindowsKey::WinShiftS), Ok(()));
         let noted = a.settings.keys_before.expect("a note");
+        assert!(noted.holds(WindowsKey::WinShiftS) && !noted.holds(WindowsKey::PrintScreen), "only the key that's taken");
         // It's what the uninstaller would find if Prism stopped right now.
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert_eq!(keys_held(&on_disk).flatten().and_then(|settings| settings.keys_before), Some(noted));
 
         // Taken again, as on every start, the first note stands: by then Windows is as Prism
         // set it, which is not what to put back.
-        let first = prism_core::settings::KeysBefore { print_screen: Some(1), win_s_off: false };
+        let first = KeysBefore { win_s_off: !noted.win_s_off, ..noted };
         a.settings.keys_before = Some(first);
-        assert_eq!(a.note_keys_before(), Ok(()));
+        assert_eq!(a.note_key_before(WindowsKey::WinShiftS), Ok(()));
         assert_eq!(a.settings.keys_before, Some(first));
+
+        // Print Screen taken later adds to the note, and leaves what it said of the other key.
+        assert_eq!(a.note_key_before(WindowsKey::PrintScreen), Ok(()));
+        let both = a.settings.keys_before.expect("a note");
+        assert!(both.holds(WindowsKey::WinShiftS) && both.holds(WindowsKey::PrintScreen));
+        assert_eq!(both.without(WindowsKey::PrintScreen), Some(first));
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(keys_held(&on_disk).flatten().and_then(|settings| settings.keys_before), Some(both));
+    }
+
+    #[test]
+    fn a_second_key_that_cannot_be_noted_leaves_the_first_ones_note() {
+        let dir = Folder::new("second-note");
+        let first = KeysBefore { win_s_off: true, win_s_held: true, ..KeysBefore::default() };
+        let mut a = app(dir.0.join("no such folder").join("settings.json"), Settings { take_win_shift_s: true, take_print_screen: true, keys_before: Some(first), ..Settings::default() });
+        assert_eq!(a.note_key_before(WindowsKey::PrintScreen), Err(NotNoted::Unsaved));
+        assert_eq!(a.settings.keys_before, Some(first));
+    }
+
+    #[test]
+    fn only_the_keys_switched_on_open_a_capture() {
+        let own = Settings::default().hotkeys.region;
+        let list = |win: bool, print: bool| region_key_list(&Settings { take_win_shift_s: win, take_print_screen: print, ..Settings::default() });
+        assert_eq!(list(false, false), std::slice::from_ref(&own));
+        assert_eq!(list(true, false), ["Win+Shift+S".to_string(), own.clone()]);
+        assert_eq!(list(false, true), ["PrintScreen".to_string(), own.clone()]);
+        assert_eq!(list(true, true), ["Win+Shift+S".to_string(), "PrintScreen".to_string(), own]);
     }
 
     #[test]
@@ -1277,14 +1301,14 @@ mod tests {
         // Nowhere to write it. What's said is that it couldn't be saved, which is the file's
         // doing and not Windows'.
         let dir = Folder::new("no-note");
-        let mut a = app(dir.0.join("no such folder").join("settings.json"), Settings { replace_snipping: true, ..Settings::default() });
-        assert_eq!(a.note_keys_before(), Err(NotNoted::Unsaved));
+        let mut a = app(dir.0.join("no such folder").join("settings.json"), Settings { take_win_shift_s: true, ..Settings::default() });
+        assert_eq!(a.note_key_before(WindowsKey::WinShiftS), Err(NotNoted::Unsaved));
         assert_eq!(a.settings.keys_before, None, "nothing was taken, so there's nothing to put back");
         // A settings file with an error in it is left as its owner wrote it, so there's nowhere
         // for the note to go either.
-        let mut a = app(dir.0.join("settings.json"), Settings { replace_snipping: true, ..Settings::default() });
+        let mut a = app(dir.0.join("settings.json"), Settings { take_win_shift_s: true, ..Settings::default() });
         a.writable = false;
-        assert_eq!(a.note_keys_before(), Err(NotNoted::Unsaved));
+        assert_eq!(a.note_key_before(WindowsKey::WinShiftS), Err(NotNoted::Unsaved));
         assert_eq!(a.settings.keys_before, None);
         assert!(!dir.0.join("settings.json").exists());
     }
@@ -1295,9 +1319,9 @@ mod tests {
         assert!(keys_held("{ nope").is_none());
         // Never took them.
         assert_eq!(keys_held(&Settings::default().to_json()), Some(None));
-        assert_eq!(keys_held(r#"{"schema_version": 2, "replace_snipping": true}"#), Some(None), "the switch is on, but nothing was taken yet");
+        assert_eq!(keys_held(r#"{"schema_version": 3, "take_win_shift_s": true}"#), Some(None), "the switch is on, but nothing was taken yet");
         // Took them, and noted how Windows was set.
-        let held = Settings { replace_snipping: true, keys_before: Some(prism_core::settings::KeysBefore::ASSUMED), ..Settings::default() };
+        let held = Settings { take_win_shift_s: true, take_print_screen: true, keys_before: Some(KeysBefore::ASSUMED), ..Settings::default() };
         assert_eq!(keys_held(&held.to_json()), Some(Some(held)));
         // A file from before the note was kept counts as holding them.
         let old = keys_held(r#"{"schema_version": 1, "replace_snipping": true}"#).flatten();
@@ -1306,28 +1330,33 @@ mod tests {
 
     #[test]
     fn a_hand_back_that_did_not_go_through_is_still_owed() {
-        let note = Some(prism_core::settings::KeysBefore::ASSUMED);
+        let note = Some(KeysBefore::ASSUMED);
         // Turned off with the note still held: Windows refused, or Prism stopped part-way. It
-        // survives being saved and read, so the next start finds it.
-        let stuck = Settings { replace_snipping: false, keys_before: note, ..Settings::default() };
-        assert!(hand_back_owed(&stuck));
+        // survives being saved and read, so the next start finds it. The other key, still on,
+        // isn't owed.
+        let stuck = Settings { take_win_shift_s: true, take_print_screen: false, keys_before: note, ..Settings::default() };
         let Loaded::Ok(read) = Settings::load(Some(&stuck.to_json())) else { panic!("it reads back") };
-        assert!(hand_back_owed(&read));
-        // Holding the keys isn't owing them back, and nor is never having taken them.
-        assert!(!hand_back_owed(&Settings { replace_snipping: true, keys_before: note, ..Settings::default() }));
-        assert!(!hand_back_owed(&Settings::default()));
+        for settings in [&stuck, &read] {
+            assert!(hand_back_owed(settings, WindowsKey::PrintScreen));
+            assert!(!hand_back_owed(settings, WindowsKey::WinShiftS));
+        }
+        // Once it's back, nothing is, and nor is it for keys never taken.
+        let back = Settings { keys_before: KeysBefore::ASSUMED.without(WindowsKey::PrintScreen), ..stuck };
+        for key in WindowsKey::ALL {
+            assert!(!hand_back_owed(&back, key));
+            assert!(!hand_back_owed(&Settings::default(), key));
+        }
     }
 
     #[test]
     fn keys_windows_never_had_are_not_passed_on_to_it() {
-        use prism_core::settings::KeysBefore;
         // Windows had Win+Shift+S and Win+S before Prism: once they're given back, Prism passes
         // them on until Explorer has them again.
-        assert!(passes_keys_on(Some(KeysBefore { print_screen: Some(1), win_s_off: false })));
+        assert!(passes_keys_on(Some(KeysBefore { win_s_held: true, ..KeysBefore::default() })));
         assert!(passes_keys_on(Some(KeysBefore::ASSUMED)));
         // Explorer had been told to leave them alone before Prism came. They did nothing then,
         // and do nothing again.
-        assert!(!passes_keys_on(Some(KeysBefore { print_screen: None, win_s_off: true })));
+        assert!(!passes_keys_on(Some(KeysBefore { win_s_off: true, win_s_held: true, ..KeysBefore::default() })));
         // Nothing noted is nothing taken: as it always was.
         assert!(passes_keys_on(None));
     }

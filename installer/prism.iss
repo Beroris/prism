@@ -162,8 +162,9 @@ begin
       Result := Code;
 end;
 
-{ Whether Prism had taken Snipping Tool's shortcuts, going by its settings file. }
-function TookSnippingKeys(): Boolean;
+{ Whether Prism had taken one of Snipping Tool's keys, going by its settings file: the switch
+  for that key, or the single one for both that files from before version 1.4 have. }
+function TookKey(Switch: String): Boolean;
 var
   Text: AnsiString;
   Flat: String;
@@ -173,7 +174,7 @@ begin
   begin
     Flat := String(Text);
     StringChangeEx(Flat, ' ', '', True);
-    Result := Pos('"replace_snipping":true', Flat) > 0;
+    Result := (Pos('"' + Switch + '":true', Flat) > 0) or (Pos('"replace_snipping":true', Flat) > 0);
   end;
 end;
 
@@ -205,10 +206,12 @@ begin
       be asked, or doesn't know. Where it tried and Windows refused, what it did manage is left
       as it is, since writing Windows' defaults over that could undo a setting it had just put
       back right. }
-    if (Restored <> 0) and (Restored <> 1) and TookSnippingKeys() then
+    if (Restored <> 0) and (Restored <> 1) then
     begin
-      RegWriteDWordValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled', 1);
-      GiveBackWinS();
+      if TookKey('take_print_screen') then
+        RegWriteDWordValue(HKCU, 'Control Panel\Keyboard', 'PrintScreenKeyForSnippingEnabled', 1);
+      if TookKey('take_win_shift_s') then
+        GiveBackWinS();
     end;
     RegDeleteValue(HKCU, RunKey, '{#AppName}');
   end;
