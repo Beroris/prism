@@ -10,8 +10,8 @@ use crate::geom::{FRect, IRect, Pt};
 use crate::image::{blur_region, pixelate_region};
 use tiny_skia::{BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
-/// The coverage for text darker than what's behind it. The systems thicken light text so it
-/// doesn't look thin on a dark surface, and dark text drawn the same way looks smeared.
+/// The coverage for text on a light surface. The systems thicken light text so it doesn't look
+/// thin on a dark one, and dark text drawn the same way looks smeared. See [`unthickened`].
 #[derive(Clone)]
 pub enum OnLight {
     /// The rasteriser treats both alike.
@@ -245,12 +245,19 @@ fn round_rect(pb: &mut PathBuilder, r: FRect, rad: f32) {
     pb.close();
 }
 
+/// How much of [`OnLight`]'s coverage a pixel takes, of 256: all of it under text darker than
+/// what's behind it, and under lighter text, none on a dark surface and more as it gets lighter,
+/// so white on a mid-tone button isn't too thick either.
+fn unthickened(text: u32, behind: u32) -> u32 {
+    if text < behind { 256 } else { (behind.saturating_sub(64) * 2).min(256) }
+}
+
 /// Composite `color` through an 8-bit coverage mask with its top-left at (x, y).
 pub fn blend_mask(pm: &mut PixmapMut, x: i32, y: i32, mask: &TextMask, color: Rgba) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let src = [color.b as u32, color.g as u32, color.r as u32];
-    let brightness = |bgr: [u32; 3]| bgr[0] * 29 + bgr[1] * 150 + bgr[2] * 77;
+    let brightness = |bgr: [u32; 3]| (bgr[0] * 29 + bgr[1] * 150 + bgr[2] * 77) >> 8;
     let text_brightness = brightness(src);
     for my in 0..mask.h as i32 {
         let py = y + my;
@@ -268,13 +275,17 @@ pub fn blend_mask(pm: &mut PixmapMut, x: i32, y: i32, mask: &TextMask, color: Rg
                 continue;
             }
             let i = ((py * w + px) * 4) as usize;
-            let darker = || text_brightness < brightness([data[i] as u32, data[i + 1] as u32, data[i + 2] as u32]);
-            let cov = match &mask.on_light {
-                OnLight::Curve(curve) if darker() => curve[cov as usize],
-                OnLight::Own(own) if darker() => own[at],
-                _ => cov,
+            let thin = match &mask.on_light {
+                OnLight::Same => cov,
+                OnLight::Curve(curve) => curve[cov as usize],
+                OnLight::Own(own) => own[at],
             };
-            let a = cov as u32 * color.a as u32 / 255;
+            let mut cov = cov as u32;
+            if thin as u32 != cov {
+                let share = unthickened(text_brightness, brightness([data[i] as u32, data[i + 1] as u32, data[i + 2] as u32]));
+                cov = (cov * (256 - share) + thin as u32 * share) >> 8;
+            }
+            let a = cov * color.a as u32 / 255;
             if a == 0 {
                 continue;
             }
@@ -365,9 +376,9 @@ mod tests {
         assert_eq!(img.rgb_at(1, 1), Some((255, 255, 255)));
     }
 
-    /// Only text darker than what's behind it takes the other coverage, whatever its colour.
+    /// Text on a light surface takes the other coverage, and on a dark one it's left alone.
     #[test]
-    fn dark_text_on_light_has_coverage_of_its_own() {
+    fn text_on_light_has_coverage_of_its_own() {
         static HALF: [u8; 256] = {
             let mut t = [0; 256];
             let mut i = 0;
@@ -385,7 +396,10 @@ mod tests {
         };
         for other in [OnLight::Curve(&HALF), OnLight::Own(vec![100])] {
             assert_eq!(drawn(255, 0, other.clone()), 155, "dark on light");
-            assert_eq!(drawn(0, 255, other), 200, "light on dark");
+            assert_eq!(drawn(0, 255, other.clone()), 200, "light on black");
+            assert_eq!(drawn(0x1C, 255, other.clone()), drawn(0x1C, 255, OnLight::Same), "light on Prism's dark pages");
+            let button = drawn(120, 255, other.clone());
+            assert!(button < drawn(120, 255, OnLight::Same) && button > 120 + 135 * 100 / 255, "between the two on a mid-tone button: {button}");
         }
         assert_eq!(drawn(255, 0, OnLight::Same), 55, "a rasteriser with nothing to put right");
     }
