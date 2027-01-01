@@ -11,6 +11,7 @@ pub mod import;
 pub mod image;
 pub mod naming;
 pub mod render;
+pub mod report;
 pub mod settings;
 pub mod snap;
 pub mod steady;
