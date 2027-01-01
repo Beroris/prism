@@ -12,7 +12,7 @@ use objc2_core_foundation::{CFArray, CFAttributedString, CFData, CFRetained, kCF
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
 use objc2_core_text::{CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontUIFontType, CTLine};
 use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber, NSString};
-use prism_core::render::{TextMask, TextRaster};
+use prism_core::render::{OnLight, TextMask, TextRaster};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -177,22 +177,29 @@ impl CoreText {
         }
         // A little slack: italic overhangs and antialiasing can spill a pixel past the box.
         let (bw, bh) = (w + 4, h + 2);
-        let mut data = vec![0u8; bw as usize * bh as usize];
         let font = self.font(px, weight);
         let (line_h, baseline) = Self::line_metrics(&font);
-        {
+        // macOS thickens text as it smooths it, and white text more than black. So it's drawn
+        // both ways, white on black and black on white, and each is used where it belongs.
+        let drawn = |ink: f64, behind: u8| -> Option<Vec<u8>> {
+            let mut data = vec![behind; bw as usize * bh as usize];
             let gray = CGColorSpace::new_device_gray()?;
-            // One byte a pixel and no alpha: what's drawn is the coverage itself.
+            // One byte a pixel and no alpha: what's drawn is the coverage itself, or its opposite.
             let context = unsafe { CGBitmapContextCreate(data.as_mut_ptr().cast(), bw as usize, bh as usize, 8, bw as usize, Some(&gray), 0) }?;
-            CGContext::set_gray_fill_color(Some(&context), 1.0, 1.0);
+            CGContext::set_gray_fill_color(Some(&context), ink, 1.0);
             for (i, line) in Self::lines(&font, text).iter().enumerate() {
                 // The context's y runs up from the bottom row; lines run down from the top.
                 let from_top = i as f64 * line_h as f64 + baseline;
                 CGContext::set_text_position(Some(&context), 1.0, bh as f64 - from_top);
                 unsafe { line.draw(&context) };
             }
-        }
-        Some(TextMask { w: bw as u32, h: bh as u32, data })
+            drop(context);
+            Some(data)
+        };
+        let data = drawn(1.0, 0)?;
+        let mut dark = drawn(0.0, 255)?;
+        dark.iter_mut().for_each(|a| *a = 255 - *a);
+        Some(TextMask { w: bw as u32, h: bh as u32, data, on_light: OnLight::Own(dark) })
     }
 
     /// Cached render, for labels redrawn every frame.
@@ -229,7 +236,7 @@ impl prism_overlay::Text for CoreText {
 
 impl TextRaster for CoreText {
     fn raster(&self, text: &str, px: f32, bold: bool) -> Option<TextMask> {
-        self.mask(text, px, bold).map(|m| TextMask { w: m.w, h: m.h, data: m.data.clone() })
+        self.mask(text, px, bold).map(|m| (*m).clone())
     }
 }
 
@@ -277,6 +284,17 @@ mod tests {
         let last = rows.iter().rposition(|n| *n > 0).unwrap();
         assert!(first < rows.len() - 1 - last + 4, "more room below the letters (the descent) than above: {first} above, {} below", rows.len() - 1 - last);
         assert!(t.raster("", 20.0, false).is_none());
+    }
+
+    /// macOS thickens white text more than black, so dark text has lighter coverage of its own.
+    #[test]
+    fn dark_text_isnt_as_thick_as_white() {
+        let m = CoreText::new().mask_weight("Get started", 13.0, 500).unwrap();
+        let OnLight::Own(dark) = &m.on_light else { panic!("dark text has no coverage of its own") };
+        assert_eq!(dark.len(), m.data.len());
+        let ink = |data: &[u8]| data.iter().map(|a| *a as u32).sum::<u32>() / 255;
+        let (white, black) = (ink(&m.data), ink(dark));
+        assert!(black > white / 2 && black <= white, "{black} for dark text, {white} for white");
     }
 
     #[test]

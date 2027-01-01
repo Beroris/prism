@@ -4,7 +4,7 @@
 //! Geist, the interface typeface, is built into the program and handed to fontconfig for this
 //! process only: nothing is installed. If that fails, the desktop's own interface font is used.
 
-use prism_core::render::{TextMask, TextRaster};
+use prism_core::render::{OnLight, TextMask, TextRaster};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -166,7 +166,7 @@ impl PangoText {
         for row in rows.chunks(stride).take(bh as usize) {
             data.extend_from_slice(&row[..bw as usize]);
         }
-        Some(TextMask { w: bw as u32, h: bh as u32, data })
+        Some(TextMask { w: bw as u32, h: bh as u32, data, on_light: OnLight::Same })
     }
 
     /// Cached render, for labels redrawn every frame.
@@ -212,7 +212,7 @@ impl prism_overlay::Text for PangoText {
 
 impl TextRaster for PangoText {
     fn raster(&self, text: &str, px: f32, bold: bool) -> Option<TextMask> {
-        self.mask(text, px, bold).map(|m| TextMask { w: m.w, h: m.h, data: m.data.clone() })
+        self.mask(text, px, bold).map(|m| (*m).clone())
     }
 }
 

@@ -1,7 +1,7 @@
 //! What the tests here draw text with.
 
 use crate::Text;
-use prism_core::render::{TextMask, TextRaster};
+use prism_core::render::{OnLight, TextMask, TextRaster};
 use std::rc::Rc;
 
 /// Text as solid blocks, half as wide as they're high: enough to see whether text is where it
@@ -11,7 +11,7 @@ pub struct Blocks;
 impl TextRaster for Blocks {
     fn raster(&self, text: &str, px: f32, bold: bool) -> Option<TextMask> {
         let (w, h) = self.measure(text, px, bold);
-        (w > 0 && h > 0).then(|| TextMask { w: w as _, h: h as _, data: vec![0xFF; w as usize * h as usize] })
+        (w > 0 && h > 0).then(|| TextMask { w: w as _, h: h as _, data: vec![0xFF; w as usize * h as usize], on_light: OnLight::Same })
     }
 }
 
