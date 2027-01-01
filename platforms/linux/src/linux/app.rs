@@ -66,8 +66,11 @@ struct App {
     settings: Settings,
     path: PathBuf,
     mtime: Option<SystemTime>,
-    /// False when the file on disk didn't parse: we never overwrite what the user wrote.
+    /// False when the file on disk didn't parse or couldn't be read: we never overwrite what the
+    /// user wrote.
     writable: bool,
+    /// The file is there but couldn't be read, so it's tried again until it can be.
+    unread: bool,
     main_loop: glib::MainLoop,
     shortcuts: Rc<Shortcuts>,
     tray: Option<tray::Tray>,
@@ -161,6 +164,9 @@ pub enum Saved {
     /// The file on disk has an error in it, so it's left as the user wrote it. The change works
     /// until Prism quits.
     FileHasError,
+    /// The file on disk couldn't be read, so it's left alone. The change works until the file can
+    /// be read, or Prism quits.
+    CouldNotRead,
     /// The file couldn't be written: the disk is full, the folder is read-only, or the like.
     /// The file is as it was, and the change works until Prism quits.
     CouldNotWrite,
@@ -171,16 +177,20 @@ impl Saved {
         match self {
             Saved::Yes => "yes",
             Saved::FileHasError => "file_has_error",
+            Saved::CouldNotRead => "could_not_read",
             Saved::CouldNotWrite => "could_not_write",
         }
     }
 }
 
+/// How often a settings file that couldn't be read is tried again.
+const UNREAD_EVERY: Duration = Duration::from_secs(3);
+
 impl App {
     /// Write the settings file, all of it or none of it.
     fn save_settings(&mut self) -> Saved {
         if !self.writable {
-            return Saved::FileHasError;
+            return if self.unread { Saved::CouldNotRead } else { Saved::FileHasError };
         }
         match util::write_atomic(&self.path, self.settings.to_json().as_bytes()) {
             Ok(()) => {
@@ -215,24 +225,46 @@ impl App {
     /// Pick up edits made to the settings file since we last read it.
     fn reload_if_changed(&mut self) {
         let now = mtime(&self.path);
-        if now == self.mtime {
+        if now == self.mtime && !self.unread {
             return;
         }
         self.mtime = now;
-        let text = std::fs::read_to_string(&self.path).ok();
-        match Settings::load(text.as_deref()) {
+        let was_unread = std::mem::take(&mut self.unread);
+        match Settings::read(&self.path, if was_unread { 1 } else { 4 }, Settings::load) {
             Loaded::Ok(s) => {
                 self.settings = s;
                 self.writable = true;
                 let _ = self.register_hotkeys();
                 self.refresh_tray();
             }
-            Loaded::Missing(_) => {}
+            // Deleted since: there's nothing of the user's left to overwrite.
+            Loaded::Missing(_) => self.writable = true,
             Loaded::Invalid(_, err) => {
                 self.writable = false;
                 notify::show("Settings file has an error", &err, None, notify::Click::Open(self.path.clone()), true);
             }
+            Loaded::Unreadable(_, err) => {
+                self.writable = false;
+                self.unread = true;
+                if !was_unread {
+                    self.say_unread("Keeping the settings in use until it can be read.", &err);
+                }
+            }
         }
+    }
+
+    /// Say that the settings file couldn't be read, and keep trying it.
+    fn say_unread(&self, meanwhile: &str, why: &str) {
+        notify::show("Couldn't read your settings file", &format!("{meanwhile} {why}"), None, notify::Click::Reveal(self.path.clone()), true);
+        glib::timeout_add_local(UNREAD_EVERY, || {
+            let unread = with(|a| {
+                if a.unread {
+                    a.reload_if_changed();
+                }
+                a.unread
+            });
+            if unread == Some(true) { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+        });
     }
 
     /// Register all shortcuts; returns the ones that failed, by their place in `hotkey::IDS`.
@@ -335,11 +367,15 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
     // Before anything else is asked of a portal: it's how the desktop learns this is Prism.
     hotkey::register_with_portals();
     let path = util::settings_path();
-    let text = std::fs::read_to_string(&path).ok();
-    let (settings, first_run, writable, load_error) = match Settings::load(text.as_deref()) {
+    let mut unread = None;
+    let (settings, first_run, writable, load_error) = match Settings::read(&path, 10, Settings::load) {
         Loaded::Ok(s) => (s, false, true, None),
         Loaded::Missing(_) => (first_settings(), true, true, None),
         Loaded::Invalid(_, e) => (first_settings(), false, false, Some(e)),
+        Loaded::Unreadable(_, e) => {
+            unread = Some(e);
+            (first_settings(), false, false, None)
+        }
     };
     let shortcuts = Rc::new(Shortcuts::new(
         |slot| on_main(move || run_soon(SHORTCUT_COMMANDS[slot])),
@@ -349,7 +385,7 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
             });
         },
     ));
-    let mut app = App { settings, path: path.clone(), mtime: mtime(&path), writable, main_loop: main_loop.clone(), shortcuts, tray: None };
+    let mut app = App { settings, path: path.clone(), mtime: mtime(&path), writable, unread: unread.is_some(), main_loop: main_loop.clone(), shortcuts, tray: None };
     if first_run {
         app.save_quietly();
     }
@@ -358,10 +394,14 @@ pub fn start(listener: std::os::unix::net::UnixListener, first_command: Option<C
     let failures = app.register_hotkeys();
     // Someone new gets the welcome. A command from a launcher runs instead, and the welcome
     // waits for the next ordinary start.
-    let welcome = !app.settings.onboarded && first_command.is_none();
+    // And not for someone whose settings are there but couldn't be made out: they've seen it.
+    let welcome = writable && !app.settings.onboarded && first_command.is_none();
     APP.with(|a| *a.borrow_mut() = Some(app));
     let _ = background;
 
+    if let Some(e) = unread {
+        with(|a| a.say_unread("Using defaults until it can be read.", &e));
+    }
     if let Some(e) = load_error {
         notify::show("Settings file has an error", &format!("Using defaults until it's fixed. {e}"), None, notify::Click::Open(path), true);
     }
@@ -493,8 +533,8 @@ fn status() -> serde_json::Value {
 /// The settings as they are now, with [`status`], on one line.
 fn snapshot() -> String {
     with(|a| a.reload_if_changed());
-    let settings = with(|a| serde_json::to_value(&a.settings).unwrap_or_default()).unwrap_or_default();
-    serde_json::json!({ "settings": settings, "status": status(), "path": util::settings_path().display().to_string() }).to_string()
+    let (settings, from_file) = with(|a| (serde_json::to_value(&a.settings).unwrap_or_default(), a.writable)).unwrap_or_default();
+    serde_json::json!({ "settings": settings, "from_file": from_file, "status": status(), "path": util::settings_path().display().to_string() }).to_string()
 }
 
 /// Take the settings as Settings has them now. What only a capture changes (the last tool,

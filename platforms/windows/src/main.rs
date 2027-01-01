@@ -30,6 +30,7 @@ mod toast;
 mod tray;
 mod update;
 mod util;
+mod windows_files;
 
 use app::{COPYDATA_TAG, Command, MAIN_CLASS};
 // The drawing kit the overlay is drawn with, which Settings and the popups draw with too.
@@ -46,7 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 fn main() {
-    // First, so that whatever goes wrong from here on is written down.
+    // Before anything has Windows load a DLL.
+    windows_files::only_system_dlls();
+    // Next, so that whatever goes wrong from here on is written down.
     crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
 

@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=res/app.rc");
     println!("cargo:rerun-if-changed=res/app.manifest");
     println!("cargo:rerun-if-changed=res/app.ico");
@@ -15,5 +16,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // Take every DLL the program names from Windows' own folder. See `src/windows_files.rs`.
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     }
 }

@@ -1996,7 +1996,8 @@ fn where_desc(i: usize) -> String {
 
 /// What the next file will be called.
 fn example_name(s: &State) -> String {
-    let pattern = if s.settings.file_name.trim().is_empty() { Settings::default().file_name } else { s.settings.file_name.clone() };
+    let pattern = shown_value(s, Field::FileName);
+    let pattern = if pattern.trim().is_empty() { Settings::default().file_name } else { pattern };
     format!("{}.png", naming::format_name(&pattern, crate::util::now_stamp(), 1920, 1080))
 }
 
@@ -2917,12 +2918,14 @@ fn commit(s: &mut State, change: impl Fn(&mut Settings)) -> Applied {
     match applied.saved {
         Saved::Yes => show_saved(s, "Saved", false),
         Saved::FileHasError => show_saved(s, NOT_SAVED_FILE_ERROR, true),
+        Saved::CouldNotRead => show_saved(s, NOT_SAVED_NO_READ, true),
         Saved::CouldNotWrite => show_saved(s, NOT_SAVED_NO_WRITE, true),
     }
     applied
 }
 
 const NOT_SAVED_FILE_ERROR: &str = "Not saved: the settings file has an error";
+const NOT_SAVED_NO_READ: &str = "Not saved: couldn't read the settings file";
 const NOT_SAVED_NO_WRITE: &str = "Not saved: couldn't write the settings file";
 const NOT_CHANGED_AUTOSTART: &str = "Not changed: Windows wouldn't allow it";
 
@@ -3201,6 +3204,11 @@ fn field_value(s: &State, field: Field) -> String {
     }
 }
 
+/// What a field shows: what's being typed in it, or else its setting.
+fn shown_value(s: &State, field: Field) -> String {
+    if s.editing == Some(field) { edit_text(s.edit) } else { field_value(s, field) }
+}
+
 fn field_ctl(field: Field) -> Ctl {
     match field {
         Field::Folder => Ctl::Folder,
@@ -3315,6 +3323,8 @@ fn set_field(s: &mut State, field: Field, text: String) {
             }
         }
         Field::FileName => {
+            // Left empty it means the usual name, as the hint in the box says.
+            let text = if text.trim().is_empty() { Settings::default().file_name } else { text };
             if text != s.settings.file_name {
                 commit(s, |settings| settings.file_name = text.clone());
             }
@@ -3763,7 +3773,7 @@ fn control_nodes(s: &State, out: &mut Spoken, c: &Control, row: Option<&Row>, at
             if *field == Field::FileName {
                 help = format!("{help} The next one would be {}.", example_name(s));
             }
-            out.act(Node::new(node_id(ctl, 0), Role::Edit, label, rect).value(field_value(s, *field)).help(help).offscreen(off), ctl, 0);
+            out.act(Node::new(node_id(ctl, 0), Role::Edit, label, rect).value(shown_value(s, *field)).help(help).offscreen(off), ctl, 0);
         }
     }
 }
@@ -4572,8 +4582,8 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
                 if HWND(lparam.0 as *mut _) == s.edit && code == EN_CHANGE && s.editing.is_some() {
                     SetTimer(Some(hwnd), TEXT_TIMER, TEXT_SAVE_DELAY_MS, None);
                     if s.editing == Some(Field::FileName) {
-                        // The example under it follows the typing.
-                        s.settings.file_name = edit_text(s.edit);
+                        // The example under it follows the typing. The setting doesn't, until
+                        // it's saved: that's how `set_field` knows there's something to save.
                         s.invalidate();
                     }
                 }
@@ -4892,9 +4902,8 @@ pub fn preview(what: &str, out: &Path) -> i32 {
         },
     };
     let path = crate::util::data_dir().join("settings.json");
-    let text = std::fs::read_to_string(path).ok();
-    let settings = match Settings::load(text.as_deref()) {
-        Loaded::Ok(settings) | Loaded::Missing(settings) | Loaded::Invalid(settings, _) => settings,
+    let settings = match Settings::read(&path, 1, Settings::load) {
+        Loaded::Ok(settings) | Loaded::Missing(settings) | Loaded::Invalid(settings, _) | Loaded::Unreadable(settings, _) => settings,
     };
     let Some(hwnd) = build(settings, true, welcome_page.is_some()) else { return 3 };
     let Some(shared) = shared(hwnd) else { return 3 };
@@ -5201,6 +5210,42 @@ mod tests {
             assert!(ids.contains(&focus), "{what}: the focus is on something that isn't there");
         }
         tree
+    }
+
+    #[test]
+    fn a_typed_file_name_is_a_change_to_save() {
+        let window = Hidden::new(false);
+        let edit = {
+            let mut state = window.state.borrow_mut();
+            let s = &mut *state;
+            let page = (0..TABS.len()).find(|page| {
+                go_page(s, *page);
+                s.control(Ctl::FileName).is_some()
+            });
+            assert!(page.is_some(), "the page with the file name");
+            begin_edit(s, Field::FileName, None);
+            assert_eq!(s.editing, Some(Field::FileName));
+            s.edit
+        };
+        let before = Settings::default().file_name;
+        // With everything selected, typing takes its place. Windows calls the window back for
+        // each letter, so its state is free meanwhile.
+        for letter in "mine".encode_utf16() {
+            unsafe {
+                SendMessageW(edit, WM_CHAR, Some(WPARAM(letter as usize)), Some(LPARAM(1)));
+            }
+        }
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        assert_eq!(edit_text(edit), "mine");
+        assert_eq!(s.settings.file_name, before, "not the setting yet, or there'd be nothing to save");
+        assert_eq!(example_name(s), "mine.png");
+        commit_text(s);
+        assert_eq!(s.settings.file_name, "mine");
+        end_edit(s, true);
+        assert_eq!(s.settings.file_name, "mine");
+        set_field(s, Field::FileName, " ".into());
+        assert_eq!(s.settings.file_name, before, "emptied, it's the usual name again");
     }
 
     #[test]

@@ -119,6 +119,9 @@ struct State {
     /// Whether a running Prism answered. Without one, as when this is started by hand, the
     /// settings file is read and written here.
     resident: bool,
+    /// False if the settings file couldn't be read or made sense of, so these may not be what it
+    /// says.
+    from_file: bool,
     /// The shortcuts that couldn't be taken, by their place in `hotkey::IDS`, with why.
     problems: Vec<(usize, String)>,
 }
@@ -136,14 +139,15 @@ impl State {
         if let Some(v) = ipc::ask("get", WAIT).and_then(|answer| serde_json::from_str::<serde_json::Value>(&answer).ok())
             && let Loaded::Ok(settings) = Settings::load(Some(&v["settings"].to_string()))
         {
-            return State { settings, status: status_from(&v["status"]), resident: true, problems: Vec::new() };
+            return State { settings, status: status_from(&v["status"]), resident: true, from_file: v["from_file"].as_bool().unwrap_or(true), problems: Vec::new() };
         }
-        let settings = match Settings::load(std::fs::read_to_string(util::settings_path()).ok().as_deref()) {
-            Loaded::Ok(settings) => settings,
-            Loaded::Missing(_) | Loaded::Invalid(..) => app::first_settings(),
+        let (settings, from_file) = match Settings::read(&util::settings_path(), 4, Settings::load) {
+            Loaded::Ok(settings) => (settings, true),
+            Loaded::Missing(_) => (app::first_settings(), true),
+            Loaded::Invalid(..) | Loaded::Unreadable(..) => (app::first_settings(), false),
         };
         let status = hotkey::Status { how: "none".to_string(), note: "Prism isn't running, so its shortcuts are off.".to_string(), ..Default::default() };
-        State { settings, status, resident: false, problems: Vec::new() }
+        State { settings, status, resident: false, from_file, problems: Vec::new() }
     }
 }
 
@@ -151,11 +155,11 @@ impl State {
 /// resident's words.
 fn save_alone(settings: &Settings) -> &'static str {
     let path = util::settings_path();
-    // A file with an error in it is left as its owner wrote it.
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && matches!(Settings::load(Some(&text)), Loaded::Invalid(..))
-    {
-        return "file_has_error";
+    // A file with an error in it is left as its owner wrote it, and so is one that can't be read.
+    match Settings::read(&path, 4, Settings::load) {
+        Loaded::Invalid(..) => return "file_has_error",
+        Loaded::Unreadable(..) => return "could_not_read",
+        Loaded::Ok(_) | Loaded::Missing(_) => {}
     }
     let Ok(text) = serde_json::to_string_pretty(settings) else { return "could_not_write" };
     if let Some(folder) = path.parent() {
@@ -223,6 +227,14 @@ impl Ui {
     fn change(&self, edit: impl FnOnce(&mut Settings)) {
         let (json, resident) = {
             let mut state = self.state.borrow_mut();
+            // All the settings are sent, not just this one. If they aren't the file's, and the
+            // file can be read by now, sending them would put defaults over what it says.
+            if !state.from_file {
+                let now = State::read();
+                if now.from_file {
+                    *state = now;
+                }
+            }
             edit(&mut state.settings);
             (serde_json::to_string(&state.settings).unwrap_or_default(), state.resident)
         };
@@ -238,6 +250,7 @@ impl Ui {
         };
         match saved.as_str() {
             "file_has_error" => self.say("Not saved: the settings file has an error"),
+            "could_not_read" => self.say("Not saved: couldn't read the settings file"),
             "could_not_write" => self.say("Not saved: couldn't write the settings file"),
             _ => {}
         }

@@ -74,8 +74,11 @@ struct App {
     settings: Settings,
     path: PathBuf,
     mtime: Option<SystemTime>,
-    /// False when the file on disk didn't parse: we never overwrite what the user wrote.
+    /// False when the file on disk didn't parse or couldn't be read: we never overwrite what the
+    /// user wrote.
     writable: bool,
+    /// The file is there but couldn't be read, so it's tried again until it can be.
+    unread: bool,
 }
 
 thread_local! {
@@ -160,9 +163,27 @@ pub enum Saved {
     /// The file on disk has an error in it, so it's left as the user wrote it. The change works
     /// until Prism quits.
     FileHasError,
+    /// The file on disk couldn't be read, so it's left alone. The change works until the file can
+    /// be read, or Prism quits.
+    CouldNotRead,
     /// The file couldn't be written: the disk is full, the folder is read-only, or the like.
     /// The file is as it was, and the change works until Prism quits.
     CouldNotWrite,
+}
+
+/// How often a settings file that couldn't be read is tried again, in seconds.
+const UNREAD_EVERY: f64 = 3.0;
+
+fn try_unread() {
+    let unread = with(|a| {
+        if a.unread {
+            a.reload_if_changed();
+        }
+        a.unread
+    });
+    if unread == Some(true) {
+        util::after(UNREAD_EVERY, try_unread);
+    }
 }
 
 impl App {
@@ -170,7 +191,7 @@ impl App {
     fn save_settings(&mut self) -> Saved {
         toast::set_position(self.settings.popup_position);
         if !self.writable {
-            return Saved::FileHasError;
+            return if self.unread { Saved::CouldNotRead } else { Saved::FileHasError };
         }
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -208,12 +229,12 @@ impl App {
     /// Pick up edits made to the settings file since we last read it.
     fn reload_if_changed(&mut self) {
         let now = mtime(&self.path);
-        if now == self.mtime {
+        if now == self.mtime && !self.unread {
             return;
         }
         self.mtime = now;
-        let text = std::fs::read_to_string(&self.path).ok();
-        match load_settings(text.as_deref()) {
+        let was_unread = std::mem::take(&mut self.unread);
+        match Settings::read(&self.path, if was_unread { 1 } else { 4 }, load_settings) {
             Loaded::Ok(s) => {
                 self.settings = s;
                 toast::set_position(self.settings.popup_position);
@@ -221,12 +242,26 @@ impl App {
                 let _ = self.register_hotkeys();
                 menubar::refresh(&self.settings);
             }
-            Loaded::Missing(_) => {}
+            // Deleted since: there's nothing of the user's left to overwrite.
+            Loaded::Missing(_) => self.writable = true,
             Loaded::Invalid(_, err) => {
                 self.writable = false;
                 toast::show("Settings file has an error", &err, None, None, toast::Click::Open(self.path.clone()));
             }
+            Loaded::Unreadable(_, err) => {
+                self.writable = false;
+                self.unread = true;
+                if !was_unread {
+                    self.say_unread("Keeping the settings in use until it can be read.", &err);
+                }
+            }
         }
+    }
+
+    /// Say that the settings file couldn't be read, and keep trying it.
+    fn say_unread(&self, meanwhile: &str, why: &str) {
+        toast::show("Couldn\u{2019}t read your settings file", &format!("{meanwhile} {why}"), None, None, toast::Click::Reveal(self.path.clone()));
+        util::after(UNREAD_EVERY, try_unread);
     }
 
     /// Register all shortcuts; returns the ones that failed, as (id, message). Does nothing
@@ -327,13 +362,17 @@ fn on_hotkey(id: u32) {
 /// ready.
 pub fn start(first_command: Option<Command>, background: bool) {
     let path = util::data_dir().join("settings.json");
-    let text = std::fs::read_to_string(&path).ok();
-    let (settings, first_run, writable, load_error) = match load_settings(text.as_deref()) {
+    let mut unread = None;
+    let (settings, first_run, writable, load_error) = match Settings::read(&path, 10, load_settings) {
         Loaded::Ok(s) => (s, false, true, None),
         Loaded::Missing(s) => (s, true, true, None),
         Loaded::Invalid(s, e) => (s, false, false, Some(e)),
+        Loaded::Unreadable(_, e) => {
+            unread = Some(e);
+            (mac_defaults(), false, false, None)
+        }
     };
-    let mut app = App { settings, path: path.clone(), mtime: mtime(&path), writable };
+    let mut app = App { settings, path: path.clone(), mtime: mtime(&path), writable, unread: unread.is_some() };
     toast::set_position(app.settings.popup_position);
     if first_run {
         app.save_quietly();
@@ -343,9 +382,13 @@ pub fn start(first_command: Option<Command>, background: bool) {
     let failures: Vec<String> = app.register_hotkeys().into_iter().map(|(_, message)| message).collect();
     // Someone new gets the welcome. A command from a launcher runs instead, and the welcome
     // waits for the next ordinary start.
-    let welcome = !app.settings.onboarded && first_command.is_none() && !background;
+    // And not for someone whose settings are there but couldn't be made out: they've seen it.
+    let welcome = writable && !app.settings.onboarded && first_command.is_none() && !background;
     APP.with(|a| *a.borrow_mut() = Some(app));
 
+    if let Some(e) = unread {
+        with(|a| a.say_unread("Using defaults until it can be read.", &e));
+    }
     if let Some(e) = load_error {
         toast::show("Settings file has an error", &format!("Using defaults until it\u{2019}s fixed. {e}"), None, None, toast::Click::Open(path));
     }

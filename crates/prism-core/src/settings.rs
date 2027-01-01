@@ -360,6 +360,10 @@ pub enum Loaded {
     /// The file didn't parse. Defaults are used and the file is left alone so nothing the user
     /// wrote is lost; the host should not overwrite it.
     Invalid(Settings, String),
+    /// There's a file, but it couldn't be read: another program has it locked, or this user may
+    /// not open it. Nothing is known of what it says, so the host should not overwrite it, and
+    /// should try again. Only [`Settings::read`] gives this.
+    Unreadable(Settings, String),
 }
 
 impl Settings {
@@ -391,6 +395,26 @@ impl Settings {
                 Loaded::Ok(s)
             }
             Err(e) => Loaded::Invalid(Settings::default(), e.to_string()),
+        }
+    }
+
+    /// Read and load the settings file, with `load` making sense of its text. Only a file that
+    /// isn't there is [`Loaded::Missing`]. One that can't be read is tried `tries` times, a
+    /// twentieth of a second apart, as a lock is often let go of at once.
+    pub fn read(path: &std::path::Path, tries: u32, load: impl Fn(Option<&str>) -> Loaded) -> Loaded {
+        let mut tried = 1;
+        let bytes = loop {
+            match std::fs::read(path) {
+                Ok(bytes) => break bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return load(None),
+                Err(e) if tried >= tries => return Loaded::Unreadable(Settings::default(), e.to_string()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+            tried += 1;
+        };
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => load(Some(text)),
+            Err(_) => Loaded::Invalid(Settings::default(), "It isn't saved as UTF-8 text.".to_string()),
         }
     }
 
@@ -445,6 +469,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_that_is_not_there_is_missing() {
+        let dir = std::env::temp_dir().join(format!("prism-settings-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Missing(_)));
+        std::fs::write(&file, r#"{"file_name": "mine"}"#).unwrap();
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Ok(s) if s.file_name == "mine"));
+        // As Windows PowerShell's `>` writes it.
+        let utf16: Vec<u8> = [0xFEFF].into_iter().chain(r#"{"file_name": "mine"}"#.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, utf16).unwrap();
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Invalid(..)));
+        std::fs::write(&file, "").unwrap();
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Invalid(..)));
+        // A folder is there and can't be read as a file, which stands in for any other refusal.
+        assert!(matches!(Settings::read(&dir, 2, Settings::load), Loaded::Unreadable(..)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn missing_and_round_trip() {

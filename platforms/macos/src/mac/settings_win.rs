@@ -426,6 +426,7 @@ impl Controller {
         let says = match applied.saved {
             Saved::Yes => "",
             Saved::FileHasError => "Not saved: the settings file has an error",
+            Saved::CouldNotRead => "Not saved: couldn\u{2019}t read the settings file",
             Saved::CouldNotWrite => "Not saved: couldn\u{2019}t write the settings file",
         };
         if let Some(status) = self.ivars().status.borrow().as_ref() {

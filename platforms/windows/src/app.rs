@@ -50,6 +50,9 @@ const WIN_SLOTS: [i32; 2] = [HK_SNIP, HK_SEARCH];
 const TRAY_CLICK_TIMER: usize = 10;
 /// Registers Print Screen again a few times after it's taken: see `App::hold_print_screen`.
 const PRINT_SCREEN_TIMER: usize = 13;
+/// Tries a settings file that couldn't be read again, until it can be.
+const UNREAD_TIMER: usize = 14;
+const UNREAD_EVERY_MS: u32 = 3000;
 const PRINT_SCREEN_EVERY_MS: u32 = 400;
 const PRINT_SCREEN_TIMES: u32 = 5;
 
@@ -105,8 +108,11 @@ struct App {
     settings: Settings,
     path: PathBuf,
     mtime: Option<SystemTime>,
-    /// False when the file on disk didn't parse: we never overwrite what the user wrote.
+    /// False when the file on disk didn't parse or couldn't be read: we never overwrite what the
+    /// user wrote.
     writable: bool,
+    /// The file is there but couldn't be read, so it's tried again until it can be.
+    unread: bool,
     taskbar_created: u32,
 }
 
@@ -151,6 +157,9 @@ pub enum Saved {
     /// The file on disk has an error in it, so it's left as the user wrote it. The change works
     /// until Prism quits.
     FileHasError,
+    /// The file on disk couldn't be read, so it's left alone. The change works until the file can
+    /// be read, or Prism quits.
+    CouldNotRead,
     /// The file couldn't be written: the disk is full, the folder is read-only, or the like.
     /// The file is as it was, and the change works until Prism quits.
     CouldNotWrite,
@@ -161,7 +170,7 @@ impl App {
     fn save_settings(&mut self) -> Saved {
         toast::set_position(self.settings.popup_position);
         if !self.writable {
-            return Saved::FileHasError;
+            return if self.unread { Saved::CouldNotRead } else { Saved::FileHasError };
         }
         match crate::util::write_atomic(&self.path, self.settings.to_json().as_bytes()) {
             Ok(()) => {
@@ -196,24 +205,40 @@ impl App {
     /// Pick up edits made to the settings file since we last read it.
     fn reload_if_changed(&mut self) {
         let now = mtime(&self.path);
-        if now == self.mtime {
+        if now == self.mtime && !self.unread {
             return;
         }
         self.mtime = now;
-        let text = std::fs::read_to_string(&self.path).ok();
-        match Settings::load(text.as_deref()) {
+        let was_unread = std::mem::take(&mut self.unread);
+        match Settings::read(&self.path, if was_unread { 1 } else { 4 }, Settings::load) {
             Loaded::Ok(s) => {
                 self.settings = s;
                 toast::set_position(self.settings.popup_position);
                 self.writable = true;
                 let _ = self.register_hotkeys();
             }
-            Loaded::Missing(_) => {}
+            // Deleted since: there's nothing of the user's left to overwrite.
+            Loaded::Missing(_) => self.writable = true,
             Loaded::Invalid(_, err) => {
                 self.writable = false;
                 toast::show("Settings file has an error", &err, None, None, toast::Click::Open(self.path.clone()));
             }
+            Loaded::Unreadable(_, err) => {
+                self.writable = false;
+                self.unread = true;
+                if !was_unread {
+                    self.say_unread("Keeping the settings in use until it can be read.", &err);
+                }
+            }
         }
+    }
+
+    /// Say that the settings file couldn't be read, and keep trying it.
+    fn say_unread(&self, meanwhile: &str, why: &str) {
+        unsafe {
+            SetTimer(Some(self.hwnd), UNREAD_TIMER, UNREAD_EVERY_MS, None);
+        }
+        toast::show("Couldn't read your settings file", &format!("{meanwhile} {why}"), None, None, toast::Click::Reveal(self.path.clone()));
     }
 
     /// Register all hotkeys; returns the ones that failed, as (id, message). Does nothing while
@@ -447,14 +472,18 @@ pub fn create_window() -> Option<HWND> {
 /// Set up state, tray and hotkeys. `first_command` runs once everything is ready.
 pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updated: bool) {
     let path = crate::util::data_dir().join("settings.json");
-    let text = std::fs::read_to_string(&path).ok();
-    let (settings, first_run, writable, load_error) = match Settings::load(text.as_deref()) {
+    let mut unread = None;
+    let (settings, first_run, writable, load_error) = match Settings::read(&path, 10, Settings::load) {
         Loaded::Ok(s) => (s, false, true, None),
         Loaded::Missing(s) => (s, true, true, None),
         Loaded::Invalid(s, e) => (s, false, false, Some(e)),
+        Loaded::Unreadable(s, e) => {
+            unread = Some(e);
+            (s, false, false, None)
+        }
     };
     let taskbar_created = unsafe { RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())) };
-    let mut app = App { hwnd, settings, path: path.clone(), mtime: mtime(&path), writable, taskbar_created };
+    let mut app = App { hwnd, settings, path: path.clone(), mtime: mtime(&path), writable, unread: unread.is_some(), taskbar_created };
     toast::set_position(app.settings.popup_position);
     if first_run {
         app.save_quietly();
@@ -464,7 +493,8 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     let prompted = app.settings.printscreen_prompted;
     // Someone new gets the welcome, which asks which keys open Prism. A command from a launcher
     // runs instead, and the welcome, with its question, waits for the next ordinary start.
-    let new_here = !app.settings.onboarded;
+    // Neither is for someone whose settings are there but couldn't be made out: they've answered.
+    let new_here = writable && !app.settings.onboarded;
     let welcome = new_here && first_command.is_none();
     // Taken again on every start, as Windows updates sometimes reset the Print Screen setting.
     // And a key that was turned off without Windows being put back as it was: tried again on
@@ -473,6 +503,9 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     let takes_any = WindowsKey::ALL.into_iter().any(|key| app.settings.takes(key));
     APP.with(|a| *a.borrow_mut() = Some(app));
 
+    if let Some(e) = unread {
+        with(|a| a.say_unread("Using defaults until it can be read.", &e));
+    }
     if let Some(e) = load_error {
         toast::show("Settings file has an error", &format!("Using defaults until it's fixed. {e}"), None, None, toast::Click::Open(path));
     }
@@ -489,7 +522,7 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
                 a.save_quietly();
             });
         }
-    } else if !new_here && !takes_any && !prompted && system::snipping_owns_printscreen() {
+    } else if writable && !new_here && !takes_any && !prompted && system::snipping_owns_printscreen() {
         with(|a| {
             a.settings.printscreen_prompted = true;
             a.save_quietly();
@@ -774,7 +807,7 @@ fn capture_now(rect: IRect, s: &Settings) {
 /// Results from worker threads.
 enum Job {
     /// The capture ready for the clipboard. None if there wasn't the memory for it.
-    CopyReady { picture: Option<clipboard::Picture>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
+    CopyReady { img: Image, picture: Option<clipboard::Picture>, thumb: Image, near: Option<IRect>, saved: Option<Result<Kept, String>> },
     /// Saved, or not: then the capture comes back with the reason, so it can still be saved
     /// somewhere else rather than being lost.
     Saved { result: Result<Kept, (String, Image)>, thumb: Image, near: Option<IRect> },
@@ -961,7 +994,6 @@ fn copy_job(main: SendHwnd, img: Image, save: bool, dir: PathBuf, pattern: Strin
             (png, thumb, picture)
         });
         let size = (img.w, img.h);
-        drop(img);
         let picture = match (&png, picture) {
             (Ok(png), Some(picture)) => Some(picture.with_png(png)),
             (_, picture) => picture,
@@ -970,7 +1002,7 @@ fn copy_job(main: SendHwnd, img: Image, save: bool, dir: PathBuf, pattern: Strin
             Ok(png) => save_or_keep(png, size, &Err((dir.clone(), pattern)), || spare_dirs(&dir)),
             Err(e) => Err(e.clone()),
         });
-        Job::CopyReady { picture, thumb, near, saved }
+        Job::CopyReady { img, picture, thumb, near, saved }
     });
 }
 
@@ -987,14 +1019,40 @@ fn saved_elsewhere(title: &str, why: &str, path: PathBuf, thumb: &Image, near: O
     toast::show_for(title, &format!("{why} It's in {folder} instead."), Some(thumb), near, toast::Click::Reveal(path), toast::ATTENTION_MS);
 }
 
+/// What to do about a capture the clipboard wouldn't take.
+#[derive(Debug, PartialEq)]
+enum NotCopied {
+    /// It's nowhere else: hold on to it and offer to save it.
+    Offer { title: &'static str, body: String },
+    /// It was saved as well, so say where.
+    Kept { path: PathBuf, body: String },
+}
+
+fn not_copied(why: &str, saved: Option<Result<Kept, String>>) -> NotCopied {
+    match saved {
+        None => NotCopied::Offer { title: "Couldn't copy \u{00B7} click to save it instead", body: why.to_string() },
+        Some(Err(e)) => NotCopied::Offer { title: "Couldn't copy or save \u{00B7} click to choose where", body: e },
+        Some(Ok(Kept { path, instead_of })) => {
+            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let body = format!("{} It's in {folder}.", instead_of.as_deref().unwrap_or(why));
+            NotCopied::Kept { path, body }
+        }
+    }
+}
+
 fn job_done(job: Job) {
     let Some(hwnd) = with(|a| a.hwnd) else { return };
     match job {
-        Job::CopyReady { picture, thumb, near, saved } => {
-            let why = if picture.is_some() { "Another app is holding the clipboard. Try again." } else { "There isn't enough memory for the picture. Close something and try again." };
+        Job::CopyReady { img, picture, thumb, near, saved } => {
+            let why = if picture.is_some() { "Another app is holding the clipboard." } else { "There isn't enough memory to copy the picture." };
             let ok = picture.is_some_and(|picture| clipboard::set_image(hwnd, picture));
             match (ok, saved) {
-                (false, _) => toast::show("Couldn't copy", why, Some(&thumb), near, toast::Click::None),
+                (false, saved) => match not_copied(why, saved) {
+                    NotCopied::Offer { title, body } => offer_to_save_elsewhere(title, &body, std::rc::Rc::new(img), near),
+                    NotCopied::Kept { path, body } => {
+                        toast::show_for("Saved, but not copied \u{00B7} click to show", &body, Some(&thumb), near, toast::Click::Reveal(path), toast::ATTENTION_MS);
+                    }
+                },
                 (true, Some(Ok(Kept { path, instead_of: None }))) => {
                     notify("Copied and saved · click to show", &file_label(&path), Some(&thumb), near, toast::Click::Reveal(path))
                 }
@@ -1144,6 +1202,16 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let _ = KillTimer(Some(hwnd), PRINT_SCREEN_TIMER);
                 }
                 with(|a| a.hold_print_screen());
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == UNREAD_TIMER => {
+                let unread = with(|a| {
+                    a.reload_if_changed();
+                    a.unread
+                });
+                if unread != Some(true) {
+                    let _ = KillTimer(Some(hwnd), UNREAD_TIMER);
+                }
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TRAY_CLICK_TIMER => {
@@ -1298,7 +1366,51 @@ mod tests {
     }
 
     fn app(path: PathBuf, settings: Settings) -> App {
-        App { hwnd: HWND::default(), settings, path, mtime: None, writable: true, taskbar_created: 0 }
+        App { hwnd: HWND::default(), settings, path, mtime: None, writable: true, unread: false, taskbar_created: 0 }
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_left_alone_until_it_can_be() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Folder::new("unread");
+        let path = dir.0.join("settings.json");
+        let theirs = Settings { file_name: "theirs".into(), ..Settings::default() }.to_json();
+        std::fs::write(&path, &theirs).unwrap();
+        let mut a = app(path.clone(), Settings::default());
+        // Another program has the file, and shares it with nobody.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        a.reload_if_changed();
+        assert!(a.unread && !a.writable);
+        assert_eq!(a.save_settings(), Saved::CouldNotRead);
+        drop(held);
+        // Still not written over, even now that it could be.
+        assert_eq!(a.save_settings(), Saved::CouldNotRead);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        // The file hasn't changed, and is read all the same.
+        a.reload_if_changed();
+        assert!(!a.unread && a.writable);
+        assert_eq!(a.settings.file_name, "theirs");
+        assert_eq!(a.save_settings(), Saved::Yes);
+
+        // Written in another encoding: there, but not to be written over. Gone: free to write.
+        std::fs::write(&path, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
+        a.mtime = None;
+        a.reload_if_changed();
+        assert_eq!(a.save_settings(), Saved::FileHasError);
+        std::fs::remove_file(&path).unwrap();
+        a.reload_if_changed();
+        assert_eq!(a.save_settings(), Saved::Yes);
+        toast::close();
+    }
+
+    #[test]
+    fn a_capture_the_clipboard_will_not_take_is_kept() {
+        let busy = "Another app is holding the clipboard.";
+        assert!(matches!(not_copied(busy, None), NotCopied::Offer { body, .. } if body == busy));
+        assert!(matches!(not_copied(busy, Some(Err("Disk full.".into()))), NotCopied::Offer { body, .. } if body == "Disk full."));
+        let path = PathBuf::from("C:\\Shots\\one.png");
+        let kept = not_copied(busy, Some(Ok(Kept { path: path.clone(), instead_of: None })));
+        assert_eq!(kept, NotCopied::Kept { path, body: format!("{busy} It's in C:\\Shots.") });
     }
 
     #[test]
