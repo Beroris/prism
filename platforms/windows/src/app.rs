@@ -1030,11 +1030,11 @@ enum NotCopied {
 
 fn not_copied(why: &str, saved: Option<Result<Kept, String>>) -> NotCopied {
     match saved {
-        None => NotCopied::Offer { title: "Couldn't copy \u{00B7} click to save it instead", body: why.to_string() },
-        Some(Err(e)) => NotCopied::Offer { title: "Couldn't copy or save \u{00B7} click to choose where", body: e },
+        None => NotCopied::Offer { title: "Couldn't copy \u{00B7} click to save", body: why.to_string() },
+        Some(Err(e)) => NotCopied::Offer { title: "Couldn't copy or save", body: format!("Click to choose where to save it. {e}") },
         Some(Ok(Kept { path, instead_of })) => {
             let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            let body = format!("{} It's in {folder}.", instead_of.as_deref().unwrap_or(why));
+            let body = format!("Click to show it. {} It's in {folder}.", instead_of.as_deref().unwrap_or(why));
             NotCopied::Kept { path, body }
         }
     }
@@ -1050,7 +1050,7 @@ fn job_done(job: Job) {
                 (false, saved) => match not_copied(why, saved) {
                     NotCopied::Offer { title, body } => offer_to_save_elsewhere(title, &body, std::rc::Rc::new(img), near),
                     NotCopied::Kept { path, body } => {
-                        toast::show_for("Saved, but not copied \u{00B7} click to show", &body, Some(&thumb), near, toast::Click::Reveal(path), toast::ATTENTION_MS);
+                        toast::show_for("Saved, but not copied", &body, Some(&thumb), near, toast::Click::Reveal(path), toast::ATTENTION_MS);
                     }
                 },
                 (true, Some(Ok(Kept { path, instead_of: None }))) => {
@@ -1407,10 +1407,10 @@ mod tests {
     fn a_capture_the_clipboard_will_not_take_is_kept() {
         let busy = "Another app is holding the clipboard.";
         assert!(matches!(not_copied(busy, None), NotCopied::Offer { body, .. } if body == busy));
-        assert!(matches!(not_copied(busy, Some(Err("Disk full.".into()))), NotCopied::Offer { body, .. } if body == "Disk full."));
+        assert!(matches!(not_copied(busy, Some(Err("Disk full.".into()))), NotCopied::Offer { body, .. } if body.ends_with("Disk full.")));
         let path = PathBuf::from("C:\\Shots\\one.png");
         let kept = not_copied(busy, Some(Ok(Kept { path: path.clone(), instead_of: None })));
-        assert_eq!(kept, NotCopied::Kept { path, body: format!("{busy} It's in C:\\Shots.") });
+        assert_eq!(kept, NotCopied::Kept { path, body: format!("Click to show it. {busy} It's in C:\\Shots.") });
     }
 
     #[test]

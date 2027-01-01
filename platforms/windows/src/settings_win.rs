@@ -2426,17 +2426,17 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             // Editing, its fill matches the text box laid over it.
             fill_rr(pm, x, y, w, h, radius, if editing { edit_background(&p) } else { p.ink(0.035 + 0.025 * lit) });
             stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), mix(p.line(0.09 + 0.04 * lit), alpha(p.accent, 0.9), focus));
-            if editing && !s.preview {
-                return;
+            // The text box draws its own text, but not in a picture of the window.
+            if !editing || s.preview {
+                let pad = s.px(12.0);
+                let (value, hint) = match field {
+                    Field::Folder => (s.settings.save_dir.clone(), crate::util::default_save_dir().display().to_string()),
+                    Field::FileName => (s.settings.file_name.clone(), Settings::default().file_name),
+                };
+                let (text, color) = if value.is_empty() { (hint, p.muted) } else { (value, p.text) };
+                let text = s.elide(&text, BODY, r.w - 2 * pad);
+                s.draw_text(pm, &text, BODY, r.x + pad, r.y + (r.h - s.line_h(BODY)) / 2, color);
             }
-            let pad = s.px(12.0);
-            let (value, hint) = match field {
-                Field::Folder => (s.settings.save_dir.clone(), crate::util::default_save_dir().display().to_string()),
-                Field::FileName => (s.settings.file_name.clone(), Settings::default().file_name),
-            };
-            let (text, color) = if value.is_empty() { (hint, p.muted) } else { (value, p.text) };
-            let text = s.elide(&text, BODY, r.w - 2 * pad);
-            s.draw_text(pm, &text, BODY, r.x + pad, r.y + (r.h - s.line_h(BODY)) / 2, color);
             if *field == Field::FileName {
                 // What the next file will be called, at the right of the line below.
                 let example = example_name(s);
