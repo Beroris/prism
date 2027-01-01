@@ -1000,6 +1000,8 @@ pub fn open_at(page: Option<usize>) {
         OPEN.with(|open| *open.borrow_mut() = Some(made.clone()));
         made
     });
+    // The page is laid out afresh: what's being typed in it is saved first.
+    controller.finish_typing();
     let was = controller.ivars().page.get();
     controller.show_page(page.unwrap_or(if was == usize::MAX { 0 } else { was }));
     // A menu-bar app is never in front by itself: it has to step forward to show a window.
