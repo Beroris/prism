@@ -229,13 +229,12 @@ impl Ui {
     fn change(&self, edit: impl FnOnce(&mut Settings)) {
         let (json, resident) = {
             let mut state = self.state.borrow_mut();
-            // All the settings are sent, not just this one. If they aren't the file's, and the
-            // file can be read by now, sending them would put defaults over what it says.
-            if !state.from_file {
-                let now = State::read();
-                if now.from_file {
-                    *state = now;
-                }
+            // All the settings are sent, not just this one, so they're read again first. The file
+            // may have been edited since the window opened, or the welcome closed, and sending
+            // what this window remembers would undo that.
+            let now = State::read();
+            if now.from_file || now.resident {
+                *state = now;
             }
             edit(&mut state.settings);
             let mut json = serde_json::to_value(&state.settings).unwrap_or_default();

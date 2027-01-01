@@ -994,6 +994,8 @@ fn finish(done: Finished) {
     // Remember where a capture was taken, for capturing the same region again.
     let region = done.screen_rect.filter(|_| !matches!(done.outcome, Outcome::Cancel | Outcome::Color(_))).map(|r| [r.x, r.y, r.w, r.h]);
     let Some((hwnd, dir, pattern, save_copies)) = with(|a| {
+        // The file may have been edited while the overlay was up.
+        a.reload_if_changed();
         let new_region = region.is_some() && a.settings.last_region != region;
         if a.settings.style != done.style || a.settings.tool != done.tool || new_region {
             a.settings.style = done.style;

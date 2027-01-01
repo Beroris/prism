@@ -3637,7 +3637,7 @@ fn ctl_number(ctl: Ctl) -> i32 {
         Ctl::FileName => 29,
         Ctl::ImportFrom => 30,
         Ctl::Import => 31,
-        Ctl::Report => 32,
+        Ctl::Report => 33,
         Ctl::Recorder(slot) => 40 + slot.min(9) as i32,
         Ctl::Chip(i) => 50 + i.min(9) as i32,
         Ctl::ToolKey(i) => 60 + i.min(39) as i32,
@@ -5094,6 +5094,26 @@ pub fn preview(what: &str, out: &Path) -> i32 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A screen reader knows a control by its number, so two with the same one are the same to it.
+    #[test]
+    fn every_control_has_a_number_of_its_own() {
+        use Ctl::*;
+        let mut all = vec![
+            Tab, Minimize, Close, Back, Next, Autostart, Accent, CheckUpdates, Update, TakeKey(WindowsKey::WinShiftS), TakeKey(WindowsKey::PrintScreen), WinSearch, ResetToolKeys, LiveCapture, Magnifier,
+            Cursor, QuickFinish, AutoTool, StartColor, StartWidth, Smoothing, FinishKey, EnterAction, SaveCopies, Notify, PopupPosition, ToolbarPlace, Folder, Browse, OpenFolder, FileName, ImportFrom, Import,
+            Report,
+        ];
+        all.extend((0..10).map(Recorder));
+        all.extend((0..10).map(Chip));
+        all.extend((0..40).map(ToolKey));
+        let mut seen = std::collections::HashMap::new();
+        for ctl in all {
+            if let Some(other) = seen.insert(ctl_number(ctl), ctl) {
+                panic!("{ctl:?} and {other:?} have the same number");
+            }
+        }
+    }
 
     #[test]
     fn every_shortcut_field_reads_and_writes_its_own_setting() {

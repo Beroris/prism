@@ -334,10 +334,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
             // A folder or a file name still being typed counts, as it does when clicked away from.
-            let window = self.ivars().window.borrow().clone();
-            if let Some(window) = window {
-                window.makeFirstResponder(None);
-            }
+            self.finish_typing();
             // A shortcut that was being recorded is let go of, and Prism's own are taken back.
             app::pause_shortcuts(false);
             // The window is in the middle of closing: it's let go of once that's done.
@@ -615,6 +612,21 @@ impl Controller {
                     .tagged(POPUP_AT, where_desc(1)),
             ],
         );
+    }
+
+    /// Whether the folder or the file name has something typed in it that isn't saved yet.
+    fn typing(&self) -> bool {
+        let state = self.ivars();
+        let held = state.held.borrow();
+        [&state.folder, &state.file_name].iter().zip(held.iter()).any(|(field, held)| field.borrow().as_ref().is_some_and(|field| field.stringValue().to_string() != *held))
+    }
+
+    /// Click away from whatever is being typed in, which saves it if it changed.
+    fn finish_typing(&self) {
+        let window = self.ivars().window.borrow().clone();
+        if let Some(window) = window {
+            window.makeFirstResponder(None);
+        }
     }
 
     /// Lay out page `index` afresh from the settings as they are now, and show it.
@@ -1004,8 +1016,21 @@ pub fn refresh() {
     if let Some(controller) = OPEN.with(|open| open.borrow().clone()) {
         let page = controller.ivars().page.get();
         if page != usize::MAX && !controller.ivars().recorders.borrow().iter().chain(controller.ivars().letters.borrow().iter()).any(|r| r.is_listening()) {
+            // Not while something is being typed, which would be lost. It's looked at again shortly.
+            if controller.typing() {
+                return util::after(1.0, refresh);
+            }
+            // A text box reports what it holds as it's taken away, and that's the old text by then.
+            controller.finish_typing();
             controller.show_page(page);
         }
+    }
+}
+
+/// Save what's being typed in Settings, if it's open.
+pub fn finish_typing() {
+    if let Some(controller) = OPEN.with(|open| open.borrow().clone()) {
+        controller.finish_typing();
     }
 }
 
