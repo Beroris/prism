@@ -93,7 +93,7 @@ fn on_light() -> &'static [u8; 256] {
     TABLE.get_or_init(|| std::array::from_fn(|lifted| ((lifted as f32 / 255.0).powf(GDI_LIFT) * 255.0).round() as u8))
 }
 
-/// The curve of that lift, measured from the 15 levels GDI has between none and all.
+/// The curve of that lift, measured from the 14 levels GDI has between none and all.
 const GDI_LIFT: f32 = 2.31;
 
 /// A piece of text as drawn: the words, their size in pixels, and their weight.

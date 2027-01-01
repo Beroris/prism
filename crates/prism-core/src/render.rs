@@ -245,11 +245,12 @@ fn round_rect(pb: &mut PathBuilder, r: FRect, rad: f32) {
     pb.close();
 }
 
-/// How much of [`OnLight`]'s coverage a pixel takes, of 256: all of it under text darker than
-/// what's behind it, and under lighter text, none on a dark surface and more as it gets lighter,
-/// so white on a mid-tone button isn't too thick either.
+/// How much of [`OnLight`]'s coverage a pixel takes, of 256. None on a dark surface, and more as
+/// it gets lighter, so white on a mid-tone button isn't too thick either. Under text darker than
+/// what's behind it, soon all of it. There's no step anywhere: over a photo it would show.
 fn unthickened(text: u32, behind: u32) -> u32 {
-    if text < behind { 256 } else { (behind.saturating_sub(64) * 2).min(256) }
+    let share = (behind.saturating_sub(64) * 2).min(256);
+    share + (256 - share) * behind.saturating_sub(text).min(64) / 64
 }
 
 /// Composite `color` through an 8-bit coverage mask with its top-left at (x, y).
@@ -399,9 +400,21 @@ mod tests {
             assert_eq!(drawn(0, 255, other.clone()), 200, "light on black");
             assert_eq!(drawn(0x1C, 255, other.clone()), drawn(0x1C, 255, OnLight::Same), "light on Prism's dark pages");
             let button = drawn(120, 255, other.clone());
-            assert!(button < drawn(120, 255, OnLight::Same) && button > 120 + 135 * 100 / 255, "between the two on a mid-tone button: {button}");
+            assert!(button < drawn(120, 255, OnLight::Same) && button > 172, "between the two on a mid-tone button: {button}");
         }
         assert_eq!(drawn(255, 0, OnLight::Same), 55, "a rasteriser with nothing to put right");
+    }
+
+    /// Neighbouring brightnesses behind a text never take very different coverage.
+    #[test]
+    fn coverage_has_no_step() {
+        for text in 0..=255 {
+            for behind in 0..255 {
+                let (one, next) = (unthickened(text, behind), unthickened(text, behind + 1));
+                assert!(one <= next && next <= 256 && next - one <= 6, "{text} over {behind}: {one} then {next}");
+            }
+        }
+        assert_eq!((unthickened(245, 28), unthickened(24, 219), unthickened(139, 255)), (0, 256, 256));
     }
 
     #[test]

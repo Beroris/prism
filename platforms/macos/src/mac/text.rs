@@ -10,7 +10,7 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::NSFont;
 use objc2_core_foundation::{CFArray, CFAttributedString, CFData, CFRetained, kCFAllocatorNull};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
-use objc2_core_text::{CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontUIFontType, CTLine};
+use objc2_core_text::{CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontSymbolicTraits, CTFontUIFontType, CTLine, CTRun};
 use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber, NSString};
 use prism_core::render::{OnLight, TextMask, TextRaster};
 use std::cell::RefCell;
@@ -141,6 +141,21 @@ impl CoreText {
             .collect()
     }
 
+    /// Whether any of `line` is in a font that brings its own colours, as emoji are.
+    fn in_colour(line: &CTLine) -> bool {
+        let runs = unsafe { line.glyph_runs() };
+        (0..runs.count()).any(|i| {
+            // The array holds CTRuns, and a run's "NSFont" is its CTFont: both live as long as `runs`.
+            let run = unsafe { &*(runs.value_at_index(i) as *const CTRun) };
+            let attributes = unsafe { run.attributes() };
+            let attributes: &NSDictionary<NSString, AnyObject> = unsafe { &*(CFRetained::as_ptr(&attributes).as_ptr() as *const NSDictionary<NSString, AnyObject>) };
+            attributes.objectForKey(&NSString::from_str("NSFont")).is_some_and(|font| {
+                let font = unsafe { &*(Retained::as_ptr(&font) as *const CTFont) };
+                unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs)
+            })
+        })
+    }
+
     fn width(line: &CTLine) -> f64 {
         unsafe { line.typographic_bounds(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }
     }
@@ -178,6 +193,7 @@ impl CoreText {
         // A little slack: italic overhangs and antialiasing can spill a pixel past the box.
         let (bw, bh) = (w + 4, h + 2);
         let font = self.font(px, weight);
+        let lines = Self::lines(&font, text);
         let (line_h, baseline) = Self::line_metrics(&font);
         // macOS thickens text as it smooths it, and white text more than black. So it's drawn
         // both ways, white on black and black on white, and each is used where it belongs.
@@ -187,7 +203,7 @@ impl CoreText {
             // One byte a pixel and no alpha: what's drawn is the coverage itself, or its opposite.
             let context = unsafe { CGBitmapContextCreate(data.as_mut_ptr().cast(), bw as usize, bh as usize, 8, bw as usize, Some(&gray), 0) }?;
             CGContext::set_gray_fill_color(Some(&context), ink, 1.0);
-            for (i, line) in Self::lines(&font, text).iter().enumerate() {
+            for (i, line) in lines.iter().enumerate() {
                 // The context's y runs up from the bottom row; lines run down from the top.
                 let from_top = i as f64 * line_h as f64 + baseline;
                 CGContext::set_text_position(Some(&context), 1.0, bh as f64 - from_top);
@@ -197,6 +213,11 @@ impl CoreText {
             Some(data)
         };
         let data = drawn(1.0, 0)?;
+        // Emoji keep their own colours whatever the ink, so drawn black on white they'd come out
+        // as their own negative.
+        if lines.iter().any(|line| Self::in_colour(line)) {
+            return Some(TextMask { w: bw as u32, h: bh as u32, data, on_light: OnLight::Same });
+        }
         let mut dark = drawn(0.0, 255)?;
         dark.iter_mut().for_each(|a| *a = 255 - *a);
         Some(TextMask { w: bw as u32, h: bh as u32, data, on_light: OnLight::Own(dark) })
@@ -295,6 +316,10 @@ mod tests {
         let ink = |data: &[u8]| data.iter().map(|a| *a as u32).sum::<u32>() / 255;
         let (white, black) = (ink(&m.data), ink(dark));
         assert!(black > white / 2 && black <= white, "{black} for dark text, {white} for white");
+        // Kanji, from a fallback font, are text like any other. Emoji have colours of their own.
+        let own = |text| matches!(CoreText::new().mask_weight(text, 20.0, 400).unwrap().on_light, OnLight::Own(_));
+        assert!(own("\u{65E5}\u{672C}"));
+        assert!(!own("\u{1F600}") && !own("Nice \u{1F600}"));
     }
 
     #[test]
