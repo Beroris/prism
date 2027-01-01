@@ -193,6 +193,15 @@ impl App {
         if !self.writable {
             return if self.unread { Saved::CouldNotRead } else { Saved::FileHasError };
         }
+        // Changed since it was read, perhaps into something that can't be made out. Then it's
+        // left alone too, and `reload_if_changed` says so when it next looks.
+        if mtime(&self.path) != self.mtime {
+            match Settings::read(&self.path, 1, load_settings) {
+                Loaded::Invalid(..) => return Saved::FileHasError,
+                Loaded::Unreadable(..) => return Saved::CouldNotRead,
+                Loaded::Ok(_) | Loaded::Missing(_) => {}
+            }
+        }
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -241,6 +250,8 @@ impl App {
                 self.writable = true;
                 let _ = self.register_hotkeys();
                 menubar::refresh(&self.settings);
+                // Settings shows them too, if it's open. Once this is done with the app's state.
+                util::after(0.0, settings_win::refresh);
             }
             // Deleted since: there's nothing of the user's left to overwrite.
             Loaded::Missing(_) => self.writable = true,
@@ -303,6 +314,8 @@ pub struct Applied {
 /// changed is re-applied: shortcuts are registered again only if they changed.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Applied {
     let Some((saved, keys_changed)) = with(|a| {
+        // First what the file says now: the change is made to that, not to what it used to say.
+        a.reload_if_changed();
         let before = a.settings.clone();
         change(&mut a.settings);
         let saved = a.save_settings();
@@ -386,6 +399,8 @@ pub fn start(first_command: Option<Command>, background: bool) {
     let welcome = writable && !app.settings.onboarded && first_command.is_none() && !background;
     APP.with(|a| *a.borrow_mut() = Some(app));
 
+    // The news of this start, and the only one: another popup would take its place.
+    let troubled = unread.is_some() || load_error.is_some();
     if let Some(e) = unread {
         with(|a| a.say_unread("Using defaults until it can be read.", &e));
     }
@@ -394,7 +409,9 @@ pub fn start(first_command: Option<Command>, background: bool) {
     }
     // What went wrong last time comes first: it's said once, and nowhere else. Shortcuts that
     // are taken are said again at every start for as long as they are.
-    if super::crash::report_last_run() {
+    if troubled {
+        // Said so above. A crash is kept for the next start to tell.
+    } else if super::crash::report_last_run() {
         // Said so: the other news can wait for a start that didn't follow a crash.
     } else if !failures.is_empty() {
         toast::show_for("Some shortcuts aren\u{2019}t available", &failures.join("; "), None, None, toast::Click::None, toast::ATTENTION_MS);

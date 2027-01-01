@@ -264,6 +264,9 @@ struct State {
     notes: RefCell<[Option<String>; 5]>,
     folder: RefCell<Option<Retained<NSTextField>>>,
     file_name: RefCell<Option<Retained<NSTextField>>>,
+    /// What the two hold that's saved already. They report when they're clicked away from, typed
+    /// in or not, and only what was typed is a change.
+    held: RefCell<[String; 2]>,
 }
 
 thread_local! {
@@ -598,6 +601,7 @@ impl Controller {
                 Row::new("File name", &file_name_about(s)).under(&name_row).tagged(FILE_NAME, format!("{} and a little more room", file_name_about(s))),
             ],
         );
+        *self.ivars().held.borrow_mut() = [s.save_dir.clone(), s.file_name.clone()];
         *self.ivars().folder.borrow_mut() = Some(folder);
         *self.ivars().file_name.borrow_mut() = Some(name);
 
@@ -743,12 +747,16 @@ impl Controller {
             }
             FOLDER => {
                 let typed = sender.stringValue().to_string();
+                if typed == std::mem::replace(&mut self.ivars().held.borrow_mut()[0], typed.clone()) {
+                    return;
+                }
                 self.change(|s| s.save_dir = typed.trim().to_string());
             }
             CHOOSE => {
                 if let Some(dir) = system::pick_folder(&app::current_save_dir()) {
                     let shown = util::tilde(&dir);
                     self.change(|s| s.save_dir = shown.clone());
+                    self.ivars().held.borrow_mut()[0] = shown.clone();
                     if let Some(field) = self.ivars().folder.borrow().as_ref() {
                         field.setStringValue(&ns(&shown));
                     }
@@ -757,6 +765,9 @@ impl Controller {
             SHOW_FOLDER => app::open_save_folder(),
             FILE_NAME => {
                 let typed = sender.stringValue().to_string();
+                if typed == std::mem::replace(&mut self.ivars().held.borrow_mut()[1], typed.clone()) {
+                    return;
+                }
                 let s = self.change(|s| s.file_name = if typed.trim().is_empty() { Settings::default().file_name } else { typed.trim().to_string() });
                 self.describe(FILE_NAME, &file_name_about(&s));
             }
@@ -766,6 +777,7 @@ impl Controller {
                 let now = field.stringValue().to_string();
                 let with = if now.trim().is_empty() { placeholder.to_string() } else { format!("{} {placeholder}", now.trim_end()) };
                 field.setStringValue(&ns(&with));
+                self.ivars().held.borrow_mut()[1] = with.clone();
                 let s = self.change(|s| s.file_name = with.clone());
                 self.describe(FILE_NAME, &file_name_about(&s));
             }
@@ -894,6 +906,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Controller> {
         notes: RefCell::new([None, None, None, None, None]),
         folder: RefCell::new(None),
         file_name: RefCell::new(None),
+        held: RefCell::default(),
     };
     let controller: Retained<Controller> = {
         let this = Controller::alloc(mtm).set_ivars(state);

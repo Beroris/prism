@@ -153,12 +153,14 @@ impl State {
 
 /// Write the settings file from here, when there's no resident to do it. The answer is in the
 /// resident's words.
-fn save_alone(settings: &Settings) -> &'static str {
+fn save_alone(settings: &Settings, from_file: bool) -> &'static str {
     let path = util::settings_path();
     // A file with an error in it is left as its owner wrote it, and so is one that can't be read.
     match Settings::read(&path, 4, Settings::load) {
         Loaded::Invalid(..) => return "file_has_error",
         Loaded::Unreadable(..) => return "could_not_read",
+        // These are defaults, and what the file says can be read now.
+        Loaded::Ok(_) if !from_file => return "read_since",
         Loaded::Ok(_) | Loaded::Missing(_) => {}
     }
     let Ok(text) = serde_json::to_string_pretty(settings) else { return "could_not_write" };
@@ -236,7 +238,9 @@ impl Ui {
                 }
             }
             edit(&mut state.settings);
-            (serde_json::to_string(&state.settings).unwrap_or_default(), state.resident)
+            let mut json = serde_json::to_value(&state.settings).unwrap_or_default();
+            json["from_file"] = state.from_file.into();
+            (json.to_string(), state.resident)
         };
         let answer = if resident { ipc::ask(&format!("apply {json}"), WAIT).and_then(|answer| serde_json::from_str::<serde_json::Value>(&answer).ok()) } else { None };
         let saved = match &answer {
@@ -246,10 +250,17 @@ impl Ui {
                 state.problems = v["hotkey_problems"].as_array().map(|list| list.iter().filter_map(|p| Some((p[0].as_u64()? as usize, p[1].as_str()?.to_string()))).collect()).unwrap_or_default();
                 v["saved"].as_str().unwrap_or("yes").to_string()
             }
-            None => save_alone(&self.state.borrow().settings).to_string(),
+            None => {
+                let state = self.state.borrow();
+                save_alone(&state.settings, state.from_file).to_string()
+            }
         };
         match saved.as_str() {
             "file_has_error" => self.say("Not saved: the settings file has an error"),
+            "read_since" => {
+                *self.state.borrow_mut() = State::read();
+                self.say("Not saved: your settings file could be read again just then. Try once more.");
+            }
             "could_not_read" => self.say("Not saved: couldn't read the settings file"),
             "could_not_write" => self.say("Not saved: couldn't write the settings file"),
             _ => {}

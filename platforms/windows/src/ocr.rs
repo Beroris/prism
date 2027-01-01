@@ -50,6 +50,15 @@ fn prepare(img: &Image, max_dim: u32) -> Image {
     out
 }
 
+/// Whether Windows has everything reading text needs. Asked first, because of what the `windows`
+/// crate does for a class Windows doesn't know, as on an edition without the media features: it
+/// looks for a DLL named after the class, in Prism's own folder as well as in Windows'.
+fn available() -> bool {
+    use windows::Win32::System::WinRT::RoGetActivationFactory;
+    use windows::core::{HSTRING, IInspectable, RuntimeName};
+    [OcrEngine::NAME, CryptographicBuffer::NAME, SoftwareBitmap::NAME].into_iter().all(|class| unsafe { RoGetActivationFactory::<IInspectable>(&HSTRING::from(class)) }.is_ok())
+}
+
 pub fn recognize(img: &Image) -> Result<String, String> {
     if img.w == 0 || img.h == 0 {
         return Ok(String::new());
@@ -57,6 +66,9 @@ pub fn recognize(img: &Image) -> Result<String, String> {
     unsafe {
         // Fine if the thread already has an apartment.
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    if !available() {
+        return Err("This copy of Windows can't read text from pictures.".to_string());
     }
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .map_err(|_| "Windows has no OCR language installed. Add a language with OCR support in Settings > Time & language.".to_string())?;
@@ -84,6 +96,17 @@ pub fn recognize(img: &Image) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_windows_does_not_know_is_told_from_one_it_does() {
+        use windows::Win32::System::WinRT::RoGetActivationFactory;
+        use windows::core::{HSTRING, IInspectable};
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            assert!(RoGetActivationFactory::<IInspectable>(&HSTRING::from("Windows.Security.Cryptography.CryptographicBuffer")).is_ok());
+            assert!(RoGetActivationFactory::<IInspectable>(&HSTRING::from("Windows.No.Such.Class")).is_err());
+        }
+    }
 
     #[test]
     fn prepare_scales_small_and_pads() {

@@ -172,6 +172,15 @@ impl App {
         if !self.writable {
             return if self.unread { Saved::CouldNotRead } else { Saved::FileHasError };
         }
+        // Changed since it was read, perhaps into something that can't be made out. Then it's
+        // left alone too, and `reload_if_changed` says so when it next looks.
+        if mtime(&self.path) != self.mtime {
+            match Settings::read(&self.path, 1, Settings::load) {
+                Loaded::Invalid(..) => return Saved::FileHasError,
+                Loaded::Unreadable(..) => return Saved::CouldNotRead,
+                Loaded::Ok(_) | Loaded::Missing(_) => {}
+            }
+        }
         match crate::util::write_atomic(&self.path, self.settings.to_json().as_bytes()) {
             Ok(()) => {
                 self.mtime = mtime(&self.path);
@@ -216,6 +225,8 @@ impl App {
                 toast::set_position(self.settings.popup_position);
                 self.writable = true;
                 let _ = self.register_hotkeys();
+                tray::set_tip(self.hwnd, WM_TRAY, &tray_tip(&self.settings));
+                settings_win::settings_changed();
             }
             // Deleted since: there's nothing of the user's left to overwrite.
             Loaded::Missing(_) => self.writable = true,
@@ -379,6 +390,8 @@ pub enum Takeover {
 /// Snipping Tool's keys is only touched when its own switch moves.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Applied {
     let Some((saved, keys_changed, search_changed, moved)) = with(|a| {
+        // First what the file says now: the change is made to that, not to what it used to say.
+        a.reload_if_changed();
         let before = a.settings.clone();
         change(&mut a.settings);
         let moved: Vec<WindowsKey> = WindowsKey::ALL.into_iter().filter(|key| before.takes(*key) != a.settings.takes(*key)).collect();
@@ -503,6 +516,8 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     let takes_any = WindowsKey::ALL.into_iter().any(|key| app.settings.takes(key));
     APP.with(|a| *a.borrow_mut() = Some(app));
 
+    // The news of this start, and the only one: another popup would take its place.
+    let troubled = unread.is_some() || load_error.is_some();
     if let Some(e) = unread {
         with(|a| a.say_unread("Using defaults until it can be read.", &e));
     }
@@ -540,7 +555,9 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
         failures.into_iter().filter(|(id, _)| !(reported && *id == HK_REGION)).map(|(_, m)| m).collect();
     // What went wrong last time comes first: it's said once, and nowhere else. Shortcuts that
     // are taken are said again at every start for as long as they are.
-    if crate::crash::report_last_run() {
+    if troubled {
+        // Said so above. A crash is kept for the next start to tell.
+    } else if crate::crash::report_last_run() {
         // Said so: the other news can wait for a start that didn't follow a crash.
     } else if !failures.is_empty() {
         toast::show("Some shortcuts aren't available", &failures.join("; "), None, None, toast::Click::None);
@@ -562,6 +579,24 @@ pub fn start(hwnd: HWND, first_command: Option<Command>, background: bool, updat
     }
     if let Some(c) = first_command {
         run(c);
+    }
+}
+
+/// The settings file couldn't be read at the start, or later, and now it has been. What a start
+/// does with the settings is done now.
+fn settings_read_at_last() {
+    let Some((true, keys)) = with(|a| {
+        let keys: Vec<WindowsKey> = WindowsKey::ALL.into_iter().filter(|key| a.settings.takes(*key) || hand_back_owed(&a.settings, *key)).collect();
+        (a.writable, keys)
+    }) else {
+        return;
+    };
+    for key in keys {
+        apply_windows_key(key);
+    }
+    let failures: Vec<String> = with(|a| a.register_hotkeys()).unwrap_or_default().into_iter().map(|(_, message)| message).collect();
+    if !failures.is_empty() {
+        toast::show("Some shortcuts aren't available", &failures.join("; "), None, None, toast::Click::None);
     }
 }
 
@@ -946,7 +981,13 @@ pub fn save_elsewhere(img: std::rc::Rc<Image>, near: Option<IRect>) {
 
 fn offer_to_save_elsewhere(title: &str, body: &str, img: std::rc::Rc<Image>, near: Option<IRect>) {
     let thumb = toast::thumbnail(&img, 240, 150);
-    toast::show_for(title, body, Some(&thumb), near, toast::Click::SaveElsewhere(img, near), toast::ATTENTION_MS);
+    if !toast::show_for(title, body, Some(&thumb), near, toast::Click::SaveElsewhere(img.clone(), near), toast::ATTENTION_MS) {
+        // Windows wouldn't show it, so nobody can choose: keep it where it can be found.
+        let pattern = with(|a| a.settings.file_name.clone()).unwrap_or_else(|| Settings::default().file_name);
+        let folder = crate::util::data_dir_path().join(UNSAVED_FOLDER);
+        let kept = prism_core::image::encode_png(&img).and_then(|png| save_or_keep(&png, (img.w, img.h), &Err((folder, pattern)), Vec::new));
+        crate::util::log(&format!("kept without a popup: {kept:?}"));
+    }
 }
 
 fn finish(done: Finished) {
@@ -1044,7 +1085,7 @@ fn job_done(job: Job) {
     let Some(hwnd) = with(|a| a.hwnd) else { return };
     match job {
         Job::CopyReady { img, picture, thumb, near, saved } => {
-            let why = if picture.is_some() { "Another app is holding the clipboard." } else { "There isn't enough memory to copy the picture." };
+            let why = if picture.is_some() { "Another app may be holding the clipboard." } else { "There isn't enough memory to copy the picture." };
             let ok = picture.is_some_and(|picture| clipboard::set_image(hwnd, picture));
             match (ok, saved) {
                 (false, saved) => match not_copied(why, saved) {
@@ -1211,6 +1252,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 });
                 if unread != Some(true) {
                     let _ = KillTimer(Some(hwnd), UNREAD_TIMER);
+                    settings_read_at_last();
                 }
                 LRESULT(0)
             }
@@ -1404,7 +1446,20 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_the_clipboard_will_not_take_is_kept() {
+    fn a_file_broken_since_it_was_read_is_not_written_over() {
+        let dir = Folder::new("broken-since");
+        let path = dir.0.join("settings.json");
+        let mut a = app(path.clone(), Settings::default());
+        assert_eq!(a.save_settings(), Saved::Yes);
+        // By hand, with a slip, while Prism has the settings in use.
+        std::fs::write(&path, "{ \"file_name\": \"theirs\" ").unwrap();
+        a.mtime = a.mtime.map(|then| then - std::time::Duration::from_secs(1));
+        assert_eq!(a.save_settings(), Saved::FileHasError);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("theirs"));
+    }
+
+    #[test]
+    fn what_to_say_of_a_capture_the_clipboard_will_not_take() {
         let busy = "Another app is holding the clipboard.";
         assert!(matches!(not_copied(busy, None), NotCopied::Offer { body, .. } if body == busy));
         assert!(matches!(not_copied(busy, Some(Err("Disk full.".into()))), NotCopied::Offer { body, .. } if body.ends_with("Disk full.")));

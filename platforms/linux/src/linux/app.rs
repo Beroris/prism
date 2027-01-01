@@ -192,6 +192,15 @@ impl App {
         if !self.writable {
             return if self.unread { Saved::CouldNotRead } else { Saved::FileHasError };
         }
+        // Changed since it was read, perhaps into something that can't be made out. Then it's
+        // left alone too, and `reload_if_changed` says so when it next looks.
+        if mtime(&self.path) != self.mtime {
+            match Settings::read(&self.path, 1, Settings::load) {
+                Loaded::Invalid(..) => return Saved::FileHasError,
+                Loaded::Unreadable(..) => return Saved::CouldNotRead,
+                Loaded::Ok(_) | Loaded::Missing(_) => {}
+            }
+        }
         match util::write_atomic(&self.path, self.settings.to_json().as_bytes()) {
             Ok(()) => {
                 self.mtime = mtime(&self.path);
@@ -317,6 +326,8 @@ pub struct Applied {
 /// again only if they changed.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Applied {
     let Some((saved, keys_changed)) = with(|a| {
+        // First what the file says now: the change is made to that, not to what it used to say.
+        a.reload_if_changed();
         let before = a.settings.clone();
         change(&mut a.settings);
         let saved = a.save_settings();
@@ -544,6 +555,16 @@ fn apply(json: &str) -> String {
     let Loaded::Ok(new) = Settings::load(Some(json)) else {
         return serde_json::json!({ "saved": Saved::CouldNotWrite.as_str(), "hotkey_problems": [], "status": status() }).to_string();
     };
+    // Settings had defaults when it sent these, and the file has been read since: they'd go over
+    // what it says.
+    let guessed = serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v["from_file"] == false);
+    if guessed && with(|a| {
+        a.reload_if_changed();
+        a.writable
+    }) == Some(true)
+    {
+        return serde_json::json!({ "saved": "read_since", "hotkey_problems": [], "status": status() }).to_string();
+    }
     let applied = update_settings(|s| {
         let (tool, style, last_region) = (s.tool, s.style, s.last_region);
         *s = new;

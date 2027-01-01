@@ -1546,6 +1546,36 @@ pub fn refresh() {
     }
 }
 
+/// The settings changed outside the windows that show them: the file was edited, or could be read
+/// at last. They take them over once whoever noticed is done.
+pub fn settings_changed() {
+    for hwnd in [CURRENT.with(|c| c.get()), CURRENT_WELCOME.with(|c| c.get())].into_iter().flatten() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Show `now` in place of the settings the window had. A text box that's open and hasn't been
+/// typed in takes the new text too: it would otherwise save the old over it when it closes.
+fn take_settings(s: &mut State, now: Settings) {
+    if s.settings == now {
+        return;
+    }
+    let untouched = s.editing.filter(|field| edit_text(s.edit) == field_value(s, *field));
+    s.settings = now;
+    if let Some(field) = untouched {
+        let value = field_value(s, field);
+        if edit_text(s.edit) != value {
+            unsafe {
+                let _ = SetWindowTextW(s.edit, PCWSTR(wide(&value).as_ptr()));
+            }
+        }
+    }
+    apply_palette(s);
+    s.restage();
+}
+
 /// A switch for each of Snipping Tool's keys, with what it's doing now. The welcome shows the
 /// keys large, as the answers to its question. In Settings, what Win+S does comes after
 /// Win+Shift+S, since Windows lets go of the two together.
@@ -2914,6 +2944,10 @@ fn commit(s: &mut State, change: impl Fn(&mut Settings)) -> Applied {
         return Applied { saved: Saved::Yes, ..Applied::default() };
     }
     let applied = app::update_settings(&change);
+    // The file may have been read again on the way, with more in it that's new than this change.
+    if let Some(now) = app::settings_snapshot() {
+        take_settings(s, now);
+    }
     // The change is in effect either way. What's said is whether it will still be there next time.
     match applied.saved {
         Saved::Yes => show_saved(s, "Saved", false),
@@ -3513,9 +3547,9 @@ fn tool_key_pressed(s: &mut State, i: usize, vk: u16) {
             stop_tool_listening(s);
             s.swallow_keys = true;
             if letter != s.settings.tool_keys.key(tool) {
-                let mut keys = s.settings.tool_keys.clone();
-                keys.set(tool, letter);
-                commit(s, |settings| settings.tool_keys = keys.clone());
+                commit(s, |settings| {
+                    settings.tool_keys.set(tool, letter);
+                });
             }
         }
         Some(letter) if ToolKeys::usable(letter) => {
@@ -4394,6 +4428,8 @@ fn on_paint(s: &mut State) {
 
 /// Asks the window to lay its page out again: posted by [`refresh`] when it couldn't do so itself.
 const WM_RESTAGE: u32 = WM_APP + 0x41;
+/// The settings were read again: see [`settings_changed`].
+const WM_SETTINGS: u32 = WM_APP + 0x42;
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match crate::crash::guard(|| unsafe { handle_message(hwnd, message, wparam, lparam) }) {
@@ -4469,6 +4505,12 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
             }
             crate::a11y::WM_A11Y_ACT => {
                 accessible_act(s, wparam.0 as u32, lparam.0 as i32);
+                return LRESULT(0);
+            }
+            WM_SETTINGS => {
+                if let Some(now) = app::settings_snapshot().filter(|_| !s.preview) {
+                    take_settings(s, now);
+                }
                 return LRESULT(0);
             }
             WM_RESTAGE => {
@@ -5250,6 +5292,28 @@ mod tests {
         assert_eq!(s.settings.file_name, "mine");
         set_field(s, Field::FileName, " ".into());
         assert_eq!(s.settings.file_name, before, "emptied, it's the usual name again");
+    }
+
+    #[test]
+    fn settings_read_again_reach_an_open_window_and_its_text_box() {
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        go_page(s, TAB_KEYS.iter().position(|key| *key == "saving").unwrap());
+        begin_edit(s, Field::FileName, None);
+        // Opened but not typed in: closing it mustn't put the old name over the new.
+        take_settings(s, Settings { file_name: "theirs".into(), ..Settings::default() });
+        assert_eq!(edit_text(s.edit), "theirs");
+        end_edit(s, true);
+        assert_eq!(s.settings.file_name, "theirs");
+        // Typed in: what was typed stays, and is what's saved.
+        begin_edit(s, Field::FileName, None);
+        unsafe {
+            let _ = SetWindowTextW(s.edit, w!("typed"));
+        }
+        take_settings(s, Settings { file_name: "newer".into(), ..Settings::default() });
+        end_edit(s, true);
+        assert_eq!(s.settings.file_name, "typed");
     }
 
     #[test]

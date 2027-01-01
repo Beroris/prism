@@ -1,6 +1,6 @@
 //! Windows' own DLLs and programs, always from Windows' own folder and never from beside Prism or
 //! from the folder it was started in: the portable exe is often run from Downloads, where anything
-//! may have landed. There are four ways in, and each needs its own answer:
+//! may have landed. There are five ways in, and each needs its own answer:
 //!
 //! - DLLs the program names: `build.rs` passes `/DEPENDENTLOADFLAG:0x800` to the linker. They load
 //!   before `main`, so nothing in here could do it.
@@ -8,6 +8,8 @@
 //!   the first thing `main` does.
 //! - DLLs loaded by hand: `load_library`.
 //! - Programs that are started: `explorer`, for the full path.
+//! - DLLs the `windows` crate looks for when Windows doesn't know a WinRT class: `ocr::available`
+//!   asks Windows first.
 //!
 //! `scripts/test-dlls-windows.ps1` checks the finished program's first seconds. Common Controls
 //! comes from Windows' side-by-side store instead, as the manifest asks.
