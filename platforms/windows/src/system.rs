@@ -3,7 +3,7 @@
 //! standard dialogs.
 
 use crate::util::{APP_NAME, wide, wide_path};
-use prism_core::settings::KeysBefore;
+use prism_core::settings::{KeysBefore, WindowsKey};
 use std::path::{Path, PathBuf};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, WIN32_ERROR};
@@ -150,36 +150,56 @@ fn set_printscreen_setting(value: Option<u32>) -> bool {
     ok
 }
 
-/// How Windows' Print Screen and Win+S settings are right now: what to note before taking them.
-/// `None` if Windows won't say how either is set: a note made anyway would say it had never
-/// been set, and what's really there would be written over.
-pub fn snipping_keys_now() -> Option<KeysBefore> {
-    let print_screen = printscreen_setting_read().ok()?;
-    let letters = disabled_hotkeys_read().ok()?;
-    Some(KeysBefore { print_screen, win_s_off: letters.chars().any(|c| c.eq_ignore_ascii_case(&'S')) })
-}
-
-/// Take Print Screen and the Win+S keys from Windows for Prism. This changes Windows' settings
-/// and keeps no record of how they were: the caller has noted that already (see
-/// [`snipping_keys_now`]), somewhere it will still be found if Prism stops straight after.
-/// Returns false if Windows' settings couldn't be changed.
-pub fn take_snipping_keys() -> bool {
-    let print_screen = set_printscreen_setting(Some(0));
-    let win_s = set_explorer_s_keys_off(true);
-    print_screen && win_s
-}
-
-/// Put Windows' Print Screen and Win+S settings back as `before` has them, and forget it. With
-/// nothing noted, Prism never took them and nothing is touched. Returns false if a setting
-/// couldn't be put back, in which case `before` is kept for another try.
-pub fn give_back_snipping_keys(before: &mut Option<KeysBefore>) -> bool {
-    let Some(was) = *before else { return true };
-    let print_screen = set_printscreen_setting(was.print_screen);
-    let win_s = set_explorer_s_keys_off(was.win_s_off);
-    if print_screen && win_s {
-        *before = None;
+/// `note` with how Windows has `key` set right now added to it: what to write down before taking
+/// it. `None` if Windows won't say how it's set: a note made anyway would say it had never been
+/// set, and what's really there would be written over.
+pub fn note_key(key: WindowsKey, mut note: KeysBefore) -> Option<KeysBefore> {
+    match key {
+        WindowsKey::PrintScreen => {
+            note.print_screen = printscreen_setting_read().ok()?;
+            note.print_screen_held = true;
+        }
+        WindowsKey::WinShiftS => {
+            note.win_s_off = has_s(&disabled_hotkeys_read().ok()?);
+            note.win_s_held = true;
+        }
     }
-    print_screen && win_s
+    Some(note)
+}
+
+fn has_s(letters: &str) -> bool {
+    letters.chars().any(|c| c.eq_ignore_ascii_case(&'S'))
+}
+
+/// Whether Explorer is set to leave the Win+S shortcuts alone, so Win+Shift+S does nothing.
+pub fn win_s_keys_off() -> bool {
+    disabled_hotkeys_read().is_ok_and(|letters| has_s(&letters))
+}
+
+/// Take `key` from Windows for Prism: Print Screen, or the Win+S keys, Win+Shift+S among them.
+/// This changes Windows' settings and keeps no record of how they were: the caller has noted
+/// that already (see [`note_key`]), somewhere it will still be found if Prism stops straight
+/// after. Returns false if Windows' setting couldn't be changed.
+pub fn take_key(key: WindowsKey) -> bool {
+    match key {
+        WindowsKey::PrintScreen => set_printscreen_setting(Some(0)),
+        WindowsKey::WinShiftS => set_explorer_s_keys_off(true),
+    }
+}
+
+/// Put Windows' setting for `key` back as `before` has it, and take it off the note. If the
+/// note doesn't hold it, Prism never took it and nothing is touched. Returns false if the
+/// setting couldn't be put back, in which case the note is kept for another try.
+pub fn give_back_key(key: WindowsKey, before: &mut Option<KeysBefore>) -> bool {
+    let Some(was) = before.filter(|note| note.holds(key)) else { return true };
+    let back = match key {
+        WindowsKey::PrintScreen => set_printscreen_setting(was.print_screen),
+        WindowsKey::WinShiftS => set_explorer_s_keys_off(was.win_s_off),
+    };
+    if back {
+        *before = was.without(key);
+    }
+    back
 }
 
 /// The letters whose Win shortcuts Explorer leaves alone, as a string such as "SV".

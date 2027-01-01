@@ -45,7 +45,7 @@ pub type Vars<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// do the same.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
-    /// Print Screen alone captures a region there, which Prism does with Replace Snipping Tool.
+    /// Print Screen alone captures a region there, which Prism does once it has the key.
     pub print_screen: bool,
     /// Shortcuts, as Prism writes them, in the settings window's order: capture a region,
     /// capture the screen, copy text, capture the last region again.
@@ -108,19 +108,19 @@ impl Found {
     /// order a person would check them. `example` dates the example file name.
     ///
     /// The other app's shortcuts win: one of Prism's that has the same keys is turned off, and
-    /// that's said too. Print Screen alone is only ever for capturing a region (with Replace
-    /// Snipping Tool), as it is in Prism.
+    /// that's said too. Print Screen alone is only ever for capturing a region, as it is in Prism,
+    /// and bringing it over takes that key alone: Win+Shift+S stays as it was.
     pub fn apply(&self, s: &mut Settings, example: Stamp) -> Vec<String> {
         let mut said = Vec::new();
-        if self.print_screen && !s.replace_snipping {
-            s.replace_snipping = true;
+        if self.print_screen && !s.take_print_screen {
+            s.take_print_screen = true;
             said.push("Print Screen captures a region".to_string());
         }
         let mut claimed = [false; 5];
         let mut claimed_keys: Vec<&str> = Vec::new();
         for (slot, keys) in self.shortcuts.iter().enumerate() {
             let Some(keys) = keys else { continue };
-            let reserved = is_print_screen(keys) || (s.replace_snipping && same_keys(keys, "Win+Shift+S"));
+            let reserved = is_print_screen(keys) || (s.take_win_shift_s && same_keys(keys, "Win+Shift+S"));
             if reserved || claimed_keys.iter().any(|k| same_keys(k, keys)) {
                 continue;
             }
@@ -217,7 +217,7 @@ impl Found {
 /// (such as the last region, or the tool last used) as it is now.
 pub fn undo(before: &Settings, s: &mut Settings) {
     s.hotkeys = before.hotkeys.clone();
-    s.replace_snipping = before.replace_snipping;
+    s.take_print_screen = before.take_print_screen;
     s.save_dir = before.save_dir.clone();
     s.file_name = before.file_name.clone();
     s.enter_action = before.enter_action;
@@ -972,7 +972,7 @@ mod tests {
     fn lightshot_brings_its_default_keys() {
         let mut s = Settings::default();
         let said = lightshot().apply(&mut s, T);
-        assert!(s.replace_snipping);
+        assert!(s.take_print_screen && !s.take_win_shift_s, "only the key the other app used");
         // Prism already captures the screen with Shift+Print Screen.
         assert_eq!(said, ["Print Screen captures a region"]);
         assert_eq!(s.hotkeys.screen, "Shift+PrintScreen");
@@ -983,7 +983,7 @@ mod tests {
         let f = greenshot(GREENSHOT, &vars);
         let mut s = Settings::default();
         let said = f.apply(&mut s, T);
-        assert!(s.replace_snipping);
+        assert!(s.take_print_screen && !s.take_win_shift_s, "only the key the other app used");
         assert_eq!(s.hotkeys.screen, "Ctrl+PrintScreen");
         assert_eq!(s.hotkeys.last, "Shift+PrintScreen");
         // Prism's copy-text shortcut was Ctrl+Print Screen, which now captures the screen.
@@ -1015,9 +1015,9 @@ mod tests {
         let mut s = Settings::default();
         f.apply(&mut s, T);
         assert_eq!((s.hotkeys.region.as_str(), s.hotkeys.screen.as_str()), ("Ctrl+Alt+A", Hotkeys::default().screen.as_str()));
-        // Win+Shift+S belongs to Replace Snipping Tool once it's on.
-        let f = Found { print_screen: true, shortcuts: [None, Some("Win+Shift+S".into()), None, None], ..Found::default() };
-        let mut s = Settings::default();
+        // Win+Shift+S only ever captures a region once Prism has it.
+        let f = Found { shortcuts: [None, Some("Win+Shift+S".into()), None, None], ..Found::default() };
+        let mut s = Settings { take_win_shift_s: true, ..Settings::default() };
         f.apply(&mut s, T);
         assert_eq!(s.hotkeys.screen, Hotkeys::default().screen);
     }
