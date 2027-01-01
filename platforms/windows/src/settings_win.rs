@@ -1537,6 +1537,8 @@ fn note_key_trouble(s: &mut State, applied: &Applied) {
 }
 
 thread_local! {
+    /// The DPI a preview is drawn at, when it's told one.
+    static PREVIEW_DPI: Cell<Option<u32>> = const { Cell::new(None) };
     /// Where the update has got to, as a preview shows it.
     static PREVIEW_UPDATE: std::cell::RefCell<Option<crate::update::Phase>> = const { std::cell::RefCell::new(None) };
 }
@@ -4722,7 +4724,7 @@ fn register_class() {
 /// The DPI and work area of the screen to open on: the pointer's.
 fn screen_to_open_on(preview: bool) -> (u32, Option<RECT>) {
     if preview {
-        return (unsafe { GetDpiForSystem() }, None);
+        return (PREVIEW_DPI.get().unwrap_or_else(|| unsafe { GetDpiForSystem() }), None);
     }
     unsafe {
         let mut point = POINT::default();
@@ -4943,7 +4945,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
 
 // --- Developer preview ------------------------------------------------------------------------
 
-/// `prism.exe --preview-settings <tab>[-winkey|-printkey|-recording|-problem|-saved|-end|-light|-hover] <out.png>`:
+/// `prism.exe --preview-settings <tab>[-winkey|-printkey|-recording|-problem|-saved|-end|-light|-hover|-at150] <out.png>`:
 /// draws Settings off-screen to a PNG and exits. Nothing is saved and nothing global is touched:
 /// no hotkeys, hook, tray icon or registry writes. The settings shown are read from the settings
 /// file, or the defaults if there isn't one.
@@ -4964,6 +4966,8 @@ pub fn preview(what: &str, out: &Path) -> i32 {
     let settings = match Settings::read(&path, 1, Settings::load) {
         Loaded::Ok(settings) | Loaded::Missing(settings) | Loaded::Invalid(settings, _) | Loaded::Unreadable(settings, _) => settings,
     };
+    // "at150": at 150%, whatever this screen is at.
+    PREVIEW_DPI.set(extras.iter().find_map(|e| e.strip_prefix("at")?.parse::<u32>().ok()).map(|percent| percent * 96 / 100));
     let Some(hwnd) = build(settings, true, welcome_page.is_some()) else { return 3 };
     let Some(shared) = shared(hwnd) else { return 3 };
     let mut state = shared.borrow_mut();
@@ -5033,7 +5037,7 @@ pub fn preview(what: &str, out: &Path) -> i32 {
                 s.near_bar = true;
                 BAR_AWAKE.with(|b| b.set(true));
             }
-            // "move744x222" and "click374x84": the pointer, at 100% scale from the window's corner.
+            // "move744x222", "press744x222" and "click374x84": the pointer, at 100% scale from the window's corner.
             other => {
                 let at = |rest: &str| {
                     let (x, y) = rest.split_once('x')?;
@@ -5046,6 +5050,10 @@ pub fn preview(what: &str, out: &Path) -> i32 {
                 } else if let Some((x, y)) = other.strip_prefix("move").and_then(at) {
                     render(s);
                     on_mouse_move(s, x, y);
+                } else if let Some((x, y)) = other.strip_prefix("press").and_then(at) {
+                    render(s);
+                    on_mouse_move(s, x, y);
+                    on_mouse_down(s, x, y);
                 } else if let Some((x, y)) = other.strip_prefix("click").and_then(at) {
                     render(s);
                     on_mouse_move(s, x, y);
