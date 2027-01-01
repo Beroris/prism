@@ -260,6 +260,17 @@ impl TextRaster for GdiText {
     }
 }
 
+impl Drop for GdiText {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, f) in self.fonts.borrow_mut().drain() {
+                let _ = DeleteObject(f.into());
+            }
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,16 +294,5 @@ mod tests {
         let mask = text.mask_weight("Get started", 13.0, 500).unwrap();
         let known = [0, 104, 124, 140, 154, 167, 178, 189, 199, 208, 217, 225, 233, 240, 248, 255];
         assert!(mask.data.iter().all(|a| known.iter().any(|k| a.abs_diff(*k) <= 1)), "{:?}", mask.data);
-    }
-}
-
-impl Drop for GdiText {
-    fn drop(&mut self) {
-        unsafe {
-            for (_, f) in self.fonts.borrow_mut().drain() {
-                let _ = DeleteObject(f.into());
-            }
-            let _ = DeleteDC(self.dc);
-        }
     }
 }
