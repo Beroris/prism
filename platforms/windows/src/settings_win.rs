@@ -20,7 +20,7 @@ use crate::util::wide;
 use prism_core::doc::{Tool, ToolKeys, WIDTHS};
 use prism_core::icon::{render_dragged, rounded_rect};
 use prism_core::render::{blend_mask, paint_color};
-use prism_core::settings::{EnterAction, FinishKey, Hotkeys, Loaded, PopupPosition, QuickFinish, Settings, Smoothing, ToolbarPlace};
+use prism_core::settings::{EnterAction, FinishKey, Hotkeys, Loaded, PopupPosition, QuickFinish, Settings, Smoothing, ToolbarPlace, WindowsKey};
 use prism_core::{IRect, Rgba, naming};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -99,21 +99,27 @@ const SHORTCUTS: [(&str, &str); 5] = [
     ("Capture the last region again", "The same part of the screen as last time, copied or saved straight away."),
     ("Mark up the last region again", "The same part of the screen as last time, chosen and ready to draw on."),
 ];
+/// The region shortcut as the welcome offers it.
+const OWN_SHORTCUT: (&str, &str) = ("A shortcut of your own", "Click to change it. It works alongside the others.");
 const RECORDING_NOTE: &str = "Press the keys you want, or Esc to leave it as it was.";
 const SHORTCUTS_NOTE: &str = "Click a shortcut and press new keys. While it listens, Backspace puts back the default and Delete turns it off.";
 const TOOLS_NOTE: &str = "Click a letter, then press another. Giving a tool a letter another tool has swaps them. C, F and O are kept for the colour picker, the whole screen and copying text.";
 const TOOL_LISTENING: &str = "Press a letter for this tool. Esc cancels and Backspace puts back its default.";
-const SNIPPING_ON: &str = "These capture a region with Prism instead of opening Snipping Tool.";
-const SNIPPING_OFF: &str = "Snipping Tool has these. Turn this on and they capture a region with Prism instead.";
-const SNIPPING_FAILED: &str = "Couldn't take Win+Shift+S from Snipping Tool, so only Print Screen opens Prism. Try turning this off and on again.";
-const SNIPPING_NOT_NOTED: &str = "Windows' own shortcut settings were left alone: Prism couldn't save a note of how they were set, to put them back later. Once its settings file can be written, turn this off and on again.";
-const SNIPPING_UNREAD: &str = "Windows' own shortcut settings were left alone: Windows wouldn't let Prism read how they're set, so there was nothing to note for putting them back later. Try turning this off and on again.";
-const SNIPPING_OWED: &str = "Windows wouldn't let its own shortcut settings be put back, so these may not open Snipping Tool yet. Prism tries again each time it starts.";
-const SNIPPING_WAITING: &str = "These capture a region with Prism. Over apps running as administrator, Win+Shift+S opens Snipping Tool until you sign out and back in once.";
+/// What each of Snipping Tool's keys says as it's switched off, and on.
+const WIN_SHIFT_S_OFF: &str = "Windows' own capture shortcut. It opens Snipping Tool now.";
+/// The same, where Windows has been told to leave the Win+S shortcuts alone.
+const WIN_SHIFT_S_DEAD: &str = "Windows' own capture shortcut. It's turned off in Windows now.";
+const PRINT_SCREEN_OFF: &str = "Print Screen on its own. It opens Snipping Tool now.";
+/// The same, where Windows has been told not to give it to Snipping Tool, or never did.
+const PRINT_SCREEN_COPIES: &str = "Print Screen on its own. It copies the whole screen now.";
+const KEY_ON: &str = "Captures a region or a window, instead of Snipping Tool.";
+const KEY_WAITING: &str = "Works now. For apps run as administrator, sign out and back in once.";
+const KEY_FAILED: &str = "Windows wouldn't let Prism have this key. Try turning it off and on again.";
+const KEY_NOT_NOTED: &str = "Windows' own setting was left alone: Prism couldn't save a note of how it was, to put it back later. Once its settings file can be written, turn this off and on again.";
+const KEY_UNREAD: &str = "Windows' own setting was left alone: Windows wouldn't let Prism read how it's set, so there was nothing to note for putting it back later. Try turning this off and on again.";
+const KEY_OWED: &str = "Windows wouldn't let its own setting be put back, so this may not open Snipping Tool yet. Prism tries again each time it starts.";
 const SEARCH_ON: &str = "Windows turns Win+S off along with Win+Shift+S, so Prism opens Search for it.";
 const SEARCH_OFF: &str = "Win+S does nothing. Search still opens from the taskbar, or with Win+Q.";
-/// The keys Replace Snipping Tool brings, as their key caps show them.
-const SNIPPING_KEYS: [&str; 2] = ["Win+Shift+S", "PrintScreen"];
 const QUICK: [(&str, QuickFinish); 5] =
     [("Off", QuickFinish::Off), ("Shift", QuickFinish::Shift), ("Ctrl", QuickFinish::Ctrl), ("Alt", QuickFinish::Alt), ("Always", QuickFinish::Always)];
 const FINISH_KEYS: [(&str, FinishKey); 3] = [("Enter", FinishKey::Enter), ("Esc", FinishKey::Escape), ("Both", FinishKey::Both)];
@@ -234,18 +240,18 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
     Rgba { r, g, b, a: 255 }
 }
 
-/// Graphite rather than black, with Prism's violet, from its icon, a step lighter on dark so it
+/// Graphite rather than black, in pure greys, with Prism's violet, from its icon, a step lighter on dark so it
 /// reads. `with_accent` swaps in the accent the settings ask for.
 const DARK: Palette = Palette {
     dark: true,
     high_contrast: false,
-    bg: rgb(0x1B, 0x1B, 0x1D),
-    rail: rgb(0x16, 0x16, 0x18),
+    bg: rgb(0x1C, 0x1C, 0x1C),
+    rail: rgb(0x17, 0x17, 0x17),
     ink: rgb(0xFF, 0xFF, 0xFF),
-    text: rgb(0xF5, 0xF5, 0xF7),
-    secondary: rgb(0xCD, 0xCD, 0xD2),
-    subtle: rgb(0xA0, 0xA0, 0xA8),
-    muted: rgb(0x76, 0x76, 0x7E),
+    text: rgb(0xF5, 0xF5, 0xF5),
+    secondary: rgb(0xCE, 0xCE, 0xCE),
+    subtle: rgb(0xA2, 0xA2, 0xA2),
+    muted: rgb(0x78, 0x78, 0x78),
     accent: rgb(0x8B, 0x5C, 0xF6),
     on_accent: rgb(0xFF, 0xFF, 0xFF),
     warning: rgb(0xF5, 0xA5, 0x24),
@@ -255,12 +261,12 @@ const LIGHT: Palette = Palette {
     dark: false,
     high_contrast: false,
     bg: rgb(0xFF, 0xFF, 0xFF),
-    rail: rgb(0xF7, 0xF7, 0xF8),
+    rail: rgb(0xF7, 0xF7, 0xF7),
     ink: rgb(0x00, 0x00, 0x00),
-    text: rgb(0x18, 0x18, 0x1B),
-    secondary: rgb(0x3F, 0x3F, 0x46),
-    subtle: rgb(0x5E, 0x5E, 0x68),
-    muted: rgb(0x8A, 0x8A, 0x93),
+    text: rgb(0x18, 0x18, 0x18),
+    secondary: rgb(0x40, 0x40, 0x40),
+    subtle: rgb(0x5F, 0x5F, 0x5F),
+    muted: rgb(0x8B, 0x8B, 0x8B),
     accent: rgb(0x7C, 0x3A, 0xED),
     on_accent: rgb(0xFF, 0xFF, 0xFF),
     warning: rgb(0xB4, 0x53, 0x09),
@@ -530,8 +536,9 @@ enum Ctl {
     CheckUpdates,
     /// Check for, install or fetch a new version, as the update has got to.
     Update,
-    Snipping,
-    /// Whether Win+S opens Windows Search while Replace Snipping Tool is on.
+    /// Whether Prism has one of Snipping Tool's keys.
+    TakeKey(WindowsKey),
+    /// Whether Win+S opens Windows Search while Prism has Win+Shift+S.
     WinSearch,
     Recorder(usize),
     ToolKey(usize),
@@ -630,6 +637,9 @@ struct Row {
     caps_right: i32,
     caps_dy: i32,
     caps_on: bool,
+    /// Keys drawn large where the label would be: the welcome's answers to which keys open Prism.
+    /// The label still names the row for a screen reader.
+    lead: Option<String>,
 }
 
 struct Note {
@@ -723,10 +733,8 @@ struct State {
     settings: Settings,
     /// Read from the registry once, as it isn't part of the settings file.
     autostart: bool,
-    snipping_failed: bool,
-    /// The keys weren't taken because how Windows had them couldn't be noted, and what
-    /// stopped it.
-    snipping_unnoted: Option<app::NotNoted>,
+    /// Snipping Tool's keys that were switched on here and couldn't be taken, and why.
+    key_trouble: Vec<(WindowsKey, app::Takeover)>,
     scene: Scene,
     scene_stale: bool,
     anims: Anims,
@@ -758,7 +766,7 @@ struct State {
     /// The keys that just finished a recording are still down: their typing and release are ignored.
     swallow_keys: bool,
     slot_notes: [Option<String>; 5],
-    /// Why Print Screen couldn't be taken, when Replace Snipping Tool is on.
+    /// Why Print Screen couldn't be registered, when it's switched on.
     print_screen_problem: Option<String>,
     tool_listening: Option<usize>,
     tool_note: Option<String>,
@@ -995,6 +1003,8 @@ struct Layout<'a> {
     reserve: Vec<String>,
     /// Key caps for the next row.
     caps: Vec<String>,
+    /// Keys for the next row to show large, in place of its label.
+    lead: Option<String>,
 }
 
 impl Layout<'_> {
@@ -1059,7 +1069,8 @@ impl Layout<'_> {
         let desc_lines = if desc.is_empty() { Vec::new() } else { self.s.wrap(desc, SMALL, text_w) };
         let reserved = std::mem::take(&mut self.reserve).iter().map(|d| self.s.wrap(d, SMALL, text_w).len()).max().unwrap_or(0);
         let lines = desc_lines.len().max(reserved) as i32;
-        let mut h = if lines == 0 { self.px(46.0) } else { self.px(31.0) + self.s.line_h(SMALL) * lines + self.px(12.0) };
+        let lead = self.lead.take();
+        let mut h = if lines == 0 { self.px(46.0) } else { desc_top(self.s, lead.is_some()) + self.s.line_h(SMALL) * lines + self.px(12.0) };
         let below = self.y + h - self.px(2.0);
         if let Some((_, _, _, ch)) = &control {
             h = if stack { h + ch + self.px(12.0) } else { h.max(ch + self.px(24.0)) };
@@ -1076,8 +1087,14 @@ impl Layout<'_> {
         } else {
             (x + w - pad - control_w - self.px(20.0), h / 2)
         };
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_dy, caps_on });
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl, toggles, icon: None, caps, caps_right, caps_dy, caps_on, lead });
         self.y += h + self.px(1.0);
+    }
+
+    /// A switch for the keys `lead`, which it shows large in place of a label.
+    fn key_toggle(&mut self, lead: &str, label: &str, desc: &str, tone: Tone, ctl: Ctl, on: bool) {
+        self.lead = Some(lead.to_string());
+        self.toggle(label, desc, tone, ctl, on);
     }
 
     fn toggle(&mut self, label: &str, desc: &str, tone: Tone, ctl: Ctl, on: bool) {
@@ -1110,10 +1127,15 @@ impl Layout<'_> {
         }
         let h = top + ch + extra_h + self.px(14.0) - self.y;
         let rect = IRect::new(x, self.y, w, h);
-        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_dy: 0, caps_on: true });
+        self.scene.rows.push(Row { rect, label: label.to_string(), label_x: x + pad, desc: desc_lines, tone, ctl: Some(ctl), toggles: false, icon: None, caps: Vec::new(), caps_right: 0, caps_dy: 0, caps_on: true, lead: None });
         self.y += h + self.px(1.0);
         IRect::new(x + pad, top + ch, w - 2 * pad, extra_h)
     }
+}
+
+/// How far below a row's top its description starts: under its label, or under large keys.
+fn desc_top(s: &State, lead: bool) -> i32 {
+    if lead { s.px(LEAD_TOP + LEAD_CAP_H + 8.0) } else { s.px(31.0) }
 }
 
 fn layout(s: &State) -> Scene {
@@ -1122,7 +1144,7 @@ fn layout(s: &State) -> Scene {
     }
     let (width, _) = s.size();
     let x = s.px(NAV_W) + s.px(MARGIN);
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(6.0), x, w: width - x - s.px(MARGIN), reserve: Vec::new(), caps: Vec::new(), lead: None };
     l.title(TABS[s.page]);
     match s.page {
         0 => general_page(&mut l),
@@ -1167,7 +1189,7 @@ fn shortcuts_page(l: &mut Layout) {
     let s = l.s;
     // Windows' own capture keys first, then Prism's.
     l.section("Capture keys");
-    snipping_row(l);
+    windows_key_rows(l);
     for slot in 0..SHORTCUTS.len() {
         shortcut_row(l, slot);
     }
@@ -1214,6 +1236,7 @@ fn shortcuts_page(l: &mut Layout) {
             caps_right: 0,
             caps_dy: 0,
             caps_on: true,
+            lead: None,
         });
     }
     let rows = (Tool::ALL.len() as i32 + columns - 1) / columns;
@@ -1495,15 +1518,27 @@ fn import_or_undo(s: &mut State) {
             *note = Some(format!("{problem}. Click to try another."));
         }
     }
-    s.print_screen_problem = applied.hotkey_problems.iter().find(|(at, _)| *at == crate::app::PRINT_SCREEN_SLOT).map(|(_, problem)| {
-        format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
-    });
-    s.snipping_failed = s.settings.replace_snipping && !applied.snipping_ok;
-    s.snipping_unnoted = applied.snipping_unnoted.filter(|_| s.settings.replace_snipping);
+    note_key_trouble(s, &applied);
     s.restage();
 }
 
+/// Keeps what went wrong with Snipping Tool's keys, for their rows to say. A key whose switch
+/// didn't move keeps what it said before.
+fn note_key_trouble(s: &mut State, applied: &Applied) {
+    for (key, how) in &applied.windows_keys {
+        s.key_trouble.retain(|(other, _)| other != key);
+        if s.settings.takes(*key) && *how != app::Takeover::Done {
+            s.key_trouble.push((*key, *how));
+        }
+    }
+    s.print_screen_problem = applied.hotkey_problems.iter().find(|(at, _)| *at == app::PRINT_SCREEN_SLOT).map(|(_, problem)| {
+        format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
+    });
+}
+
 thread_local! {
+    /// The DPI a preview is drawn at, when it's told one.
+    static PREVIEW_DPI: Cell<Option<u32>> = const { Cell::new(None) };
     /// Where the update has got to, as a preview shows it.
     static PREVIEW_UPDATE: std::cell::RefCell<Option<crate::update::Phase>> = const { std::cell::RefCell::new(None) };
 }
@@ -1521,37 +1556,101 @@ pub fn refresh() {
     }
 }
 
-/// Replace Snipping Tool, with its keys and what it's doing now, and then what Win+S does,
-/// since Windows lets go of it along with Win+Shift+S.
-fn snipping_row(l: &mut Layout) {
-    let s = l.s;
-    let waiting = !s.preview && s.settings.replace_snipping && app::snip_key_waiting();
-    // Asked of the app each time, as it's the app that knows: it's still so after a restart,
-    // and stops being so the moment Windows lets the settings be put back.
-    let owed = !s.preview && !s.settings.replace_snipping && app::snipping_hand_back_owed();
-    let (snip, snip_tone) = match (&s.print_screen_problem, s.snipping_failed, s.settings.replace_snipping) {
-        (_, true, true) if s.snipping_unnoted == Some(app::NotNoted::Unread) => (SNIPPING_UNREAD.to_string(), Tone::Warning),
-        (_, true, true) if s.snipping_unnoted.is_some() => (SNIPPING_NOT_NOTED.to_string(), Tone::Warning),
-        (Some(problem), _, true) => (problem.clone(), Tone::Warning),
-        (_, true, true) => (SNIPPING_FAILED.to_string(), Tone::Warning),
-        (_, _, true) if waiting => (SNIPPING_WAITING.to_string(), Tone::Subtle),
-        (_, _, true) => (SNIPPING_ON.to_string(), Tone::Subtle),
-        _ if owed => (SNIPPING_OWED.to_string(), Tone::Warning),
-        _ => (SNIPPING_OFF.to_string(), Tone::Subtle),
-    };
-    l.caps = SNIPPING_KEYS.iter().map(|k| k.to_string()).collect();
-    l.toggle("Replace Snipping Tool", &snip, snip_tone, Ctl::Snipping, s.settings.replace_snipping);
-    if s.settings.replace_snipping {
-        let search = if s.settings.win_s_search { SEARCH_ON } else { SEARCH_OFF };
-        l.caps = vec!["Win+S".to_string()];
-        l.toggle("Win+S opens Windows Search", search, Tone::Subtle, Ctl::WinSearch, s.settings.win_s_search);
+/// The settings changed outside the windows that show them: the file was edited, or could be read
+/// at last. They take them over once whoever noticed is done.
+pub fn settings_changed() {
+    for hwnd in [CURRENT.with(|c| c.get()), CURRENT_WELCOME.with(|c| c.get())].into_iter().flatten() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SETTINGS, WPARAM(0), LPARAM(0));
+        }
     }
+}
+
+/// Show `now` in place of the settings the window had. A text box that's open and hasn't been
+/// typed in takes the new text too: it would otherwise save the old over it when it closes.
+fn take_settings(s: &mut State, now: Settings) {
+    if s.settings == now {
+        return;
+    }
+    let untouched = s.editing.filter(|field| edit_text(s.edit) == field_value(s, *field));
+    s.settings = now;
+    if let Some(field) = untouched {
+        let value = field_value(s, field);
+        if edit_text(s.edit) != value {
+            unsafe {
+                let _ = SetWindowTextW(s.edit, PCWSTR(wide(&value).as_ptr()));
+            }
+        }
+    }
+    apply_palette(s);
+    s.restage();
+}
+
+/// A switch for each of Snipping Tool's keys, with what it's doing now. The welcome shows the
+/// keys large, as the answers to its question. In Settings, what Win+S does comes after
+/// Win+Shift+S, since Windows lets go of the two together.
+fn windows_key_rows(l: &mut Layout) {
+    let s = l.s;
+    for key in WindowsKey::ALL {
+        let on = s.settings.takes(key);
+        let (desc, tone) = key_state(s, key);
+        let label = format!("{} opens Prism", spoken(key.keys()));
+        if s.welcome.is_some() {
+            l.key_toggle(key.keys(), &label, &desc, tone, Ctl::TakeKey(key), on);
+            continue;
+        }
+        l.caps = vec![key.keys().to_string()];
+        l.toggle(&label, &desc, tone, Ctl::TakeKey(key), on);
+        if key == WindowsKey::WinShiftS && on {
+            let search = if s.settings.win_s_search { SEARCH_ON } else { SEARCH_OFF };
+            l.caps = vec!["Win+S".to_string()];
+            l.toggle("Win+S opens Windows Search", search, Tone::Subtle, Ctl::WinSearch, s.settings.win_s_search);
+        }
+    }
+}
+
+/// What one of Snipping Tool's keys is doing now, or what went wrong with it.
+fn key_state(s: &State, key: WindowsKey) -> (String, Tone) {
+    let trouble = s.key_trouble.iter().find(|(other, _)| *other == key).map(|(_, how)| *how);
+    if s.settings.takes(key) {
+        match trouble {
+            Some(app::Takeover::NotNoted(app::NotNoted::Unread)) => return (KEY_UNREAD.to_string(), Tone::Warning),
+            Some(app::Takeover::NotNoted(app::NotNoted::Unsaved)) => return (KEY_NOT_NOTED.to_string(), Tone::Warning),
+            _ => {}
+        }
+        if key == WindowsKey::PrintScreen
+            && let Some(problem) = &s.print_screen_problem
+        {
+            return (problem.clone(), Tone::Warning);
+        }
+        if trouble.is_some() {
+            return (KEY_FAILED.to_string(), Tone::Warning);
+        }
+        let waiting = key == WindowsKey::WinShiftS && !s.preview && app::snip_key_waiting();
+        return (if waiting { KEY_WAITING } else { KEY_ON }.to_string(), Tone::Subtle);
+    }
+    // Asked of the app each time, as it's the app that knows: it's still so after a restart,
+    // and stops being so the moment Windows lets the setting be put back.
+    if !s.preview && app::key_hand_back_owed(key) {
+        return (KEY_OWED.to_string(), Tone::Warning);
+    }
+    let off = match key {
+        WindowsKey::WinShiftS if crate::system::win_s_keys_off() => WIN_SHIFT_S_DEAD,
+        WindowsKey::WinShiftS => WIN_SHIFT_S_OFF,
+        WindowsKey::PrintScreen if crate::system::snipping_owns_printscreen() => PRINT_SCREEN_OFF,
+        WindowsKey::PrintScreen => PRINT_SCREEN_COPIES,
+    };
+    (off.to_string(), Tone::Subtle)
 }
 
 /// One of Prism's shortcuts, recorded by clicking it and pressing keys.
 fn shortcut_row(l: &mut Layout, slot: usize) {
     let s = l.s;
-    let (label, about) = SHORTCUTS[slot];
+    let (mut label, mut about) = SHORTCUTS[slot];
+    if slot == 0 && s.welcome.is_some() {
+        // There it's one of the answers to which keys open Prism.
+        (label, about) = OWN_SHORTCUT;
+    }
     let (desc, tone) = if s.recording == Some(slot) {
         (RECORDING_NOTE.to_string(), Tone::Accent)
     } else if let Some(problem) = &s.slot_notes[slot] {
@@ -1606,7 +1705,7 @@ impl Step {
         match self {
             Step::Welcome => "Welcome",
             Step::Import => "Import",
-            Step::Shortcut => "Shortcut",
+            Step::Shortcut => "Keys",
             Step::Capturing => "Capturing",
             Step::Done => "Done",
         }
@@ -1633,6 +1732,9 @@ const BUTTON_W: f32 = 128.0;
 const LOGO_MS: f32 = 800.0;
 
 const BIG_CAP_H: f32 = 52.0;
+/// The keys the welcome offers, and how far below their row's top they are.
+const LEAD_CAP_H: f32 = 30.0;
+const LEAD_TOP: f32 = 14.0;
 
 fn rail_w(s: &State) -> i32 {
     s.px(RAIL_W)
@@ -1666,7 +1768,7 @@ fn capture_keys(s: &State) -> (String, Vec<String>) {
 }
 
 fn welcome_layout(s: &State, page: usize) -> Scene {
-    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), reserve: Vec::new(), caps: Vec::new() };
+    let mut l = Layout { s, scene: Scene::default(), y: s.px(PAGE_TOP), x: content_x(s), w: content_w(s), reserve: Vec::new(), caps: Vec::new(), lead: None };
     let title_gap = 6.0;
     let step = welcome_steps(s).get(page).copied().unwrap_or(Step::Done);
     match step {
@@ -1686,15 +1788,9 @@ fn welcome_layout(s: &State, page: usize) -> Scene {
             l.end_section();
         }
         Step::Shortcut => {
-            l.text("Your shortcut", TITLE, Tone::Text, title_gap);
-            l.text("Press it anywhere, in any app, to capture a region or a window.", BODY, Tone::Subtle, 18.0);
-            let (keys, others) = capture_keys(s);
-            if !keys.is_empty() {
-                let h = big_caps_h(s, &others);
-                l.scene.big_caps = Some((keys, others, l.y));
-                l.y += h + s.px(22.0);
-            }
-            snipping_row(&mut l);
+            l.text("Which keys should open Prism?", TITLE, Tone::Text, title_gap);
+            l.text("Pick as many as you like. They capture a region or a window from any app, and turning one off gives it back to Windows.", BODY, Tone::Subtle, 22.0);
+            windows_key_rows(&mut l);
             shortcut_row(&mut l, 0);
             l.end_section();
             l.note("The other shortcuts, for the whole screen, copying text and the last region, are in Settings, under Shortcuts.", Tone::Muted);
@@ -1853,15 +1949,31 @@ fn draw_big_caps(s: &State, pm: &mut PixmapMut, keys: &str, others: &[String], t
         s.draw_text(pm, "or", SMALL, left, middle - or_h / 2, s.palette.muted);
         draw_cap_groups(s, pm, others, left + total, middle, 1.0);
     }
+    let left = content_x(s) + (content_w(s) - large_caps_width(s, keys, BIG_CAP_H)) / 2 + s.page_dx(top);
+    draw_large_caps(s, pm, keys, left, top, BIG_CAP_H);
+}
+
+/// The keys of a shortcut drawn as large caps `height` tall, each with its width, their lettering,
+/// and the gap between them.
+fn large_caps<'a>(s: &State, keys: &'a str, height: f32) -> (Vec<(&'a str, i32)>, Font, i32) {
+    let font = Font { px: (height * 0.42).round().max(14.0), weight: 600 };
+    let pad = s.px(height * 0.42);
+    let caps = keys.split('+').map(|k| hotkey::cap_label(k.trim())).map(|name| (name, (s.measure(name, font).0 + pad * 2).max(s.px(height)))).collect();
+    (caps, font, s.px(height * 0.23))
+}
+
+fn large_caps_width(s: &State, keys: &str, height: f32) -> i32 {
+    let (caps, _, gap) = large_caps(s, keys, height);
+    caps.iter().map(|(_, w)| w).sum::<i32>() + gap * (caps.len() as i32 - 1)
+}
+
+/// Large key caps, with a lip along the bottom, from `x` and `top`.
+fn draw_large_caps(s: &State, pm: &mut PixmapMut, keys: &str, mut x: i32, top: i32, height: f32) {
     let p = s.palette;
-    let names: Vec<&str> = keys.split('+').map(|k| hotkey::cap_label(k.trim())).collect();
-    let font = Font { px: 22.0, weight: 600 };
-    let (h, gap, pad) = (s.px(BIG_CAP_H), s.px(12.0), s.px(22.0));
-    let widths: Vec<i32> = names.iter().map(|k| (s.measure(k, font).0 + pad * 2).max(h)).collect();
-    let total: i32 = widths.iter().sum::<i32>() + gap * (names.len() as i32 - 1);
-    let mut x = content_x(s) + (content_w(s) - total) / 2 + s.page_dx(top);
-    let radius = s.px(11.0) as f32;
-    for (name, w) in names.iter().zip(widths) {
+    let (caps, font, gap) = large_caps(s, keys, height);
+    let h = s.px(height);
+    let radius = s.px(height * 0.21) as f32;
+    for (name, w) in caps {
         let (fx, fy, fw, fh) = (x as f32, top as f32, w as f32, h as f32);
         fill_rr(pm, fx, fy + 2.0 * s.scale, fw, fh, radius, p.ink(0.16));
         fill_rr(pm, fx, fy, fw, fh - 2.0 * s.scale, radius, over(over(p.bg, p.ink(0.07)), p.ink(0.08)));
@@ -1924,7 +2036,8 @@ fn where_desc(i: usize) -> String {
 
 /// What the next file will be called.
 fn example_name(s: &State) -> String {
-    let pattern = if s.settings.file_name.trim().is_empty() { Settings::default().file_name } else { s.settings.file_name.clone() };
+    let pattern = shown_value(s, Field::FileName);
+    let pattern = if pattern.trim().is_empty() { Settings::default().file_name } else { pattern };
     format!("{}.png", naming::format_name(&pattern, crate::util::now_stamp(), 1920, 1080))
 }
 
@@ -2152,13 +2265,18 @@ fn draw_row(s: &mut State, pm: &mut PixmapMut, row: &Row, header: i32, height: i
         let box_ = IRect::new(label_x - s.px(30.0), r.y, s.px(22.0), r.h);
         ui::icon(pm, &s.font, Btn::Tool(tool), box_, p.secondary, s.scale, IconExtra { color: p.secondary, width: 4.0 });
     }
-    s.draw_text(pm, &row.label, LABEL, label_x, label_y, p.text);
+    match &row.lead {
+        Some(keys) => {
+            draw_large_caps(s, pm, keys, label_x, r.y + s.px(LEAD_TOP), LEAD_CAP_H);
+        }
+        None => s.draw_text(pm, &row.label, LABEL, label_x, label_y, p.text),
+    }
     if !row.caps.is_empty() {
         draw_cap_groups(s, pm, &row.caps, row.caps_right + (label_x - row.label_x), r.y + row.caps_dy, if row.caps_on { 1.0 } else { 0.4 });
     }
     let line_h = s.line_h(SMALL);
     for (i, text) in row.desc.iter().enumerate() {
-        s.draw_text(pm, text, SMALL, label_x, r.y + s.px(31.0) + i as i32 * line_h, p.tone(row.tone));
+        s.draw_text(pm, text, SMALL, label_x, r.y + desc_top(s, row.lead.is_some()) + i as i32 * line_h, p.tone(row.tone));
     }
 }
 
@@ -2172,7 +2290,7 @@ fn switch_off(p: &Palette, lit: f32) -> Rgba {
 
 /// The knob of a switch that's off.
 fn switch_knob_off(p: &Palette) -> Rgba {
-    if p.dark { rgb(0xE4, 0xE4, 0xE8) } else { rgb(0xFF, 0xFF, 0xFF) }
+    if p.dark { rgb(0xE5, 0xE5, 0xE5) } else { rgb(0xFF, 0xFF, 0xFF) }
 }
 
 fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
@@ -2348,17 +2466,17 @@ fn draw_control(s: &mut State, pm: &mut PixmapMut, c: &Control) {
             // Editing, its fill matches the text box laid over it.
             fill_rr(pm, x, y, w, h, radius, if editing { edit_background(&p) } else { p.ink(0.035 + 0.025 * lit) });
             stroke_rr(pm, x, y, w, h, radius, s.scale.max(1.0).round(), mix(p.line(0.09 + 0.04 * lit), alpha(p.accent, 0.9), focus));
-            if editing && !s.preview {
-                return;
+            // The text box draws its own text, but not in a picture of the window.
+            if !editing || s.preview {
+                let pad = s.px(12.0);
+                let (value, hint) = match field {
+                    Field::Folder => (s.settings.save_dir.clone(), crate::util::default_save_dir().display().to_string()),
+                    Field::FileName => (s.settings.file_name.clone(), Settings::default().file_name),
+                };
+                let (text, color) = if value.is_empty() { (hint, p.muted) } else { (value, p.text) };
+                let text = s.elide(&text, BODY, r.w - 2 * pad);
+                s.draw_text(pm, &text, BODY, r.x + pad, r.y + (r.h - s.line_h(BODY)) / 2, color);
             }
-            let pad = s.px(12.0);
-            let (value, hint) = match field {
-                Field::Folder => (s.settings.save_dir.clone(), crate::util::default_save_dir().display().to_string()),
-                Field::FileName => (s.settings.file_name.clone(), Settings::default().file_name),
-            };
-            let (text, color) = if value.is_empty() { (hint, p.muted) } else { (value, p.text) };
-            let text = s.elide(&text, BODY, r.w - 2 * pad);
-            s.draw_text(pm, &text, BODY, r.x + pad, r.y + (r.h - s.line_h(BODY)) / 2, color);
             if *field == Field::FileName {
                 // What the next file will be called, at the right of the line below.
                 let example = example_name(s);
@@ -2833,19 +2951,25 @@ fn commit(s: &mut State, change: impl Fn(&mut Settings)) -> Applied {
     change(&mut s.settings);
     s.restage();
     if s.preview {
-        return Applied { saved: Saved::Yes, hotkey_problems: Vec::new(), snipping_ok: true, snipping_unnoted: None };
+        return Applied { saved: Saved::Yes, ..Applied::default() };
     }
     let applied = app::update_settings(&change);
+    // The file may have been read again on the way, with more in it that's new than this change.
+    if let Some(now) = app::settings_snapshot() {
+        take_settings(s, now);
+    }
     // The change is in effect either way. What's said is whether it will still be there next time.
     match applied.saved {
         Saved::Yes => show_saved(s, "Saved", false),
         Saved::FileHasError => show_saved(s, NOT_SAVED_FILE_ERROR, true),
+        Saved::CouldNotRead => show_saved(s, NOT_SAVED_NO_READ, true),
         Saved::CouldNotWrite => show_saved(s, NOT_SAVED_NO_WRITE, true),
     }
     applied
 }
 
 const NOT_SAVED_FILE_ERROR: &str = "Not saved: the settings file has an error";
+const NOT_SAVED_NO_READ: &str = "Not saved: couldn't read the settings file";
 const NOT_SAVED_NO_WRITE: &str = "Not saved: couldn't write the settings file";
 const NOT_CHANGED_AUTOSTART: &str = "Not changed: Windows wouldn't allow it";
 
@@ -2951,14 +3075,17 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
             }
             s.restage();
         }
-        Ctl::Snipping => {
-            let on = !s.settings.replace_snipping;
-            let applied = commit(s, |settings| settings.replace_snipping = on);
-            s.snipping_failed = on && !applied.snipping_ok;
-            s.snipping_unnoted = applied.snipping_unnoted.filter(|_| on);
-            s.print_screen_problem = applied.hotkey_problems.iter().find(|(at, _)| *at == crate::app::PRINT_SCREEN_SLOT).map(|(_, problem)| {
-                format!("{problem}. Sign out and back in once, then try again, so Windows lets go of it.")
-            });
+        Ctl::TakeKey(key) => {
+            let on = !s.settings.takes(key);
+            let clash = (0..SHORTCUTS.len()).find(|slot| hotkey::same(shortcut(&s.settings.hotkeys, *slot), key.keys()));
+            if let Some(slot) = clash.filter(|_| on) {
+                // Two shortcuts can't share a key. The one that has it says so, to be changed first.
+                s.slot_notes[slot] = Some(format!("This already uses {}. Change it first, then turn that switch on.", spoken(key.keys())));
+                s.restage();
+                return;
+            }
+            let applied = commit(s, |settings| settings.set_takes(key, on));
+            note_key_trouble(s, &applied);
             s.restage();
         }
         Ctl::Recorder(slot) if part == 1 => {
@@ -3125,6 +3252,11 @@ fn field_value(s: &State, field: Field) -> String {
     }
 }
 
+/// What a field shows: what's being typed in it, or else its setting.
+fn shown_value(s: &State, field: Field) -> String {
+    if s.editing == Some(field) { edit_text(s.edit) } else { field_value(s, field) }
+}
+
 fn field_ctl(field: Field) -> Ctl {
     match field {
         Field::Folder => Ctl::Folder,
@@ -3239,6 +3371,8 @@ fn set_field(s: &mut State, field: Field, text: String) {
             }
         }
         Field::FileName => {
+            // Left empty it means the usual name, as the hint in the box says.
+            let text = if text.trim().is_empty() { Settings::default().file_name } else { text };
             if text != s.settings.file_name {
                 commit(s, |settings| settings.file_name = text.clone());
             }
@@ -3340,8 +3474,15 @@ fn stop_recording_quietly(s: &mut State, slot: usize) {
 /// Puts a recorded shortcut into effect, or says why it can't be used. One taken by another app
 /// leaves the old one working.
 fn use_shortcut(s: &mut State, slot: usize, text: String) {
-    if slot != 0 && s.settings.replace_snipping && prism_core::settings::is_print_screen(&text) {
-        s.slot_notes[slot] = Some("Print Screen captures a region while Replace Snipping Tool is on. Click to try another.".into());
+    // On its own, Print Screen captures a region or nothing: it has a switch for that, which also
+    // tells Windows to let go of it.
+    let taken = if prism_core::settings::is_print_screen(&text) && (slot == 0 || s.settings.take_print_screen) {
+        Some(if slot == 0 { "Print Screen has a switch of its own, just above. Click to try another." } else { "Print Screen already opens Prism. Click to try another." })
+    } else {
+        (s.settings.take_win_shift_s && hotkey::same(&text, WindowsKey::WinShiftS.keys())).then_some("Win+Shift+S already opens Prism. Click to try another.")
+    };
+    if let Some(taken) = taken {
+        s.slot_notes[slot] = Some(taken.into());
         stop_recording_quietly(s, slot);
         return;
     }
@@ -3420,9 +3561,9 @@ fn tool_key_pressed(s: &mut State, i: usize, vk: u16) {
             stop_tool_listening(s);
             s.swallow_keys = true;
             if letter != s.settings.tool_keys.key(tool) {
-                let mut keys = s.settings.tool_keys.clone();
-                keys.set(tool, letter);
-                commit(s, |settings| settings.tool_keys = keys.clone());
+                commit(s, |settings| {
+                    settings.tool_keys.set(tool, letter);
+                });
             }
         }
         Some(letter) if ToolKeys::usable(letter) => {
@@ -3474,7 +3615,8 @@ fn ctl_number(ctl: Ctl) -> i32 {
         Ctl::Accent => 6,
         Ctl::CheckUpdates => 7,
         Ctl::Update => 8,
-        Ctl::Snipping => 9,
+        Ctl::TakeKey(WindowsKey::WinShiftS) => 9,
+        Ctl::TakeKey(WindowsKey::PrintScreen) => 32,
         Ctl::WinSearch => 10,
         Ctl::ResetToolKeys => 11,
         Ctl::LiveCapture => 12,
@@ -3497,7 +3639,7 @@ fn ctl_number(ctl: Ctl) -> i32 {
         Ctl::FileName => 29,
         Ctl::ImportFrom => 30,
         Ctl::Import => 31,
-        Ctl::Report => 32,
+        Ctl::Report => 33,
         Ctl::Recorder(slot) => 40 + slot.min(9) as i32,
         Ctl::Chip(i) => 50 + i.min(9) as i32,
         Ctl::ToolKey(i) => 60 + i.min(39) as i32,
@@ -3680,7 +3822,7 @@ fn control_nodes(s: &State, out: &mut Spoken, c: &Control, row: Option<&Row>, at
             if *field == Field::FileName {
                 help = format!("{help} The next one would be {}.", example_name(s));
             }
-            out.act(Node::new(node_id(ctl, 0), Role::Edit, label, rect).value(field_value(s, *field)).help(help).offscreen(off), ctl, 0);
+            out.act(Node::new(node_id(ctl, 0), Role::Edit, label, rect).value(shown_value(s, *field)).help(help).offscreen(off), ctl, 0);
         }
     }
 }
@@ -4301,6 +4443,8 @@ fn on_paint(s: &mut State) {
 
 /// Asks the window to lay its page out again: posted by [`refresh`] when it couldn't do so itself.
 const WM_RESTAGE: u32 = WM_APP + 0x41;
+/// The settings were read again: see [`settings_changed`].
+const WM_SETTINGS: u32 = WM_APP + 0x42;
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match crate::crash::guard(|| unsafe { handle_message(hwnd, message, wparam, lparam) }) {
@@ -4345,6 +4489,10 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
                 }
                 return LRESULT(0);
             }
+            // Alt+F4 and the window's own menu. Windows sends WM_CLOSE from inside its answer to
+            // this, which would stand aside below if this had the window's state at the time: what
+            // was being typed would be lost, and the welcome would come back.
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_CLOSE as usize => return DefWindowProcW(hwnd, message, wparam, lparam),
             _ => {}
         }
         let Some(shared) = shared(hwnd) else {
@@ -4372,6 +4520,12 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
             }
             crate::a11y::WM_A11Y_ACT => {
                 accessible_act(s, wparam.0 as u32, lparam.0 as i32);
+                return LRESULT(0);
+            }
+            WM_SETTINGS => {
+                if let Some(now) = app::settings_snapshot().filter(|_| !s.preview) {
+                    take_settings(s, now);
+                }
                 return LRESULT(0);
             }
             WM_RESTAGE => {
@@ -4489,8 +4643,8 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
                 if HWND(lparam.0 as *mut _) == s.edit && code == EN_CHANGE && s.editing.is_some() {
                     SetTimer(Some(hwnd), TEXT_TIMER, TEXT_SAVE_DELAY_MS, None);
                     if s.editing == Some(Field::FileName) {
-                        // The example under it follows the typing.
-                        s.settings.file_name = edit_text(s.edit);
+                        // The example under it follows the typing. The setting doesn't, until
+                        // it's saved: that's how `set_field` knows there's something to save.
                         s.invalidate();
                     }
                 }
@@ -4570,7 +4724,7 @@ fn register_class() {
 /// The DPI and work area of the screen to open on: the pointer's.
 fn screen_to_open_on(preview: bool) -> (u32, Option<RECT>) {
     if preview {
-        return (unsafe { GetDpiForSystem() }, None);
+        return (PREVIEW_DPI.get().unwrap_or_else(|| unsafe { GetDpiForSystem() }), None);
     }
     unsafe {
         let mut point = POINT::default();
@@ -4734,8 +4888,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
             canvas: None,
             settings,
             autostart: if preview { false } else { crate::system::autostart_enabled() },
-            snipping_failed: false,
-            snipping_unnoted: None,
+            key_trouble: Vec::new(),
             scene: Scene::default(),
             scene_stale: true,
             anims: Anims::default(),
@@ -4792,7 +4945,7 @@ fn build(settings: Settings, preview: bool, welcome: bool) -> Option<HWND> {
 
 // --- Developer preview ------------------------------------------------------------------------
 
-/// `prism.exe --preview-settings <tab>[-recording|-problem|-saved|-end|-light|-hover] <out.png>`:
+/// `prism.exe --preview-settings <tab>[-winkey|-printkey|-recording|-problem|-saved|-end|-light|-hover|-at150] <out.png>`:
 /// draws Settings off-screen to a PNG and exits. Nothing is saved and nothing global is touched:
 /// no hotkeys, hook, tray icon or registry writes. The settings shown are read from the settings
 /// file, or the defaults if there isn't one.
@@ -4810,10 +4963,11 @@ pub fn preview(what: &str, out: &Path) -> i32 {
         },
     };
     let path = crate::util::data_dir().join("settings.json");
-    let text = std::fs::read_to_string(path).ok();
-    let settings = match Settings::load(text.as_deref()) {
-        Loaded::Ok(settings) | Loaded::Missing(settings) | Loaded::Invalid(settings, _) => settings,
+    let settings = match Settings::read(&path, 1, Settings::load) {
+        Loaded::Ok(settings) | Loaded::Missing(settings) | Loaded::Invalid(settings, _) | Loaded::Unreadable(settings, _) => settings,
     };
+    // "at150": at 150%, whatever this screen is at.
+    PREVIEW_DPI.set(extras.iter().find_map(|e| e.strip_prefix("at")?.parse::<u32>().ok()).map(|percent| percent * 96 / 100));
     let Some(hwnd) = build(settings, true, welcome_page.is_some()) else { return 3 };
     let Some(shared) = shared(hwnd) else { return 3 };
     let mut state = shared.borrow_mut();
@@ -4862,6 +5016,9 @@ pub fn preview(what: &str, out: &Path) -> i32 {
             "failed" => PREVIEW_UPDATE.with(|p| *p.borrow_mut() = Some(crate::update::Phase::Failed("Couldn't reach GitHub. Check your connection.".into()))),
             // The first app found, brought over.
             "imported" => import_or_undo(s),
+            // Snipping Tool's keys as taken.
+            "winkey" => s.settings.take_win_shift_s = true,
+            "printkey" => s.settings.take_print_screen = true,
             "recording" => start_recording(s, 0),
             "problem" => s.slot_notes[0] = Some("Ctrl+Alt+S is already used by another app, so Ctrl+Alt+Shift+S still works. Click to try another.".into()),
             "saved" => {
@@ -4880,7 +5037,7 @@ pub fn preview(what: &str, out: &Path) -> i32 {
                 s.near_bar = true;
                 BAR_AWAKE.with(|b| b.set(true));
             }
-            // "move744x222" and "click374x84": the pointer, at 100% scale from the window's corner.
+            // "move744x222", "press744x222" and "click374x84": the pointer, at 100% scale from the window's corner.
             other => {
                 let at = |rest: &str| {
                     let (x, y) = rest.split_once('x')?;
@@ -4893,6 +5050,10 @@ pub fn preview(what: &str, out: &Path) -> i32 {
                 } else if let Some((x, y)) = other.strip_prefix("move").and_then(at) {
                     render(s);
                     on_mouse_move(s, x, y);
+                } else if let Some((x, y)) = other.strip_prefix("press").and_then(at) {
+                    render(s);
+                    on_mouse_move(s, x, y);
+                    on_mouse_down(s, x, y);
                 } else if let Some((x, y)) = other.strip_prefix("click").and_then(at) {
                     render(s);
                     on_mouse_move(s, x, y);
@@ -4941,6 +5102,26 @@ pub fn preview(what: &str, out: &Path) -> i32 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A screen reader knows a control by its number, so two with the same one are the same to it.
+    #[test]
+    fn every_control_has_a_number_of_its_own() {
+        use Ctl::*;
+        let mut all = vec![
+            Tab, Minimize, Close, Back, Next, Autostart, Accent, CheckUpdates, Update, TakeKey(WindowsKey::WinShiftS), TakeKey(WindowsKey::PrintScreen), WinSearch, ResetToolKeys, LiveCapture, Magnifier,
+            Cursor, QuickFinish, AutoTool, StartColor, StartWidth, Smoothing, FinishKey, EnterAction, SaveCopies, Notify, PopupPosition, ToolbarPlace, Folder, Browse, OpenFolder, FileName, ImportFrom, Import,
+            Report,
+        ];
+        all.extend((0..10).map(Recorder));
+        all.extend((0..10).map(Chip));
+        all.extend((0..40).map(ToolKey));
+        let mut seen = std::collections::HashMap::new();
+        for ctl in all {
+            if let Some(other) = seen.insert(ctl_number(ctl), ctl) {
+                panic!("{ctl:?} and {other:?} have the same number");
+            }
+        }
+    }
 
     #[test]
     fn every_shortcut_field_reads_and_writes_its_own_setting() {
@@ -5116,6 +5297,82 @@ mod tests {
             assert!(ids.contains(&focus), "{what}: the focus is on something that isn't there");
         }
         tree
+    }
+
+    #[test]
+    fn a_typed_file_name_is_a_change_to_save() {
+        let window = Hidden::new(false);
+        let edit = {
+            let mut state = window.state.borrow_mut();
+            let s = &mut *state;
+            let page = (0..TABS.len()).find(|page| {
+                go_page(s, *page);
+                s.control(Ctl::FileName).is_some()
+            });
+            assert!(page.is_some(), "the page with the file name");
+            begin_edit(s, Field::FileName, None);
+            assert_eq!(s.editing, Some(Field::FileName));
+            s.edit
+        };
+        let before = Settings::default().file_name;
+        // With everything selected, typing takes its place. Windows calls the window back for
+        // each letter, so its state is free meanwhile.
+        for letter in "mine".encode_utf16() {
+            unsafe {
+                SendMessageW(edit, WM_CHAR, Some(WPARAM(letter as usize)), Some(LPARAM(1)));
+            }
+        }
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        assert_eq!(edit_text(edit), "mine");
+        assert_eq!(s.settings.file_name, before, "not the setting yet, or there'd be nothing to save");
+        assert_eq!(example_name(s), "mine.png");
+        commit_text(s);
+        assert_eq!(s.settings.file_name, "mine");
+        end_edit(s, true);
+        assert_eq!(s.settings.file_name, "mine");
+        set_field(s, Field::FileName, " ".into());
+        assert_eq!(s.settings.file_name, before, "emptied, it's the usual name again");
+    }
+
+    #[test]
+    fn settings_read_again_reach_an_open_window_and_its_text_box() {
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        go_page(s, TAB_KEYS.iter().position(|key| *key == "saving").unwrap());
+        begin_edit(s, Field::FileName, None);
+        // Opened but not typed in: closing it mustn't put the old name over the new.
+        take_settings(s, Settings { file_name: "theirs".into(), ..Settings::default() });
+        assert_eq!(edit_text(s.edit), "theirs");
+        end_edit(s, true);
+        assert_eq!(s.settings.file_name, "theirs");
+        // Typed in: what was typed stays, and is what's saved.
+        begin_edit(s, Field::FileName, None);
+        unsafe {
+            let _ = SetWindowTextW(s.edit, w!("typed"));
+        }
+        take_settings(s, Settings { file_name: "newer".into(), ..Settings::default() });
+        end_edit(s, true);
+        assert_eq!(s.settings.file_name, "typed");
+    }
+
+    #[test]
+    fn closing_with_alt_f4_keeps_what_was_typed() {
+        let window = Hidden::new(false);
+        let edit = {
+            let mut state = window.state.borrow_mut();
+            let s = &mut *state;
+            go_page(s, TAB_KEYS.iter().position(|key| *key == "saving").unwrap());
+            begin_edit(s, Field::FileName, None);
+            s.edit
+        };
+        unsafe {
+            SendMessageW(edit, WM_CHAR, Some(WPARAM('x' as usize)), Some(LPARAM(1)));
+            SendMessageW(window.hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None);
+            assert!(!IsWindow(Some(window.hwnd)).as_bool(), "it closed");
+        }
+        assert_eq!(window.state.borrow().settings.file_name, "x");
     }
 
     #[test]
@@ -5426,37 +5683,118 @@ mod tests {
         assert!(s.scene_stale, "pressed as \"Install now\", which it no longer is, and dropped");
     }
 
+    /// What a screen reader is told of one of Snipping Tool's keys: its switch, and what's said
+    /// under it.
+    fn key_row(s: &mut State, key: WindowsKey) -> Option<(crate::a11y::Role, String)> {
+        stage(s);
+        accessible(s).0.nodes.into_iter().find(|node| node.id == node_id(Ctl::TakeKey(key), 0)).map(|node| (node.role, node.help))
+    }
+
     #[test]
-    fn why_snipping_tools_keys_were_left_alone_is_said_as_it_was() {
+    fn each_of_snipping_tools_keys_has_a_switch_of_its_own() {
+        use crate::a11y::{ACT_INVOKE, Role};
+        // On the Shortcuts page, and on the welcome's page that asks.
+        for welcome in [false, true] {
+            let window = Hidden::new(welcome);
+            let mut state = window.state.borrow_mut();
+            let s = &mut *state;
+            if welcome {
+                let step = welcome_steps(s).iter().position(|step| *step == Step::Shortcut).expect("the page that asks");
+                welcome_go(s, step);
+            } else {
+                go_page(s, 1);
+            }
+            let on = |s: &mut State| WindowsKey::ALL.map(|key| key_row(s, key).map(|(role, _)| role));
+            assert_eq!(on(s), [Some(Role::Switch(false)); 2], "neither until it's asked for");
+            accessible_act(s, ACT_INVOKE, node_id(Ctl::TakeKey(WindowsKey::WinShiftS), 0));
+            assert_eq!(on(s), [Some(Role::Switch(true)), Some(Role::Switch(false))]);
+            accessible_act(s, ACT_INVOKE, node_id(Ctl::TakeKey(WindowsKey::PrintScreen), 0));
+            assert_eq!(on(s), [Some(Role::Switch(true)); 2]);
+            accessible_act(s, ACT_INVOKE, node_id(Ctl::TakeKey(WindowsKey::WinShiftS), 0));
+            assert_eq!(on(s), [Some(Role::Switch(false)), Some(Role::Switch(true))]);
+            assert!(!s.settings.take_win_shift_s && s.settings.take_print_screen);
+        }
+    }
+
+    #[test]
+    fn the_welcome_asks_which_keys_open_prism() {
+        let window = Hidden::new(true);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        let step = welcome_steps(s).iter().position(|step| *step == Step::Shortcut).expect("the page that asks");
+        welcome_go(s, step);
+        stage(s);
+        assert_eq!(s.scene.notes[0].lines, ["Which keys should open Prism?"]);
+        // Win+Shift+S first, then Print Screen, then one of your own.
+        let asked: Vec<_> = s.scene.rows.iter().filter_map(|row| row.ctl).collect();
+        assert_eq!(asked, [Ctl::TakeKey(WindowsKey::WinShiftS), Ctl::TakeKey(WindowsKey::PrintScreen), Ctl::Recorder(0)]);
+        // All of it fits without scrolling, with everything on.
+        for key in WindowsKey::ALL {
+            s.settings.set_takes(key, true);
+        }
+        s.restage();
+        stage(s);
+        assert_eq!(s.max_scroll(), 0.0);
+    }
+
+    #[test]
+    fn print_screen_goes_by_its_switch() {
         let window = Hidden::new(false);
         let mut state = window.state.borrow_mut();
         let s = &mut *state;
-        let switch = node_id(Ctl::Snipping, 0);
-        let said = |s: &State| accessible(s).0.nodes.into_iter().find(|node| node.id == switch).map(|node| node.help);
-        let page = (0..TABS.len()).find(|page| {
-            go_page(s, *page);
-            stage(s);
-            said(s).is_some()
-        });
-        assert!(page.is_some(), "no page has the switch");
-        // Turned on, and the keys weren't taken.
-        s.settings.replace_snipping = true;
-        s.snipping_failed = true;
-        let mut left_alone = |why: Option<app::NotNoted>| {
-            s.snipping_unnoted = why;
+        go_page(s, 1);
+        let before = s.settings.clone();
+        // Not as Prism's own region shortcut, where it would be dropped at the next start.
+        use_shortcut(s, 0, "PrintScreen".into());
+        assert!(s.settings == before && s.slot_notes[0].is_some());
+        // Nor either key for something else, while it opens Prism.
+        s.settings.take_print_screen = true;
+        s.settings.take_win_shift_s = true;
+        let before = s.settings.clone();
+        use_shortcut(s, 1, "PrintScreen".into());
+        use_shortcut(s, 2, "Win+Shift+S".into());
+        assert!(s.settings == before && s.slot_notes[1].is_some() && s.slot_notes[2].is_some());
+        // And a shortcut that already has the key keeps it, and says so, until it's changed.
+        s.settings.take_print_screen = false;
+        s.settings.hotkeys.screen = "PrintScreen".into();
+        s.slot_notes = Default::default();
+        activate(s, Ctl::TakeKey(WindowsKey::PrintScreen), 0);
+        assert!(!s.settings.take_print_screen && s.slot_notes[1].is_some());
+        s.settings.hotkeys.screen = String::new();
+        activate(s, Ctl::TakeKey(WindowsKey::PrintScreen), 0);
+        assert!(s.settings.take_print_screen);
+    }
+
+    #[test]
+    fn why_a_key_was_left_alone_is_said_as_it_was() {
+        use app::{NotNoted, Takeover};
+        let window = Hidden::new(false);
+        let mut state = window.state.borrow_mut();
+        let s = &mut *state;
+        go_page(s, 1);
+        // Turned on, and Win+Shift+S wasn't taken.
+        for key in WindowsKey::ALL {
+            s.settings.set_takes(key, true);
+        }
+        let mut left_alone = |how: Takeover| {
+            note_key_trouble(s, &Applied { windows_keys: vec![(WindowsKey::WinShiftS, how), (WindowsKey::PrintScreen, Takeover::Done)], ..Applied::default() });
             s.restage();
-            stage(s);
-            said(s).unwrap_or_default()
+            let (_, other) = key_row(s, WindowsKey::PrintScreen).expect("its row");
+            assert!(other.ends_with(KEY_ON), "the other key is fine, and says so: {other}");
+            key_row(s, WindowsKey::WinShiftS).expect("its row").1
         };
-        // Windows wouldn't say how they were set: nothing about Prism's own file.
-        let unread = left_alone(Some(app::NotNoted::Unread));
-        assert!(unread.ends_with(SNIPPING_UNREAD) && !unread.contains("settings file"), "{unread}");
+        // Windows wouldn't say how it was set: nothing about Prism's own file.
+        let unread = left_alone(Takeover::NotNoted(NotNoted::Unread));
+        assert!(unread.ends_with(KEY_UNREAD) && !unread.contains("settings file"), "{unread}");
         // The note couldn't be saved: that's the file to look at.
-        let unsaved = left_alone(Some(app::NotNoted::Unsaved));
-        assert!(unsaved.ends_with(SNIPPING_NOT_NOTED) && unsaved.contains("settings file"), "{unsaved}");
-        // Noted, and Windows wouldn't give them up.
-        let failed = left_alone(None);
-        assert!(failed.ends_with(SNIPPING_FAILED), "{failed}");
+        let unsaved = left_alone(Takeover::NotNoted(NotNoted::Unsaved));
+        assert!(unsaved.ends_with(KEY_NOT_NOTED) && unsaved.contains("settings file"), "{unsaved}");
+        // Noted, and Windows wouldn't give it up.
+        let failed = left_alone(Takeover::Failed);
+        assert!(failed.ends_with(KEY_FAILED), "{failed}");
+        // Tried again, and it went through.
+        let taken = left_alone(Takeover::Done);
+        assert!(taken.ends_with(KEY_ON), "{taken}");
     }
 
     /// A UI Automation client on a thread of its own, as a screen reader is in a process of its

@@ -237,7 +237,7 @@ pub fn reveal_in_explorer(file: &Path) {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let args = wide(&format!("/select,\"{}\"", file.display()));
-    let exe = wide("explorer.exe");
+    let exe = wide_path(&crate::windows_files::explorer());
     unsafe {
         ShellExecuteW(None, windows::core::PCWSTR::null(), windows::core::PCWSTR(exe.as_ptr()), windows::core::PCWSTR(args.as_ptr()), None, SW_SHOWNORMAL);
     }

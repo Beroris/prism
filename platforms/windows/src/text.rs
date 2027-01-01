@@ -3,7 +3,7 @@
 //! lacks, at no dependency cost.
 
 use crate::util::wide;
-use prism_core::render::{TextMask, TextRaster};
+use prism_core::render::{OnLight, TextMask, TextRaster};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Foundation::COLORREF;
@@ -84,6 +84,17 @@ pub fn ui_face() -> &'static str {
         }
     })
 }
+
+/// GDI's greyscale antialiasing lifts the edges of white text so it doesn't look thin on black:
+/// a pixel half covered comes out 189 of 255, and one an eighth covered, 104. Dark text drawn with
+/// that coverage gets thick, smeared edges, so this takes it back to what was really covered.
+fn on_light() -> &'static [u8; 256] {
+    static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|lifted| ((lifted as f32 / 255.0).powf(GDI_LIFT) * 255.0).round() as u8))
+}
+
+/// The curve of that lift, measured from the 14 levels GDI has between none and all.
+const GDI_LIFT: f32 = 2.31;
 
 /// A piece of text as drawn: the words, their size in pixels, and their weight.
 type Drawn = (String, u32, u32);
@@ -207,7 +218,7 @@ impl GdiText {
             SelectObject(self.dc, old_font);
             SelectObject(self.dc, old_bmp);
             let _ = DeleteObject(dib.into());
-            Some(TextMask { w: bw as u32, h: bh as u32, data })
+            Some(TextMask { w: bw as u32, h: bh as u32, data, on_light: OnLight::Curve(on_light()) })
         }
     }
 
@@ -233,9 +244,19 @@ impl GdiText {
     }
 }
 
+impl prism_overlay::Text for GdiText {
+    fn measure(&self, text: &str, px: f32, bold: bool) -> (i32, i32) {
+        GdiText::measure(self, text, px, bold)
+    }
+
+    fn mask(&self, text: &str, px: f32, bold: bool) -> Option<std::rc::Rc<TextMask>> {
+        GdiText::mask(self, text, px, bold)
+    }
+}
+
 impl TextRaster for GdiText {
     fn raster(&self, text: &str, px: f32, bold: bool) -> Option<TextMask> {
-        self.mask(text, px, bold).map(|m| TextMask { w: m.w, h: m.h, data: m.data.clone() })
+        self.mask(text, px, bold).map(|m| (*m).clone())
     }
 }
 
@@ -247,5 +268,31 @@ impl Drop for GdiText {
             }
             let _ = DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The levels GDI gives for 2 to 15 sixteenths covered (it drops the first).
+    #[test]
+    fn dark_text_gets_what_was_really_covered() {
+        let lifted = [104, 124, 140, 154, 167, 178, 189, 199, 208, 217, 225, 233, 240, 248];
+        for (i, level) in lifted.into_iter().enumerate() {
+            let covered = (i as f32 + 2.0) / 16.0 * 255.0;
+            let got = on_light()[level] as f32;
+            assert!((got - covered).abs() <= 3.0, "{level} gives {got}, not {covered}");
+        }
+        assert_eq!((on_light()[0], on_light()[255]), (0, 255));
+    }
+
+    /// If Windows ever lifts text differently, the table is wrong: this is how it'd be noticed.
+    #[test]
+    fn gdi_still_lifts_text_as_measured() {
+        let text = GdiText::new();
+        let mask = text.mask_weight("Get started", 13.0, 500).unwrap();
+        let known = [0, 104, 124, 140, 154, 167, 178, 189, 199, 208, 217, 225, 233, 240, 248, 255];
+        assert!(mask.data.iter().all(|a| known.iter().any(|k| a.abs_diff(*k) <= 1)), "{:?}", mask.data);
     }
 }

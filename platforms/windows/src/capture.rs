@@ -5,11 +5,12 @@
 //! monitor in one call, in a few milliseconds.
 
 use prism_core::{IRect, Image};
+pub use prism_overlay::Monitor;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EnumDisplayMonitors, GetDC, HDC, HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
+    DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorInfo, GetIconInfo,
@@ -30,63 +31,94 @@ pub fn virtual_screen() -> IRect {
     }
 }
 
+/// A picture GDI can draw into and Prism can read and write directly: 32-bit, rows top-down.
+pub struct Dib {
+    pub dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    pub bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Dib {
+    pub fn new(w: i32, h: i32) -> Option<Dib> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let old = SelectObject(dc, bmp.into());
+            Some(Dib { dc, bmp, old, bits: bits as *mut u8, w, h })
+        }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 /// A small grab for the live magnifier, taken on every mouse move. It leaves out `CAPTUREBLT`,
 /// which can make the pointer flicker when used that often.
 pub fn grab_quick(area: IRect) -> Option<Image> {
-    grab_with(area, false, false)
+    if area.is_empty() {
+        return None;
+    }
+    grab_with(&Dib::new(area.w, area.h)?, area, false, false)
 }
 
 /// Copy `area` (screen coordinates) into a BGRA image. Pixels are made opaque.
 pub fn grab(area: IRect, with_cursor: bool) -> Option<Image> {
-    grab_with(area, with_cursor, true)
+    if area.is_empty() {
+        return None;
+    }
+    grab_with(&Dib::new(area.w, area.h)?, area, with_cursor, true)
 }
 
-fn grab_with(area: IRect, with_cursor: bool, layered: bool) -> Option<Image> {
-    if area.is_empty() {
+/// [`grab`], by way of a picture the caller has a use for afterwards. What's left in it is the
+/// screen, with noise for alpha.
+pub fn grab_through(dib: &Dib, area: IRect, with_cursor: bool) -> Option<Image> {
+    grab_with(dib, area, with_cursor, true)
+}
+
+fn grab_with(dib: &Dib, area: IRect, with_cursor: bool, layered: bool) -> Option<Image> {
+    if area.is_empty() || (dib.w, dib.h) != (area.w, area.h) {
         return None;
     }
     unsafe {
         let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: area.w,
-                biHeight: -area.h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return None;
-        };
-        let old = SelectObject(mem, dib.into());
-        let ok = BitBlt(mem, 0, 0, area.w, area.h, Some(screen), area.x, area.y, if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY }).is_ok();
-        if ok && with_cursor {
-            draw_cursor(mem, area.x, area.y);
-        }
-        let len = area.w as usize * area.h as usize * 4;
-        let mut data = Vec::with_capacity(len);
-        if ok {
-            data.extend_from_slice(std::slice::from_raw_parts(bits as *const u8, len));
-        }
-        SelectObject(mem, old);
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem);
+        let ok = BitBlt(dib.dc, 0, 0, area.w, area.h, Some(screen), area.x, area.y, if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY }).is_ok();
         ReleaseDC(None, screen);
         if !ok {
             return None;
         }
-        for p in data.chunks_exact_mut(4) {
-            p[3] = 255;
+        if with_cursor {
+            draw_cursor(dib.dc, area.x, area.y);
         }
-        Image::from_bgra(area.w as u32, area.h as u32, data)
+        // GDI may put drawing off: it has to be done before the pixels are read.
+        let _ = GdiFlush();
+        let px = std::slice::from_raw_parts(dib.bits, area.w as usize * area.h as usize * 4);
+        Image::from_screen(area.w as u32, area.h as u32, px)
     }
 }
 
@@ -171,19 +203,19 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
     }
 }
 
-/// Monitor rectangles in image coordinates.
-pub fn monitors(origin: (i32, i32)) -> Vec<IRect> {
-    let mut out: Vec<IRect> = Vec::new();
-    unsafe extern "system" fn proc_(_: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM) -> BOOL {
+/// The monitors, in image coordinates.
+pub fn monitors(origin: (i32, i32)) -> Vec<Monitor> {
+    let mut out: Vec<Monitor> = Vec::new();
+    unsafe extern "system" fn proc_(monitor: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM) -> BOOL {
         unsafe {
-            let out = &mut *(lp.0 as *mut Vec<IRect>);
+            let out = &mut *(lp.0 as *mut Vec<Monitor>);
             let r = &*r;
-            out.push(IRect::from_ltrb(r.left, r.top, r.right, r.bottom));
+            out.push(Monitor { rect: IRect::from_ltrb(r.left, r.top, r.right, r.bottom), scale: crate::util::monitor_scale(monitor) });
         }
         TRUE
     }
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(proc_), LPARAM(&mut out as *mut _ as isize));
     }
-    out.into_iter().map(|r| r.offset(-origin.0, -origin.1)).collect()
+    out.into_iter().map(|m| Monitor { rect: m.rect.offset(-origin.0, -origin.1), ..m }).collect()
 }

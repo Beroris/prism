@@ -6,8 +6,9 @@ use crate::doc::{Style, Tool, ToolKeys};
 use serde::{Deserialize, Serialize};
 
 /// 2 added `keys_before`. A file from version 1 with Replace Snipping Tool on had taken the keys
-/// without noting how Windows was set: see `Settings::sanitize`.
-pub const SCHEMA_VERSION: u32 = 2;
+/// without noting how Windows was set: see `Settings::sanitize`. 3 turned that one switch into
+/// one for each key.
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -125,29 +126,74 @@ impl FinishKey {
     }
 }
 
+/// The two keys Windows gives to Snipping Tool, which Prism can have instead. Each is taken and
+/// given back on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WindowsKey {
+    WinShiftS,
+    PrintScreen,
+}
+
+impl WindowsKey {
+    /// In the order they're offered.
+    pub const ALL: [WindowsKey; 2] = [WindowsKey::WinShiftS, WindowsKey::PrintScreen];
+
+    /// The key as shortcuts are written.
+    pub fn keys(self) -> &'static str {
+        match self {
+            WindowsKey::WinShiftS => "Win+Shift+S",
+            WindowsKey::PrintScreen => "PrintScreen",
+        }
+    }
+}
+
 /// How Windows' own shortcut settings were before Prism took Snipping Tool's keys, so handing
 /// them back, or uninstalling, leaves Windows as it was found rather than at its defaults.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Each key has its own part, which only means something while that key is held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeysBefore {
     /// Windows' "Use the Print screen key to open Snipping Tool" setting: its value, or `None`
     /// if it had never been set.
     pub print_screen: Option<u32>,
     /// Whether Explorer was already leaving the Win+S shortcuts alone.
     pub win_s_off: bool,
+    /// Whether Prism holds Print Screen, so `print_screen` is to be put back. A note from before
+    /// the keys could be taken separately doesn't say, and was always for both.
+    #[serde(default = "yes")]
+    pub print_screen_held: bool,
+    /// Whether Prism holds the Win+S shortcuts, so `win_s_off` is to be put back.
+    #[serde(default = "yes")]
+    pub win_s_held: bool,
 }
 
 impl KeysBefore {
     /// What versions before 2 put back, having noted nothing: Print Screen opens Snipping Tool,
     /// and Explorer has its Win+S shortcuts.
-    pub const ASSUMED: KeysBefore = KeysBefore { print_screen: Some(1), win_s_off: false };
+    pub const ASSUMED: KeysBefore = KeysBefore { print_screen: Some(1), win_s_off: false, print_screen_held: true, win_s_held: true };
+
+    pub fn holds(&self, key: WindowsKey) -> bool {
+        match key {
+            WindowsKey::WinShiftS => self.win_s_held,
+            WindowsKey::PrintScreen => self.print_screen_held,
+        }
+    }
+
+    /// The note once `key` has been given back: `None` when that was the last one held.
+    pub fn without(mut self, key: WindowsKey) -> Option<KeysBefore> {
+        match key {
+            WindowsKey::WinShiftS => (self.win_s_held, self.win_s_off) = (false, false),
+            WindowsKey::PrintScreen => (self.print_screen_held, self.print_screen) = (false, None),
+        }
+        (self.win_s_held || self.print_screen_held).then_some(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
-    /// Region capture. Clicking without dragging takes the window under the cursor. Print Screen
-    /// and Win+Shift+S capture a region too while `replace_snipping` is on, so this is a shortcut
-    /// of the user's own on top of those.
+    /// Region capture. Clicking without dragging takes the window under the cursor. Win+Shift+S
+    /// and Print Screen capture a region too while `take_win_shift_s` and `take_print_screen` are
+    /// on, so this is a shortcut of the user's own on top of those.
     pub region: String,
     /// Only read from older files, where `region` was Print Screen and this was a second
     /// shortcut. `sanitize` moves it into `region`.
@@ -177,7 +223,7 @@ pub fn is_print_screen(keys: &str) -> bool {
 
 impl Hotkeys {
     /// Older files kept Print Screen as the region shortcut and the user's own as a second one.
-    /// Print Screen now comes with `replace_snipping`, so the second one becomes the shortcut.
+    /// Print Screen now has `take_print_screen`, so the second one becomes the shortcut.
     fn upgrade(&mut self) {
         if is_print_screen(&self.region) || self.region.trim().is_empty() {
             self.region = std::mem::take(&mut self.region_alt);
@@ -235,21 +281,26 @@ pub struct Settings {
     /// How much freehand strokes are smoothed.
     pub smoothing: Smoothing,
     pub palette: Vec<Rgba>,
-    /// Whether the user was already asked about taking Print Screen over from Snipping Tool,
+    /// Whether the user was already asked about taking Snipping Tool's keys over,
     /// so they're asked once, not on every start.
     pub printscreen_prompted: bool,
-    /// Take Snipping Tool's shortcuts (Print Screen and Win+Shift+S) for this app. Turning it
-    /// off gives them back.
+    /// Only read from files before version 3, where one switch took both of Snipping Tool's keys.
+    /// `sanitize` turns it into the two below.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub replace_snipping: bool,
-    /// While `replace_snipping` is on, Win+S opens Windows Search. Taking Win+Shift+S from
+    /// Take Win+Shift+S from Snipping Tool for this app. Turning it off gives it back.
+    pub take_win_shift_s: bool,
+    /// Take Print Screen from Snipping Tool for this app. Turning it off gives it back.
+    pub take_print_screen: bool,
+    /// While `take_win_shift_s` is on, Win+S opens Windows Search. Taking Win+Shift+S from
     /// Windows turns off Win+S along with it, so Prism opens Search itself unless this is off.
     pub win_s_search: bool,
-    /// Set while Prism holds Snipping Tool's shortcuts: how Windows was set before it took them.
+    /// Set while Prism holds either of Snipping Tool's keys: how Windows was set before it took them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keys_before: Option<KeysBefore>,
     /// The welcome has been seen, so it doesn't open again. A settings file from before the
     /// welcome existed counts as seen: only someone new gets it.
-    #[serde(default = "seen")]
+    #[serde(default = "yes")]
     pub onboarded: bool,
     /// Look for a new version on start and once a day, download it in the background and offer
     /// to install it.
@@ -257,7 +308,7 @@ pub struct Settings {
     pub accent: Accent,
 }
 
-fn seen() -> bool {
+fn yes() -> bool {
     true
 }
 
@@ -289,6 +340,8 @@ impl Default for Settings {
             palette: Rgba::DEFAULT_PALETTE.to_vec(),
             printscreen_prompted: false,
             replace_snipping: false,
+            take_win_shift_s: false,
+            take_print_screen: false,
             win_s_search: true,
             keys_before: None,
             onboarded: false,
@@ -307,12 +360,31 @@ pub enum Loaded {
     /// The file didn't parse. Defaults are used and the file is left alone so nothing the user
     /// wrote is lost; the host should not overwrite it.
     Invalid(Settings, String),
+    /// There's a file, but it couldn't be read: another program has it locked, or this user may
+    /// not open it. Nothing is known of what it says, so the host should not overwrite it, and
+    /// should try again. Only [`Settings::read`] gives this.
+    Unreadable(Settings, String),
 }
 
 impl Settings {
     /// The style a new capture starts with: the last one used, with the chosen colour and size.
     pub fn starting_style(&self) -> Style {
         Style { color: self.start_color.unwrap_or(self.style.color), width: self.start_width.unwrap_or(self.style.width), ..self.style }
+    }
+
+    /// Whether Prism is to have one of Snipping Tool's keys.
+    pub fn takes(&self, key: WindowsKey) -> bool {
+        match key {
+            WindowsKey::WinShiftS => self.take_win_shift_s,
+            WindowsKey::PrintScreen => self.take_print_screen,
+        }
+    }
+
+    pub fn set_takes(&mut self, key: WindowsKey, on: bool) {
+        match key {
+            WindowsKey::WinShiftS => self.take_win_shift_s = on,
+            WindowsKey::PrintScreen => self.take_print_screen = on,
+        }
     }
 
     pub fn load(text: Option<&str>) -> Loaded {
@@ -323,6 +395,26 @@ impl Settings {
                 Loaded::Ok(s)
             }
             Err(e) => Loaded::Invalid(Settings::default(), e.to_string()),
+        }
+    }
+
+    /// Read and load the settings file, with `load` making sense of its text. Only a file that
+    /// isn't there is [`Loaded::Missing`]. One that can't be read is tried `tries` times, a
+    /// twentieth of a second apart, as a lock is often let go of at once.
+    pub fn read(path: &std::path::Path, tries: u32, load: impl Fn(Option<&str>) -> Loaded) -> Loaded {
+        let mut tried = 1;
+        let bytes = loop {
+            match std::fs::read(path) {
+                Ok(bytes) => break bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return load(None),
+                Err(e) if tried >= tries => return Loaded::Unreadable(Settings::default(), e.to_string()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+            tried += 1;
+        };
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => load(Some(text)),
+            Err(_) => Loaded::Invalid(Settings::default(), "It isn't saved as UTF-8 text.".to_string()),
         }
     }
 
@@ -337,6 +429,12 @@ impl Settings {
         if self.schema_version < 2 && self.replace_snipping && self.keys_before.is_none() {
             self.keys_before = Some(KeysBefore::ASSUMED);
         }
+        // Before version 3, one switch took both keys: whoever had it on keeps both.
+        if std::mem::take(&mut self.replace_snipping) {
+            self.take_win_shift_s = true;
+            self.take_print_screen = true;
+        }
+        self.keys_before = self.keys_before.filter(|note| note.win_s_held || note.print_screen_held);
         self.schema_version = self.schema_version.max(SCHEMA_VERSION);
         if self.palette.is_empty() {
             self.palette = Rgba::DEFAULT_PALETTE.to_vec();
@@ -371,6 +469,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_that_is_not_there_is_missing() {
+        let dir = std::env::temp_dir().join(format!("prism-settings-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Missing(_)));
+        std::fs::write(&file, r#"{"file_name": "mine"}"#).unwrap();
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Ok(s) if s.file_name == "mine"));
+        // As Windows PowerShell's `>` writes it.
+        let utf16: Vec<u8> = [0xFEFF].into_iter().chain(r#"{"file_name": "mine"}"#.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, utf16).unwrap();
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Invalid(..)));
+        std::fs::write(&file, "").unwrap();
+        assert!(matches!(Settings::read(&file, 1, Settings::load), Loaded::Invalid(..)));
+        // A folder is there and can't be read as a file, which stands in for any other refusal.
+        assert!(matches!(Settings::read(&dir, 2, Settings::load), Loaded::Unreadable(..)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn missing_and_round_trip() {
@@ -446,8 +563,8 @@ mod tests {
     #[test]
     fn a_takeover_remembers_how_windows_was() {
         // Round trip, with the setting never set and with it set.
-        for before in [KeysBefore { print_screen: None, win_s_off: true }, KeysBefore { print_screen: Some(0), win_s_off: false }] {
-            let s = Settings { replace_snipping: true, keys_before: Some(before), ..Settings::default() };
+        for before in [KeysBefore { win_s_off: true, ..KeysBefore::ASSUMED }, KeysBefore { print_screen: Some(0), print_screen_held: true, ..KeysBefore::default() }] {
+            let s = Settings { take_print_screen: true, keys_before: Some(before), ..Settings::default() };
             assert_eq!(Settings::load(Some(&s.to_json())), Loaded::Ok(s));
         }
         // Nothing held: nothing written.
@@ -461,6 +578,44 @@ mod tests {
         // A current file with the switch on and nothing noted hasn't taken them yet.
         let Loaded::Ok(s) = Settings::load(Some(r#"{"schema_version": 2, "replace_snipping": true}"#)) else { panic!() };
         assert_eq!(s.keys_before, None);
+    }
+
+    #[test]
+    fn the_old_single_switch_becomes_both_keys() {
+        // On: both keys, still held, with the note of how Windows was set as it stood.
+        let old = r#"{"schema_version": 2, "replace_snipping": true, "keys_before": {"print_screen": null, "win_s_off": true}}"#;
+        let Loaded::Ok(mut s) = Settings::load(Some(old)) else { panic!() };
+        assert!(s.take_win_shift_s && s.take_print_screen);
+        assert_eq!(s.keys_before, Some(KeysBefore { print_screen: None, win_s_off: true, print_screen_held: true, win_s_held: true }));
+        // The old switch isn't written again, and what's written reads back the same.
+        assert!(!s.to_json().contains("replace_snipping"));
+        assert_eq!(Settings::load(Some(&s.to_json())), Loaded::Ok(s.clone()));
+        // Turning one off afterwards sticks.
+        s.set_takes(WindowsKey::PrintScreen, false);
+        let Loaded::Ok(s) = Settings::load(Some(&s.to_json())) else { panic!() };
+        assert!(s.take_win_shift_s && !s.take_print_screen);
+        // Version 1 is the same, with the note it never made filled in.
+        let Loaded::Ok(s) = Settings::load(Some(r#"{"schema_version": 1, "replace_snipping": true}"#)) else { panic!() };
+        assert!(s.take_win_shift_s && s.take_print_screen);
+        // Off, or not there: neither.
+        for off in [r#"{"schema_version": 2, "replace_snipping": false}"#, "{}"] {
+            let Loaded::Ok(s) = Settings::load(Some(off)) else { panic!() };
+            assert!(!s.take_win_shift_s && !s.take_print_screen);
+        }
+        // Off, with a hand-back still owed: owed for both.
+        let owed = r#"{"schema_version": 2, "replace_snipping": false, "keys_before": {"print_screen": 1, "win_s_off": false}}"#;
+        let Loaded::Ok(s) = Settings::load(Some(owed)) else { panic!() };
+        assert_eq!(s.keys_before, Some(KeysBefore::ASSUMED));
+    }
+
+    #[test]
+    fn a_note_lets_go_of_one_key_at_a_time() {
+        let both = KeysBefore { print_screen: Some(0), win_s_off: true, print_screen_held: true, win_s_held: true };
+        let win = both.without(WindowsKey::PrintScreen).expect("Win+Shift+S is still held");
+        assert!(win.holds(WindowsKey::WinShiftS) && !win.holds(WindowsKey::PrintScreen) && win.win_s_off);
+        assert_eq!(win.without(WindowsKey::WinShiftS), None);
+        let print = both.without(WindowsKey::WinShiftS).expect("Print Screen is still held");
+        assert_eq!(print, KeysBefore { print_screen: Some(0), print_screen_held: true, ..KeysBefore::default() });
     }
 
     #[test]

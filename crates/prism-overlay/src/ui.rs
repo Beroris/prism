@@ -3,7 +3,7 @@
 //!
 //! Colours are given as straight RGBA and converted for the BGRA canvas by `paint_color`.
 
-use crate::text::GdiText;
+use crate::Text;
 use prism_core::doc::Tool;
 use prism_core::settings::ToolbarPlace;
 use prism_core::icon::rounded_rect;
@@ -11,7 +11,7 @@ use prism_core::render::{blend_mask, paint_color};
 use prism_core::{IRect, Rgba};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect, Stroke, StrokeDash, Transform};
 
-pub const PANEL: Rgba = Rgba { r: 0x1C, g: 0x1C, b: 0x21, a: 0xF2 };
+pub const PANEL: Rgba = Rgba { r: 0x1C, g: 0x1C, b: 0x1C, a: 0xF2 };
 pub const PANEL_BORDER: Rgba = Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x1A };
 pub const HOVER: Rgba = Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x16 };
 /// The chosen tool's tint: the accent, faint enough that a white icon reads on it whatever the
@@ -19,9 +19,9 @@ pub const HOVER: Rgba = Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x16 };
 pub fn active(accent: Rgba) -> Rgba {
     Rgba { a: 0x40, ..accent }
 }
-pub const FG: Rgba = Rgba::rgb(0xEE, 0xEE, 0xF2);
-pub const FG_DIM: Rgba = Rgba::rgb(0xA1, 0xA1, 0xAA);
-pub const FG_DISABLED: Rgba = Rgba { r: 0xEE, g: 0xEE, b: 0xF2, a: 0x55 };
+pub const FG: Rgba = Rgba::rgb(0xEE, 0xEE, 0xEE);
+pub const FG_DIM: Rgba = Rgba::rgb(0xA2, 0xA2, 0xA2);
+pub const FG_DISABLED: Rgba = Rgba { r: 0xEE, g: 0xEE, b: 0xEE, a: 0x55 };
 
 pub fn solid(c: Rgba) -> Paint<'static> {
     let mut p = Paint::default();
@@ -68,7 +68,7 @@ fn grow_on_canvas(pm: &PixmapMut, r: IRect, d: i32) -> IRect {
 }
 
 /// How the selection's frame is drawn.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
     /// The window or screen a click would pick: a plain accent outline.
     Hover,
@@ -78,6 +78,14 @@ pub enum Frame {
     Plain,
     /// A chosen region: the frame plus grips on the edges to resize it by.
     Chosen,
+}
+
+/// The lines at the thirds of a region being dragged out. None for a small one.
+pub fn guides(r: IRect, scale: f32) -> Vec<IRect> {
+    if r.w as f32 <= 90.0 * scale || r.h as f32 <= 90.0 * scale {
+        return Vec::new();
+    }
+    (1..3).flat_map(|i| [IRect::new(r.x + r.w * i / 3, r.y, 1, r.h), IRect::new(r.x, r.y + r.h * i / 3, r.w, 1)]).collect()
 }
 
 /// The selection's frame: a thin white line with a soft shadow, and bracket corners.
@@ -90,11 +98,9 @@ pub fn selection_frame(pm: &mut PixmapMut, r: IRect, kind: Frame, scale: f32, ac
         stroke_rect_px(pm, f, w as f32, accent);
         return;
     }
-    if kind == Frame::Dragging && r.w as f32 > 90.0 * scale && r.h as f32 > 90.0 * scale {
-        let guide = Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x30 };
-        for i in 1..3 {
-            fill_rect(pm, IRect::new(r.x + r.w * i / 3, r.y, 1, r.h), guide);
-            fill_rect(pm, IRect::new(r.x, r.y + r.h * i / 3, r.w, 1), guide);
+    if kind == Frame::Dragging {
+        for line in guides(r, scale) {
+            fill_rect(pm, line, Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x30 });
         }
     }
     // A soft shadow outside, so the line reads on light screens as well as dark ones.
@@ -158,7 +164,7 @@ pub fn dashed_rect(pm: &mut PixmapMut, r: IRect, c: Rgba, scale: f32) {
 // The words, how they're set, where and in what colour: clearer in a row at each call than
 // bundled up first.
 #[allow(clippy::too_many_arguments)]
-pub fn text(pm: &mut PixmapMut, t: &GdiText, s: &str, px: f32, bold: bool, x: i32, y: i32, c: Rgba) {
+pub fn text(pm: &mut PixmapMut, t: &dyn Text, s: &str, px: f32, bold: bool, x: i32, y: i32, c: Rgba) {
     if let Some(m) = t.mask(s, px, bold) {
         blend_mask(pm, x, y, &m, c);
     }
@@ -181,10 +187,14 @@ impl Btn {
     /// What the button is called, what does the same from the keyboard or mouse, and anything
     /// more worth knowing about it.
     pub fn says(self, keys: &prism_core::doc::ToolKeys) -> (&'static str, String, &'static str) {
+        // A Mac's Command key does what Ctrl does elsewhere, and is written its own way.
+        let mac = cfg!(target_os = "macos");
+        let with_ctrl = |key: &str| if mac { format!("⌘{key}") } else { format!("Ctrl+{key}") };
         match self {
             Btn::Tool(t) => {
                 let more = match t {
                     Tool::Select => "Shift+drag for a new region",
+                    Tool::Highlighter if mac => "Start on a word to snap to it, hold Shift or ⌘ not to",
                     Tool::Highlighter => "Start on a word to snap to it, hold Shift or Ctrl not to",
                     _ => "",
                 };
@@ -192,18 +202,14 @@ impl Btn {
             }
             Btn::Color => ("Colour", "1–8".into(), ""),
             Btn::Width => ("Size", "scroll wheel".into(), ""),
-            Btn::Undo => ("Undo", "Ctrl+Z".into(), ""),
-            Btn::Redo => ("Redo", "Ctrl+Y".into(), ""),
+            Btn::Undo => ("Undo", with_ctrl("Z"), ""),
+            Btn::Redo if mac => ("Redo", "⇧⌘Z".into(), ""),
+            Btn::Redo => ("Redo", with_ctrl("Y"), ""),
             Btn::Ocr => ("Copy text", "O".into(), ""),
-            Btn::Save => ("Save", "Ctrl+S".into(), ""),
-            Btn::Copy => ("Copy", "Ctrl+C".into(), ""),
+            Btn::Save => ("Save", with_ctrl("S"), ""),
+            Btn::Copy => ("Copy", with_ctrl("C"), ""),
             Btn::Close => ("Close", "Esc".into(), ""),
         }
-    }
-
-    pub fn tooltip(self, keys: &prism_core::doc::ToolKeys) -> String {
-        let (name, key, more) = self.says(keys);
-        if more.is_empty() { format!("{name}  {key}") } else { format!("{name}  {key}   {more}") }
     }
 }
 
@@ -228,6 +234,8 @@ pub struct ToolbarLayout {
     pub buttons: Vec<(Btn, IRect)>,
     pub separators: Vec<IRect>,
     pub opens: Side,
+    /// The scale of the monitor it's on.
+    pub scale: f32,
 }
 
 impl ToolbarLayout {
@@ -238,6 +246,7 @@ impl ToolbarLayout {
             buttons: self.buttons.iter().map(|(b, r)| (*b, r.offset(dx, dy))).collect(),
             separators: self.separators.iter().map(|r| r.offset(dx, dy)).collect(),
             opens: self.opens,
+            scale: self.scale,
         }
     }
 }
@@ -314,7 +323,7 @@ pub fn layout_toolbar(sel: IRect, monitor: IRect, scale: f32, place: ToolbarPlac
         }
         at += step;
     }
-    ToolbarLayout { panel, buttons, separators, opens }
+    ToolbarLayout { panel, buttons, separators, opens, scale }
 }
 
 /// Where a popup of size `w`×`h` beside `anchor` goes, on the `opens` side, kept on the monitor.
@@ -360,7 +369,7 @@ fn stroke_of(w: f32) -> Stroke {
 }
 
 /// Draw a toolbar icon centred in `r`.
-pub fn icon(pm: &mut PixmapMut, t: &GdiText, btn: Btn, r: IRect, c: Rgba, scale: f32, extra: IconExtra) {
+pub fn icon(pm: &mut PixmapMut, t: &dyn Text, btn: Btn, r: IRect, c: Rgba, scale: f32, extra: IconExtra) {
     let s = 18.0 * scale;
     let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
     let (l, tp) = (cx - s / 2.0, cy - s / 2.0);
@@ -615,19 +624,138 @@ pub fn handle_rects(sel: IRect, scale: f32) -> [IRect; 8] {
 }
 
 /// A small dark pill with text, e.g. the selection size.
-pub fn pill(pm: &mut PixmapMut, t: &GdiText, s: &str, x: i32, y: i32, scale: f32) -> IRect {
+pub fn pill(pm: &mut PixmapMut, t: &dyn Text, s: &str, x: i32, y: i32, scale: f32) -> IRect {
     let px = 12.0 * scale;
     let (w, h) = t.measure(s, px, true);
     let (padx, pady) = ((8.0 * scale) as i32, (3.0 * scale) as i32);
     let r = IRect::new(x, y, w + padx * 2, h + pady * 2);
     fill_rrect(pm, r.inflate(1).offset(0, 1), 6.0 * scale, Rgba { r: 0, g: 0, b: 0, a: 0x30 });
-    fill_rrect(pm, r, 5.0 * scale, Rgba { r: 0x14, g: 0x14, b: 0x18, a: 0xE6 });
+    fill_rrect(pm, r, 5.0 * scale, Rgba { r: 0x14, g: 0x14, b: 0x14, a: 0xE6 });
     stroke_rrect(pm, r, 5.0 * scale, 1.0, PANEL_BORDER);
     text(pm, t, s, px, true, x + padx, y + pady, FG);
     r
 }
 
-pub fn pill_size(t: &GdiText, s: &str, scale: f32) -> (i32, i32) {
+pub fn pill_size(t: &dyn Text, s: &str, scale: f32) -> (i32, i32) {
     let (w, h) = t.measure(s, 12.0 * scale, true);
     (w + (16.0 * scale) as i32, h + (6.0 * scale) as i32)
+}
+
+/// What a tooltip says: a button's name, the key or keys that do the same, and anything more
+/// worth knowing.
+#[derive(Debug)]
+pub struct Tip {
+    pub name: String,
+    pub keys: String,
+    pub more: &'static str,
+}
+
+const TIP_PX: f32 = 12.0;
+const MORE_PX: f32 = 11.5;
+const KEY_PX: f32 = 10.5;
+
+/// The space round a tooltip's words, between its name and its keys, between two keys, and
+/// between its two lines.
+fn tip_gaps(scale: f32) -> (i32, i32, i32, i32, i32) {
+    let g = |n: f32| (n * scale).round() as i32;
+    (g(9.0), g(5.0), g(9.0), g(3.0), g(3.0))
+}
+
+pub fn tip_size(t: &dyn Text, tip: &Tip, scale: f32) -> (i32, i32) {
+    let (padx, pady, gap, between, line) = tip_gaps(scale);
+    let (mut w, mut h) = t.measure(&tip.name, TIP_PX * scale, true);
+    for (i, key) in keycaps(&tip.keys).enumerate() {
+        let (kw, kh) = key_size(t, key, scale);
+        w += kw + if i == 0 { gap } else { between };
+        h = h.max(kh);
+    }
+    if !tip.more.is_empty() {
+        let (mw, mh) = t.measure(tip.more, MORE_PX * scale, false);
+        w = w.max(mw);
+        h += line + mh;
+    }
+    (w + 2 * padx, h + 2 * pady)
+}
+
+/// A tooltip, drawn in `r`, which is as big as `tip_size` says.
+pub fn tip(pm: &mut PixmapMut, t: &dyn Text, tip: &Tip, r: IRect, scale: f32) {
+    let (padx, pady, gap, between, line) = tip_gaps(scale);
+    let radius = 6.0 * scale;
+    fill_rrect(pm, r.inflate(1).offset(0, 1), radius + 1.0, Rgba { r: 0, g: 0, b: 0, a: 0x30 });
+    fill_rrect(pm, r, radius, PANEL);
+    stroke_rrect(pm, r, radius, 1.0, PANEL_BORDER);
+    let (nw, nh) = t.measure(&tip.name, TIP_PX * scale, true);
+    let row = keycaps(&tip.keys).map(|key| key_size(t, key, scale).1).fold(nh, i32::max);
+    let (mut x, y) = (r.x + padx, r.y + pady);
+    text(pm, t, &tip.name, TIP_PX * scale, true, x, y + (row - nh) / 2, FG);
+    x += nw + gap;
+    for cap in keycaps(&tip.keys) {
+        let (kw, kh) = key_size(t, cap, scale);
+        key(pm, t, cap, IRect::new(x, y + (row - kh) / 2, kw, kh), scale);
+        x += kw + between;
+    }
+    if !tip.more.is_empty() {
+        text(pm, t, tip.more, MORE_PX * scale, false, r.x + padx, y + row + line, FG_DIM);
+    }
+}
+
+/// "Ctrl+Z" as the keys to draw: "Ctrl" and "Z".
+fn keycaps(keys: &str) -> impl Iterator<Item = &str> {
+    keys.split('+').filter(|key| !key.is_empty())
+}
+
+/// How big a keyboard key is drawn. One letter gets a square key.
+pub fn key_size(t: &dyn Text, key: &str, scale: f32) -> (i32, i32) {
+    let h = (17.0 * scale).round() as i32;
+    let (w, _) = t.measure(key, KEY_PX * scale, false);
+    ((w + (9.0 * scale).round() as i32).max(h), h)
+}
+
+/// A keyboard key, drawn in `r`.
+pub fn key(pm: &mut PixmapMut, t: &dyn Text, key: &str, r: IRect, scale: f32) {
+    let radius = 4.0 * scale;
+    fill_rrect(pm, r, radius, Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x14 });
+    stroke_rrect(pm, r, radius, 1.0, Rgba { r: 0xFF, g: 0xFF, b: 0xFF, a: 0x24 });
+    let (w, h) = t.measure(key, KEY_PX * scale, false);
+    text(pm, t, key, KEY_PX * scale, false, r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, FG);
+}
+
+/// A ring as wide as what the brush draws, light with a dark edge so it reads on anything.
+pub fn brush_ring(pm: &mut PixmapMut, ring: IRect, scale: f32) {
+    let (cx, cy) = (ring.x as f32 + ring.w as f32 / 2.0, ring.y as f32 + ring.h as f32 / 2.0);
+    let Some(path) = PathBuilder::from_circle(cx, cy, ring.w as f32 / 2.0) else { return };
+    let line = scale.max(1.0);
+    pm.stroke_path(&path, &solid(Rgba { r: 0, g: 0, b: 0, a: 0x80 }), &stroke_of(line + 2.0), Transform::identity(), None);
+    pm.stroke_path(&path, &solid(Rgba::WHITE), &stroke_of(line), Transform::identity(), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tooltip_draws_inside_its_own_size() {
+        let t = crate::testing::Blocks;
+        for (name, keys, more) in [("Undo", "Ctrl+Z", ""), ("Highlighter", "H", "Start on a word to snap to it, hold Shift or Ctrl not to"), ("Close", "", "")] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let tip_ = Tip { name: name.into(), keys: keys.into(), more };
+                let (w, h) = tip_size(&t, &tip_, scale);
+                let mut pm = tiny_skia::Pixmap::new(w as u32 + 40, h as u32 + 40).unwrap();
+                tip(&mut pm.as_mut(), &t, &tip_, IRect::new(20, 20, w, h), scale);
+                let across = w as usize + 40;
+                for (i, p) in pm.data().chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0) {
+                    let (x, y) = ((i % across) as i32, (i / across) as i32);
+                    // The shadow goes two pixels past.
+                    assert!(IRect::new(18, 18, w + 4, h + 4).contains(x, y), "{name} at {scale}: {x}, {y}: {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_are_drawn_one_by_one() {
+        assert_eq!(keycaps("Ctrl+Z").collect::<Vec<_>>(), ["Ctrl", "Z"]);
+        assert_eq!(keycaps("scroll wheel").collect::<Vec<_>>(), ["scroll wheel"]);
+        assert_eq!(keycaps("").count(), 0);
+    }
 }

@@ -10,11 +10,25 @@ use crate::geom::{FRect, IRect, Pt};
 use crate::image::{blur_region, pixelate_region};
 use tiny_skia::{BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
+/// The coverage for text on a light surface. The systems thicken light text so it doesn't look
+/// thin on a dark one, and dark text drawn the same way looks smeared. See [`unthickened`].
+#[derive(Clone)]
+pub enum OnLight {
+    /// The rasteriser treats both alike.
+    Same,
+    /// What each coverage becomes.
+    Curve(&'static [u8; 256]),
+    /// A coverage of its own, as large as `data`.
+    Own(Vec<u8>),
+}
+
 /// An 8-bit coverage mask of rendered text, `w * h` bytes, top-down.
+#[derive(Clone)]
 pub struct TextMask {
     pub w: u32,
     pub h: u32,
     pub data: Vec<u8>,
+    pub on_light: OnLight,
 }
 
 pub trait TextRaster {
@@ -147,7 +161,7 @@ impl<'a> Canvas<'a> {
             Shape::Pixelate { a, b, block } => {
                 let r = self.local(IRect::spanning(a.x as i32, a.y as i32, b.x as i32, b.y as i32));
                 let (w, h) = (self.pixmap.width(), self.pixmap.height());
-                pixelate_region(self.pixmap.data_mut(), w, h, r, block.max(2.0) as u32);
+                pixelate_region(self.pixmap.data_mut(), w, h, r, block.max(2.0) as u32, self.origin);
             }
         }
     }
@@ -231,11 +245,21 @@ fn round_rect(pb: &mut PathBuilder, r: FRect, rad: f32) {
     pb.close();
 }
 
+/// How much of [`OnLight`]'s coverage a pixel takes, of 256. None on a dark surface, and more as
+/// it gets lighter, so white on a mid-tone button isn't too thick either. Under text darker than
+/// what's behind it, soon all of it. There's no step anywhere: over a photo it would show.
+fn unthickened(text: u32, behind: u32) -> u32 {
+    let share = (behind.saturating_sub(64) * 2).min(256);
+    share + (256 - share) * behind.saturating_sub(text).min(64) / 64
+}
+
 /// Composite `color` through an 8-bit coverage mask with its top-left at (x, y).
 pub fn blend_mask(pm: &mut PixmapMut, x: i32, y: i32, mask: &TextMask, color: Rgba) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let src = [color.b as u32, color.g as u32, color.r as u32];
+    let brightness = |bgr: [u32; 3]| (bgr[0] * 29 + bgr[1] * 150 + bgr[2] * 77) >> 8;
+    let text_brightness = brightness(src);
     for my in 0..mask.h as i32 {
         let py = y + my;
         if py < 0 || py >= h {
@@ -246,12 +270,26 @@ pub fn blend_mask(pm: &mut PixmapMut, x: i32, y: i32, mask: &TextMask, color: Rg
             if px < 0 || px >= w {
                 continue;
             }
-            let cov = mask.data[(my as u32 * mask.w + mx as u32) as usize] as u32;
+            let at = (my as u32 * mask.w + mx as u32) as usize;
+            let cov = mask.data[at];
+            if cov == 0 {
+                continue;
+            }
+            let i = ((py * w + px) * 4) as usize;
+            let thin = match &mask.on_light {
+                OnLight::Same => cov,
+                OnLight::Curve(curve) => curve[cov as usize],
+                OnLight::Own(own) => own[at],
+            };
+            let mut cov = cov as u32;
+            if thin as u32 != cov {
+                let share = unthickened(text_brightness, brightness([data[i] as u32, data[i + 1] as u32, data[i + 2] as u32]));
+                cov = (cov * (256 - share) + thin as u32 * share) >> 8;
+            }
             let a = cov * color.a as u32 / 255;
             if a == 0 {
                 continue;
             }
-            let i = ((py * w + px) * 4) as usize;
             let inv = 255 - a;
             for c in 0..3 {
                 data[i + c] = ((src[c] * a + data[i + c] as u32 * inv + 127) / 255) as u8;
@@ -332,11 +370,51 @@ mod tests {
     #[test]
     fn blend_mask_full_and_clipped() {
         let mut img = white(4, 4);
-        let mask = TextMask { w: 3, h: 3, data: vec![255; 9] };
+        let mask = TextMask { w: 3, h: 3, data: vec![255; 9], on_light: OnLight::Same };
         let mut pm = PixmapMut::from_bytes(&mut img.data, 4, 4).unwrap();
         blend_mask(&mut pm, 2, 2, &mask, Rgba::BLUE);
         assert_eq!(img.rgb_at(3, 3), Some((Rgba::BLUE.r, Rgba::BLUE.g, Rgba::BLUE.b)));
         assert_eq!(img.rgb_at(1, 1), Some((255, 255, 255)));
+    }
+
+    /// Text on a light surface takes the other coverage, and on a dark one it's left alone.
+    #[test]
+    fn text_on_light_has_coverage_of_its_own() {
+        static HALF: [u8; 256] = {
+            let mut t = [0; 256];
+            let mut i = 0;
+            while i < 256 {
+                t[i] = (i / 2) as u8;
+                i += 1;
+            }
+            t
+        };
+        let drawn = |behind: u8, text: u8, on_light: OnLight| {
+            let mut data = vec![behind, behind, behind, 255];
+            let mut pm = PixmapMut::from_bytes(&mut data, 1, 1).unwrap();
+            blend_mask(&mut pm, 0, 0, &TextMask { w: 1, h: 1, data: vec![200], on_light }, Rgba::rgb(text, text, text));
+            data[0]
+        };
+        for other in [OnLight::Curve(&HALF), OnLight::Own(vec![100])] {
+            assert_eq!(drawn(255, 0, other.clone()), 155, "dark on light");
+            assert_eq!(drawn(0, 255, other.clone()), 200, "light on black");
+            assert_eq!(drawn(0x1C, 255, other.clone()), drawn(0x1C, 255, OnLight::Same), "light on Prism's dark pages");
+            let button = drawn(120, 255, other.clone());
+            assert!(button < drawn(120, 255, OnLight::Same) && button > 172, "between the two on a mid-tone button: {button}");
+        }
+        assert_eq!(drawn(255, 0, OnLight::Same), 55, "a rasteriser with nothing to put right");
+    }
+
+    /// Neighbouring brightnesses behind a text never take very different coverage.
+    #[test]
+    fn coverage_has_no_step() {
+        for text in 0..=255 {
+            for behind in 0..255 {
+                let (one, next) = (unthickened(text, behind), unthickened(text, behind + 1));
+                assert!(one <= next && next <= 256 && next - one <= 6, "{text} over {behind}: {one} then {next}");
+            }
+        }
+        assert_eq!((unthickened(245, 28), unthickened(24, 219), unthickened(139, 255)), (0, 256, 256));
     }
 
     #[test]

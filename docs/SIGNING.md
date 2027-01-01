@@ -1,6 +1,6 @@
 # Signing releases
 
-Prism's releases are **not signed yet**. Everything needed to sign them is in place and checked on every build, and waits for a certificate. This page says what signing changes, how to turn it on, and which certificates are worth looking at.
+Prism's Windows releases are **not signed yet**. Everything needed to sign them is in place and checked on every build, and waits for a certificate. The Mac app is signed with a certificate of its own, which is [further down](#on-the-mac). This page says what signing changes, how to turn it on, and which certificates are worth looking at.
 
 ## What it changes
 
@@ -107,6 +107,26 @@ An ordinary certificate from any other authority works the same way as Certum's,
 A certificate issued to you as an individual carries your legal name, and everyone who downloads Prism can read it in the file's properties. SignPath Foundation's is the one that doesn't.
 
 A certificate you make yourself doesn't help: Windows doesn't trust it, so nothing changes for the people downloading. It's only good for testing, which is what the build does.
+
+## On the Mac
+
+macOS adds a reason of its own to sign. When someone allows Prism to record the screen, macOS stores what the app's signature says it is, and holds every later copy to that.
+
+- **Signed ad hoc**, as `scripts/package-macos.sh` does with no certificate, an app is known by the fingerprint of that one build. An update doesn't match. Prism's switch in System Settings still looks on, but macOS refuses it, and turning the switch off and on again doesn't help. Prism has to be removed from the list and allowed again.
+- **Signed with a certificate**, it's known by its bundle identifier and the certificate. Every build signed with the same certificate matches, so the permission stays.
+
+The certificate doesn't have to come from Apple for that. One you make yourself does it, but macOS still stops the first start of a downloaded copy until the person chooses Open Anyway. Only a Developer ID certificate, from Apple's paid programme, and Apple's notarization take that away.
+
+Releases are signed with a certificate made for the purpose. `scripts/package-macos.sh` signs with whatever one of these names:
+
+- `PRISM_SIGN_WITH`: a program that signs the app itself, given the app and its bundle identifier. It's for a key in a locked keychain, which the program opens only while it signs.
+- `PRISM_SIGN_IDENTITY`: a certificate in a keychain macOS already searches, by its name or SHA-1.
+
+The script has the release certificate's SHA-1 in it, as `RELEASE_CERTIFICATE`, and checks the signed app against it. A build signed any other way comes out as `Prism-<version>-test.dmg`, so it isn't taken for the release. Whichever certificate it is:
+
+- **Keep to it.** A release signed with another one, or with none, makes everyone allow Prism again, once.
+- **Keep the key safe, and a copy of it.** With it, someone could make a program that macOS takes for Prism, and that has the permission wherever Prism does.
+- **Don't use an "Apple Development" certificate.** It has its owner's email address in its name. The script refuses one.
 
 ## How it's tested
 

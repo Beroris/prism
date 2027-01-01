@@ -2,7 +2,7 @@
 
 use crate::util::{APP_NAME, wide};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
@@ -156,7 +156,7 @@ fn follow_system_theme(hwnd: HWND) {
     /// How Windows hands back a function it only knows by number: with no say on what it takes.
     type Unnamed = unsafe extern "system" fn() -> isize;
     unsafe {
-        let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(uxtheme) = crate::windows_files::load_library(w!("uxtheme.dll")) else { return };
         let by_number = |n: usize| GetProcAddress(uxtheme, PCSTR(n as *const u8));
         if let Some(f) = by_number(135) {
             std::mem::transmute::<Unnamed, SetPreferredAppMode>(f)(1);
