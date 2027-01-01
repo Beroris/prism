@@ -4438,6 +4438,10 @@ unsafe fn handle_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARA
                 }
                 return LRESULT(0);
             }
+            // Alt+F4 and the window's own menu. Windows sends WM_CLOSE from inside its answer to
+            // this, which would stand aside below if this had the window's state at the time: what
+            // was being typed would be lost, and the welcome would come back.
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_CLOSE as usize => return DefWindowProcW(hwnd, message, wparam, lparam),
             _ => {}
         }
         let Some(shared) = shared(hwnd) else {
@@ -5246,6 +5250,24 @@ mod tests {
         assert_eq!(s.settings.file_name, "mine");
         set_field(s, Field::FileName, " ".into());
         assert_eq!(s.settings.file_name, before, "emptied, it's the usual name again");
+    }
+
+    #[test]
+    fn closing_with_alt_f4_keeps_what_was_typed() {
+        let window = Hidden::new(false);
+        let edit = {
+            let mut state = window.state.borrow_mut();
+            let s = &mut *state;
+            go_page(s, TAB_KEYS.iter().position(|key| *key == "saving").unwrap());
+            begin_edit(s, Field::FileName, None);
+            s.edit
+        };
+        unsafe {
+            SendMessageW(edit, WM_CHAR, Some(WPARAM('x' as usize)), Some(LPARAM(1)));
+            SendMessageW(window.hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None);
+            assert!(!IsWindow(Some(window.hwnd)).as_bool(), "it closed");
+        }
+        assert_eq!(window.state.borrow().settings.file_name, "x");
     }
 
     #[test]
