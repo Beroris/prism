@@ -245,6 +245,12 @@ pub fn windows_build() -> u32 {
     })
 }
 
+/// Windows and its version alone, such as "Windows 11 (build 26200)", for the form that reports
+/// a problem.
+pub fn windows_name() -> String {
+    prism_core::report::windows_name(Some(windows_build()).filter(|build| *build != 0))
+}
+
 pub fn ask(hwnd: HWND, text: &str) -> bool {
     let t = wide(text);
     let c = wide(APP_NAME);

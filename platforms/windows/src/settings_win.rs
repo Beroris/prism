@@ -559,6 +559,8 @@ enum Ctl {
     ImportFrom,
     /// Bring the chosen app's settings over, or put back what was there.
     Import,
+    /// Open the form on GitHub that reports a problem.
+    Report,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1147,12 +1149,18 @@ fn general_page(l: &mut Layout) {
     l.segments("Accent colour", &accent_desc(accent), Ctl::Accent, vec![Seg::Text("Windows"), Seg::Text("Violet")], accent, 72.0);
     l.end_section();
 
-    // Import, last: it's a one-off, offered first in the welcome.
+    // Import, after the settings: it's a one-off, offered first in the welcome.
     if !s.imports.is_empty() {
         l.section("Import");
         import_rows(l);
         l.end_section();
     }
+
+    l.section("About");
+    let w = s.measure("Open GitHub", STRONG).0 + s.px(28.0);
+    let hint = prism_core::report::hint(env!("CARGO_PKG_VERSION"), &crate::system::windows_name());
+    l.row("Report a problem", &hint, Tone::Subtle, Some((Ctl::Report, Kind::Button { label: "Open GitHub", ghost: false }, w, s.px(CONTROL_H))), false);
+    l.end_section();
 }
 
 fn shortcuts_page(l: &mut Layout) {
@@ -3082,6 +3090,10 @@ fn activate(s: &mut State, ctl: Ctl, part: usize) {
         }
         Ctl::ImportFrom => pick_import(s),
         Ctl::Import => import_or_undo(s),
+        Ctl::Report => {
+            let form = prism_core::report::form_url(env!("CARGO_PKG_VERSION"), &crate::system::windows_name());
+            crate::util::shell_open(std::path::Path::new(&form));
+        }
         Ctl::OpenFolder => {
             commit_text(s);
             let dir = app::current_save_dir();
@@ -3485,6 +3497,7 @@ fn ctl_number(ctl: Ctl) -> i32 {
         Ctl::FileName => 29,
         Ctl::ImportFrom => 30,
         Ctl::Import => 31,
+        Ctl::Report => 32,
         Ctl::Recorder(slot) => 40 + slot.min(9) as i32,
         Ctl::Chip(i) => 50 + i.min(9) as i32,
         Ctl::ToolKey(i) => 60 + i.min(39) as i32,
